@@ -1,0 +1,76 @@
+{
+  "id": "java-rpc",
+  "name": "Java Serialization RPC",
+  "version": "1.0.0",
+  "description": "Debug HTTP + Java ObjectInputStream/ObjectOutputStream RPC services (e.g. CommonReq / CommonResp)",
+  "protocolId": "java-rpc",
+  "protocolLabel": "Java RPC",
+  "protocolBadge": "JRPC",
+  "executor": {
+    "command": "{{config.javaPath}}",
+    "defaultCommand": "java",
+    "args": [
+      "-Dfile.encoding=UTF-8",
+      "-jar",
+      "{{pluginDir}}/wepost-plugin-java-rpc.jar"
+    ]
+  },
+  "configFields": [
+    {
+      "key": "javaPath",
+      "label": "Java 可执行文件路径 (java)",
+      "type": "text",
+      "default": "java",
+      "placeholder": "java 或 /Library/Java/JavaVirtualMachines/jdk-1.8.jdk/Contents/Home/bin/java"
+    },
+    {
+      "key": "defaultTimeoutMs",
+      "label": "默认超时时间 (ms)",
+      "type": "number",
+      "default": 30000
+    },
+    {
+      "key": "presetJarPaths",
+      "label": "常用契约 JAR 路径（每行一个文件或目录）",
+      "type": "jar-list",
+      "default": [],
+      "placeholder": "/path/to/bde-center-api.jar"
+    }
+  ],
+  "requestFields": [
+    {
+      "key": "jarPaths",
+      "label": "依赖 JAR / 目录",
+      "type": "jar-list",
+      "required": true
+    },
+    {
+      "key": "serviceName",
+      "label": "目标服务接口 / Spring Bean 全限定名",
+      "type": "text",
+      "required": true,
+      "placeholder": "com.travelsky.ezres.profile.centerpar.uiservice.IUICenterParService"
+    },
+    {
+      "key": "methodName",
+      "label": "调用方法名",
+      "type": "text",
+      "required": true,
+      "placeholder": "queryCenterParVOByParas06"
+    },
+    {
+      "key": "params",
+      "label": "入参列表 (JSON 数组)",
+      "type": "json",
+      "default": "[]",
+      "placeholder": "[{\"param1\": \"value\"}]"
+    },
+    {
+      "key": "gzipResponse",
+      "label": "自动兼容 GZIP 响应流 (0x1f 0x8b)",
+      "type": "boolean",
+      "default": true,
+      "description": "自动识别响应流魔数 0x1f 0x8b 并解压后反序列化"
+    }
+  ]
+}
