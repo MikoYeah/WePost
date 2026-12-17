@@ -2,7 +2,7 @@
 name = "app"
 version = "0.1.0"
 description = "WePost — Minimal Native API Client"
-authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
+authors = ["MikoYeah <MikoYeah@users.noreply.github.com>"]
 license = "MIT"
 repository = "https://github.com/MikoYeah/WePost"
 edition = "2024"
