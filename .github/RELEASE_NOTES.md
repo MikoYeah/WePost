@@ -1,6 +1,6 @@
 ## 更新日志（中文）
 
-### WePost v0.8.5
+### WePost v0.1.0
 - **轻量原生 API 客户端**：基于 Tauri v2 + Rust (`reqwest`/`tokio`) + React 19 + CodeMirror 6，支持 HTTP、GraphQL、SSE、WebSocket、原生 Rust gRPC 与可扩展插件（含 Java RPC 插件）。
 - **内置 Rust 本地 Mock Server**：零依赖一键启动本地 Mock 服务（支持 `:id` / `{{id}}` 路径参数、模拟延迟、动态假数据模板 `{{uuid}}`/`{{timestamp}}`/`{{randomInt}}`/`{{randomName}}`/`{{randomEmail}}`、自动 CORS 与实时请求日志）。
 - **离线交互式 HTML 文档 & OpenAPI 3.0 导出**：一键导出单文件离线交互式 HTML API 文档（含搜索、深浅色切换、参数表与 cURL 复制）及标准 OpenAPI 3.0.3 JSON。
@@ -16,7 +16,7 @@
 
 ## Release Notes (English)
 
-### WePost v0.8.5
+### WePost v0.1.0
 - **Lightweight Native API Client**: Built with Tauri v2 + Rust (`reqwest`/`tokio`) + React 19 + CodeMirror 6, supporting HTTP, GraphQL, SSE, WebSocket, native gRPC, and extensible plugins (including Java RPC).
 - **Built-in Rust Local Mock Server**: One-click local HTTP Mock Server with parameterized routes (`:id` / `{{id}}`), configurable latency, dynamic fake data templates (`{{uuid}}`, `{{timestamp}}`, `{{randomInt}}`, `{{randomName}}`, `{{randomEmail}}`), automatic CORS, and live hit logs.
 - **Offline Interactive HTML Docs & OpenAPI 3.0 Export**: Export any collection as a standalone offline HTML documentation site (searchable, dark/light theme, copyable cURL) or standard OpenAPI 3.0.3 JSON.

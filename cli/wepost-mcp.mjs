@@ -449,7 +449,7 @@ process.stdin.on('data', async (chunk) => {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'wepost-mcp', version: '0.8.5' },
+            serverInfo: { name: 'wepost-mcp', version: '0.1.0' },
           },
         });
       } else if (method === 'ping') {

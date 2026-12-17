@@ -101,4 +101,4 @@ MIT License — see [LICENSE](./LICENSE).
 
 ## Version
 
-Current release: **`v0.8.5`**
+Current release: **`v0.1.0`**
