@@ -228,6 +228,7 @@ export function UpdateModal({
       const res = await invoke<UpdateInstallResult>('install_and_restart_update', {
         url: updateInfo.recommendedAssetUrl,
         filename: updateInfo.recommendedAssetName,
+        checksumsUrl: updateInfo.checksumsUrl ?? null,
         proxyMode,
         proxyUrl: proxyMode === 'custom' ? customProxyUrl : null,
       });

@@ -3,14 +3,17 @@ import {
   Check,
   Clock,
   Cookie,
+  GitBranch,
   Globe,
   PanelLeft,
   Search,
+  Server,
   SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
 import type { EnvConfig, ProxyMode } from '../types';
 import { useI18n } from '../utils/i18n';
+import { MOD_KEY } from '../utils/platform';
 import type { SettingsTab } from './SettingsModal';
 
 interface StatusBarProps {
@@ -24,12 +27,15 @@ interface StatusBarProps {
   appVersion: string;
   hasUpdate: boolean;
   latestVersion?: string;
+  mockRunning?: boolean;
   onToggleSidebar: () => void;
   onToggleHistory: () => void;
   onSelectEnv: (envId: string) => void;
   onOpenEnvModal: () => void;
   onOpenCookies: () => void;
   onOpenCurlImport: () => void;
+  onOpenMockServer?: () => void;
+  onOpenFlowRunner?: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenPalette: () => void;
   onOpenUpdate: () => void;
@@ -46,12 +52,15 @@ export function StatusBar({
   appVersion,
   hasUpdate,
   latestVersion,
+  mockRunning = false,
   onToggleSidebar,
   onToggleHistory,
   onSelectEnv,
   onOpenEnvModal,
   onOpenCookies,
   onOpenCurlImport,
+  onOpenMockServer,
+  onOpenFlowRunner,
   onOpenSettings,
   onOpenPalette,
   onOpenUpdate,
@@ -147,7 +156,7 @@ export function StatusBar({
 
         <button
           type="button"
-          title={`${t('importCurl')} (⌘I)`}
+          title={`${t('importCurl')} (${MOD_KEY}I)`}
           onClick={() => {
             setEnvMenuOpen(false);
             onOpenCurlImport();
@@ -156,6 +165,37 @@ export function StatusBar({
         >
           <Terminal size={13.5} />
         </button>
+
+        {onOpenMockServer && (
+          <button
+            type="button"
+            title={mockRunning ? 'Mock Server (Running)' : 'Local Mock Server'}
+            onClick={() => {
+              setEnvMenuOpen(false);
+              onOpenMockServer();
+            }}
+            className="relative w-6 h-6 rounded-[5px] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer shrink-0"
+          >
+            <Server size={13.5} />
+            {mockRunning && (
+              <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+          </button>
+        )}
+
+        {onOpenFlowRunner && (
+          <button
+            type="button"
+            title="Test Flow Orchestration"
+            onClick={() => {
+              setEnvMenuOpen(false);
+              onOpenFlowRunner();
+            }}
+            className="w-6 h-6 rounded-[5px] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer shrink-0"
+          >
+            <GitBranch size={13.5} />
+          </button>
+        )}
       </div>
 
       {/* Right: Environment · Cookies · Search · Version */}

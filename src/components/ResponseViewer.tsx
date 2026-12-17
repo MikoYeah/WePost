@@ -38,11 +38,11 @@ import {
 } from '../utils/format';
 import { extractAiStreamText, parseSetCookieHeader, parseSseEvents } from '../utils/cookies';
 import { useI18n } from '../utils/i18n';
+import { MOD_KEY } from '../utils/platform';
 import { BackgroundLayer } from './BackgroundLayer';
 import { CodeEditor, type CodeEditorHandle, type CodeLanguage } from './CodeEditor';
 import { RequestErrorCard } from './RequestErrorCard';
 import { TimelineView } from './TimelineView';
-import { WePostLogo } from './WePostLogo';
 
 interface ResponseViewerProps {
   response?: ResponseState;
@@ -81,7 +81,6 @@ export function ResponseViewer({
   response,
   loading,
   dark,
-  logoPreset = 'sail',
   defaultWordWrap,
   splitHorizontal,
   collapsed,
@@ -883,12 +882,6 @@ export function ResponseViewer({
 
         {!loading && !response && (
           <div className="h-full flex flex-col items-center justify-center gap-3 px-6 text-center">
-            <div
-              className="w-9 h-9 rounded-[8px] flex items-center justify-center"
-              style={{ backgroundColor: 'var(--surface-subtle)' }}
-            >
-              <WePostLogo preset={logoPreset} size={16} className="text-[var(--text-secondary)]" />
-            </div>
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
               {t('readyToSend')}
             </div>
@@ -898,7 +891,7 @@ export function ResponseViewer({
                   className="px-1.5 py-0.5 rounded-[4px] font-mono-code text-[10.5px]"
                   style={{ backgroundColor: 'var(--surface-subtle)' }}
                 >
-                  ⌘↵
+                  {MOD_KEY}↵
                 </kbd>
                 {t('shortcutSend')}
               </span>
@@ -907,7 +900,7 @@ export function ResponseViewer({
                   className="px-1.5 py-0.5 rounded-[4px] font-mono-code text-[10.5px]"
                   style={{ backgroundColor: 'var(--surface-subtle)' }}
                 >
-                  ⌘K
+                  {MOD_KEY}K
                 </kbd>
                 {t('shortcutQuickSwitch')}
               </span>
@@ -916,7 +909,7 @@ export function ResponseViewer({
                   className="px-1.5 py-0.5 rounded-[4px] font-mono-code text-[10.5px]"
                   style={{ backgroundColor: 'var(--surface-subtle)' }}
                 >
-                  ⌘S
+                  {MOD_KEY}S
                 </kbd>
                 {t('shortcutSave')}
               </span>

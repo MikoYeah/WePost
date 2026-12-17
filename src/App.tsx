@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isMac } from './utils/platform';
 import {
   Check,
   ChevronDown,
@@ -91,6 +92,8 @@ import { PluginWorkspace } from './components/PluginWorkspace';
 import { BackgroundLayer } from './components/BackgroundLayer';
 import { resolvePluginInheritance } from './utils/pluginInheritance';
 import { UpdateModal } from './components/UpdateModal';
+import { MockServerModal } from './components/MockServerModal';
+import { FlowRunnerModal } from './components/FlowRunnerModal';
 import pkg from '../package.json';
 
 const APP_VERSION = pkg.version;
@@ -234,6 +237,9 @@ export default function App() {
   const [saveModalNodeId, setSaveModalNodeId] = useState<string | null>(null);
   const [codeGenNodeId, setCodeGenNodeId] = useState<string | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [mockModalOpen, setMockModalOpen] = useState(false);
+  const [mockRunning, setMockRunning] = useState(false);
+  const [flowModalOpen, setFlowModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -2695,7 +2701,7 @@ export default function App() {
           <div
             data-tauri-drag-region
             className={`shrink-0 h-full flex items-center pr-2 transition-[padding] ${
-              isFullscreen
+              isFullscreen || !isMac
                 ? 'pl-2.5 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
                 : 'pl-[76px] duration-150 ease-out'
             }`}
@@ -3536,6 +3542,7 @@ export default function App() {
           appVersion={APP_VERSION}
           hasUpdate={hasVisibleUpdate}
           latestVersion={updateInfo?.latestVersion}
+          mockRunning={mockRunning}
           onToggleSidebar={() => setSidebarOpen((o) => !o)}
           onToggleHistory={() => {
             if (!sidebarOpen) {
@@ -3549,6 +3556,8 @@ export default function App() {
           onOpenEnvModal={() => setEnvModalOpen(true)}
           onOpenCookies={() => setCookiesModalOpen(true)}
           onOpenCurlImport={() => setCurlModalOpen(true)}
+          onOpenMockServer={() => setMockModalOpen(true)}
+          onOpenFlowRunner={() => setFlowModalOpen(true)}
           onOpenSettings={openSettings}
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenUpdate={() => {
@@ -4181,6 +4190,30 @@ export default function App() {
             onNotify={showToast}
           />
         )}
+
+        {/* Local Rust Mock Server Modal */}
+        <MockServerModal
+          open={mockModalOpen}
+          tree={nodes}
+          onClose={() => setMockModalOpen(false)}
+          onStatusChange={(s) => setMockRunning(s.running)}
+          onNotify={showToast}
+        />
+
+        {/* Multi-Step Test Flow Orchestration Modal */}
+        <FlowRunnerModal
+          open={flowModalOpen}
+          nodes={nodes}
+          activeEnv={activeEnv}
+          proxyMode={proxyMode}
+          customProxyUrl={customProxyUrl}
+          noProxy={noProxy}
+          timeoutMs={timeoutMs}
+          connectTimeoutMs={connectTimeoutMs}
+          verifySsl={verifySsl}
+          followRedirects={followRedirects}
+          onClose={() => setFlowModalOpen(false)}
+        />
 
         {/* Delete Confirmation Dialog */}
         {pendingDeleteId && (() => {

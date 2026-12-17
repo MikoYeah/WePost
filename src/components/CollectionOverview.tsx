@@ -6,7 +6,9 @@ import {
   ChevronRight,
   Download,
   FileArchive,
+  FileCode2,
   FilePlus,
+  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -27,6 +29,11 @@ import {
   type RunnerDataset,
 } from '../utils/dataset';
 import { formatDuration } from '../utils/format';
+import {
+  exportCollectionToHtmlDoc,
+  exportCollectionToOpenApi,
+  triggerTextDownload,
+} from '../utils/docExport';
 import { useI18n } from '../utils/i18n';
 import { AuthPanel } from './AuthPanel';
 import { MethodText } from './MethodBadge';
@@ -185,6 +192,44 @@ export function CollectionOverview({
           <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             {httpRequests.length > 0 && (
               <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const html = exportCollectionToHtmlDoc(node, nodes, activeEnv);
+                    const safe = node.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_');
+                    triggerTextDownload(`${safe}-api-docs.html`, html, 'text/html;charset=utf-8');
+                    onNotify?.(
+                      lang === 'zh'
+                        ? `已导出离线交互式 HTML 文档：${safe}-api-docs.html`
+                        : `Exported HTML API docs: ${safe}-api-docs.html`
+                    );
+                  }}
+                  className="h-7 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                  style={{ backgroundColor: 'var(--surface-subtle)' }}
+                  title={lang === 'zh' ? '导出单文件离线 HTML API 文档' : 'Export offline interactive HTML docs'}
+                >
+                  <FileText size={12.5} />
+                  <span>{lang === 'zh' ? 'HTML 文档' : 'HTML Docs'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const spec = exportCollectionToOpenApi(node, nodes, activeEnv);
+                    const safe = node.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_');
+                    triggerTextDownload(`${safe}-openapi.json`, spec, 'application/json;charset=utf-8');
+                    onNotify?.(
+                      lang === 'zh'
+                        ? `已导出 OpenAPI 3.0 规范：${safe}-openapi.json`
+                        : `Exported OpenAPI 3.0 spec: ${safe}-openapi.json`
+                    );
+                  }}
+                  className="h-7 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+                  style={{ backgroundColor: 'var(--surface-subtle)' }}
+                  title={lang === 'zh' ? '导出 OpenAPI 3.0 JSON' : 'Export OpenAPI 3.0 JSON'}
+                >
+                  <FileCode2 size={12.5} />
+                  <span>OpenAPI</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => datasetInputRef.current?.click()}

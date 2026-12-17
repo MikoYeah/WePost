@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import type { LogoPreset, SyncStatus, WorkspaceRecord } from '../types';
 import { useI18n } from '../utils/i18n';
-import { WePostLogo } from './WePostLogo';
 
 interface WorkspaceSwitcherProps {
   workspaces: WorkspaceRecord[];
@@ -33,7 +32,6 @@ export function WorkspaceSwitcher({
   workspaces,
   activeWorkspace,
   syncStatus,
-  logoPreset = 'sail',
   onSelectWorkspace,
   onCreateWorkspace,
   onRenameWorkspace,
@@ -106,10 +104,8 @@ export function WorkspaceSwitcher({
         onClick={() => setOpen((o) => !o)}
         className="h-6 px-2 rounded-md flex items-center gap-1.5 text-[12px] font-medium tracking-[-0.01em] text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer max-w-[172px]"
       >
-        {activeWorkspace.diskPath ? (
+        {activeWorkspace.diskPath && (
           <FolderSync size={13} className="text-[var(--text-secondary)] shrink-0" />
-        ) : (
-          <WePostLogo preset={logoPreset} size={13} className="shrink-0 text-[var(--text-primary)] opacity-85" />
         )}
         <span className="truncate">{getDisplayName(activeWorkspace)}</span>
         {activeWorkspace.diskPath && (
@@ -157,14 +153,8 @@ export function WorkspaceSwitcher({
                   }}
                 >
                   <div className="flex items-center gap-2 min-w-0 flex-1">
-                    {ws.diskPath ? (
+                    {ws.diskPath && (
                       <FolderSync size={13} className="text-[var(--text-muted)] shrink-0" />
-                    ) : (
-                      <WePostLogo
-                        preset={logoPreset}
-                        size={13}
-                        className="shrink-0 text-[var(--text-primary)] opacity-85"
-                      />
                     )}
                     <div className="min-w-0 flex-1">
                       {isRenaming ? (

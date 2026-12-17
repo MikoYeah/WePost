@@ -1,0 +1,27 @@
+# Scheduled API Monitoring Template for WePost CLI
+# Rename this file to `api-monitor.yml` and point `--workspace` to your `.wepost` folder.
+name: Scheduled API Monitor (WePost)
+
+on:
+  schedule:
+    # Run every 30 minutes
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run WePost API Checks
+        run: |
+          node cli/wepost.mjs run ./my-workspace --env Production --reporter junit --output monitor-report.xml
+      - name: Upload JUnit Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wepost-monitor-report
+          path: monitor-report.xml

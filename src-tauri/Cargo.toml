@@ -22,3 +22,4 @@ log = "0.4"
 tauri = { version = "2.13.0", features = [] }
 tokio = { version = "1.54.1", features = ["full"] }
 reqwest = "0.13.5"
+sha2 = "0.11"

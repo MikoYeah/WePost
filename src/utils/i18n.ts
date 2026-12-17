@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import { isMac } from './platform';
 import type { Language } from '../types';
 
 const zh = {
@@ -1161,6 +1162,9 @@ export function translate(
     for (const [k, v] of Object.entries(vars)) {
       text = text.replace(`{${k}}`, String(v));
     }
+  }
+  if (!isMac && text.includes('⌘')) {
+    text = text.replace(/⌘/g, 'Ctrl+');
   }
   return text;
 }

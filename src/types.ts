@@ -381,6 +381,7 @@ export interface UpdateCheckResult {
   recommendedAssetName?: string;
   recommendedAssetUrl?: string;
   recommendedAssetSize?: number;
+  checksumsUrl?: string;
 }
 
 export interface UpdateDownloadResult {

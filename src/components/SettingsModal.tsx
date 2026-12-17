@@ -38,6 +38,7 @@ import type {
   UpdateCheckResult,
 } from '../types';
 import { useI18n } from '../utils/i18n';
+import { formatShortcut } from '../utils/platform';
 import { WePostLogo } from './WePostLogo';
 
 export type SettingsTab = 'general' | 'appearance' | 'network' | 'plugins' | 'workspace' | 'shortcuts';
@@ -297,18 +298,18 @@ export function SettingsModal({
   ];
 
   const shortcuts: { keys: string; desc: string }[] = [
-    { keys: '⌘ ↵', desc: t('send') },
-    { keys: '⌘ K', desc: t('quickSwitcher') },
-    { keys: '⌘ S', desc: t('shortcutSave') },
-    { keys: '⌘ ,', desc: t('openSettings') },
-    { keys: '⌘ N', desc: t('newRequest') },
-    { keys: '⌘ I', desc: t('importCurl') },
-    { keys: '⌘ B', desc: t('toggleSidebar') },
-    { keys: '⌘ \\', desc: t('toggleSplit') },
-    { keys: '⌘ W', desc: language === 'zh' ? '关闭当前标签页' : 'Close active tab' },
-    { keys: '⌘ F', desc: t('searchResponse') },
+    { keys: formatShortcut('↵'), desc: t('send') },
+    { keys: formatShortcut('K'), desc: t('quickSwitcher') },
+    { keys: formatShortcut('S'), desc: t('shortcutSave') },
+    { keys: formatShortcut(','), desc: t('openSettings') },
+    { keys: formatShortcut('N'), desc: t('newRequest') },
+    { keys: formatShortcut('I'), desc: t('importCurl') },
+    { keys: formatShortcut('B'), desc: t('toggleSidebar') },
+    { keys: formatShortcut('\\'), desc: t('toggleSplit') },
+    { keys: formatShortcut('W'), desc: language === 'zh' ? '关闭当前标签页' : 'Close active tab' },
+    { keys: formatShortcut('F'), desc: t('searchResponse') },
     {
-      keys: '⌘ + / - / 0',
+      keys: formatShortcut('+ / - / 0'),
       desc: language === 'zh' ? '放大 / 缩小 / 重置响应与代码字号' : 'Zoom in / out / reset code font size',
     },
   ];

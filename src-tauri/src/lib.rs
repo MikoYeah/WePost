@@ -1,4 +1,5 @@
 mod bruno_import;
+mod mock_server;
 mod plugins;
 mod wepost_fs;
 
@@ -1647,6 +1648,8 @@ pub struct UpdateCheckResult {
     pub recommended_asset_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended_asset_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksums_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1986,11 +1989,17 @@ async fn check_app_update(
             recommended_asset_name: None,
             recommended_asset_url: None,
             recommended_asset_size: None,
+            checksums_url: None,
         });
     };
 
     let has_update = parse_semver_tuple(&latest_version) > parse_semver_tuple(&current_version);
     let picked = pick_platform_asset(&release.assets);
+    let checksums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
     let release_notes = if has_update {
         let cumulative = build_cumulative_release_notes(&releases, &current_version);
         if cumulative.is_empty() {
@@ -2018,6 +2027,7 @@ async fn check_app_update(
         recommended_asset_name: picked.map(|a| a.name.clone()),
         recommended_asset_url: picked.map(|a| a.browser_download_url.clone()),
         recommended_asset_size: picked.map(|a| a.size),
+        checksums_url,
     })
 }
 
@@ -2119,18 +2129,38 @@ fn resolve_macos_app_bundle() -> std::path::PathBuf {
     std::path::PathBuf::from("/Applications/WePost.app")
 }
 
+fn is_official_release_url(url: &str) -> bool {
+    url.starts_with(&format!("https://github.com/{}/", PUBLIC_RELEASE_REPO))
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn parse_expected_sha256(checksums_text: &str, filename: &str) -> Option<String> {
+    for line in checksums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == filename && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 #[tauri::command]
 async fn install_and_restart_update(
     app: AppHandle,
     url: String,
     filename: String,
+    checksums_url: Option<String>,
     proxy_mode: Option<String>,
     proxy_url: Option<String>,
 ) -> Result<UpdateInstallResult, String> {
-    if !(url.starts_with(&format!("https://github.com/{}/", PUBLIC_RELEASE_REPO))
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/"))
-    {
+    if !is_official_release_url(&url) {
         return Err("Update URL must originate from official WePost GitHub Releases".to_string());
     }
     let safe_name = Path::new(&filename)
@@ -2193,7 +2223,9 @@ async fn install_and_restart_update(
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
 
+    use sha2::{Digest, Sha256};
     use std::io::Write;
+    let mut hasher = Sha256::new();
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -2201,6 +2233,7 @@ async fn install_and_restart_update(
     {
         file.write_all(&chunk)
             .map_err(|e| format!("Failed writing update file: {}", e))?;
+        hasher.update(&chunk);
         downloaded += chunk.len() as u64;
         if last_emit.elapsed() >= Duration::from_millis(90) {
             let percent = total_bytes
@@ -2224,6 +2257,36 @@ async fn install_and_restart_update(
     if downloaded < 100_000 {
         let _ = fs::remove_file(&temp_installer);
         return Err("Downloaded installer appears incomplete or invalid".to_string());
+    }
+
+    if let Some(cs_url) = checksums_url.as_deref().filter(|u| is_official_release_url(u)) {
+        if let Ok(cs_resp) = client
+            .get(cs_url)
+            .header("User-Agent", format!("WePost/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if cs_resp.status().is_success() {
+                if let Ok(cs_text) = cs_resp.text().await {
+                    if let Some(expected) = parse_expected_sha256(&cs_text, &safe_name) {
+                        let actual: String = hasher
+                            .finalize()
+                            .iter()
+                            .map(|b| format!("{:02x}", b))
+                            .collect();
+                        if actual != expected {
+                            let _ = fs::remove_file(&temp_installer);
+                            return Err(format!(
+                                "Installer SHA-256 mismatch (expected {}, got {})",
+                                &expected[..12],
+                                &actual[..12]
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let _ = app.emit(
@@ -2644,6 +2707,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
+        .manage(mock_server::MockServerState::default())
         .invoke_handler(tauri::generate_handler![
             send_http_request,
             cancel_http_request,
@@ -2668,7 +2732,11 @@ pub fn run() {
             uninstall_plugin,
             pick_plugin_zip,
             pick_jar_files,
-            execute_plugin_request
+            execute_plugin_request,
+            mock_server::start_mock_server,
+            mock_server::update_mock_routes,
+            mock_server::stop_mock_server,
+            mock_server::get_mock_server_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -6,7 +6,7 @@ interface WePostLogoProps {
   className?: string;
 }
 
-export function WePostLogo({ preset = 'origami', size = 14, className = '' }: WePostLogoProps) {
+export function WePostLogo({ preset = 'sail', size = 14, className = '' }: WePostLogoProps) {
   switch (preset) {
     case 'origami':
       return (
