@@ -7,7 +7,7 @@ interface BackgroundLayerProps {
 }
 
 export function BackgroundLayer({ config, active, dark }: BackgroundLayerProps) {
-  if (!active || !config?.enabled || !config.imageDataUrl) {
+  if (!active || !config?.enabled || !config.imageDataUrl || !config.imageDataUrl.startsWith('data:image/')) {
     return null;
   }
 

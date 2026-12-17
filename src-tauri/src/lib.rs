@@ -1432,7 +1432,7 @@ async fn send_grpc_request(
     );
     header_map.insert(
         HeaderName::from_static("user-agent"),
-        HeaderValue::from_static("wepost-grpc/0.7.0"),
+        HeaderValue::from_static(concat!("wepost-grpc/", env!("CARGO_PKG_VERSION"))),
     );
 
     let req_key = payload
@@ -1896,7 +1896,6 @@ fn build_update_http_client(
     proxy_url: Option<&str>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(Duration::from_secs(10));
 
@@ -2355,7 +2354,15 @@ else
   if [ -e "${TARGET}.bak" ] && [ ! -e "$TARGET" ]; then
     mv "${TARGET}.bak" "$TARGET" 2>/dev/null || true
   fi
-  osascript -e "do shell script \"rm -rf '${TARGET}.bak' && ([ ! -e '${TARGET}' ] || mv '${TARGET}' '${TARGET}.bak') && ditto '${STAGED}' '${TARGET}' && rm -rf '${STAGED}' '${TARGET}.bak' && xattr -cr '${TARGET}'\" with administrator privileges" && open -n "$TARGET"
+  osascript - "$STAGED" "$TARGET" <<'APPLESCRIPT' && open -n "$TARGET"
+on run argv
+  set stagedPath to quoted form of (item 1 of argv)
+  set targetPath to quoted form of (item 2 of argv)
+  set bakPath to quoted form of ((item 2 of argv) & ".bak")
+  set cmd to "rm -rf " & bakPath & " && ([ ! -e " & targetPath & " ] || mv " & targetPath & " " & bakPath & ") && (ditto " & stagedPath & " " & targetPath & " || (([ ! -e " & targetPath & " ] && [ -e " & bakPath & " ] && mv " & bakPath & " " & targetPath & "); exit 1)) && rm -rf " & stagedPath & " " & bakPath & " && xattr -cr " & targetPath
+  do shell script cmd with administrator privileges
+end run
+APPLESCRIPT
 fi
 "#;
 

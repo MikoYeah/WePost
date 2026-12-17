@@ -151,7 +151,7 @@ export type UiDensity = 'compact' | 'default' | 'comfortable';
 
 export type BackgroundScope = 'window' | 'sidebar' | 'workspace' | 'response';
 export type BackgroundFit = 'cover' | 'contain' | 'repeat';
-export type BackgroundPosition = 'center' | 'top' | 'bottom' | 'right';
+export type BackgroundPosition = 'center' | 'top' | 'bottom' | 'left' | 'right';
 
 export interface CustomBackgroundConfig {
   enabled: boolean;

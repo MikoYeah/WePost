@@ -1,19 +1,23 @@
 ## 更新日志（中文）
 
-### 交互体验优化
-- **请求区与响应区滚动条常驻显示**：当接口入参、长 JSON 响应、文档或时间线内容超出视口时，滚动条保持常驻可见，不再快速消失；同时将可拖拽热区加宽至 9px（内嵌精致圆角滑块），鼠标拖拽定位更轻松顺手。
-- **延长侧边栏滚动条停留时间**：侧边栏自动隐藏滚动条延迟从 750ms 延长至 1.4s，兼顾清爽视觉与拖动便利。
+### WePost v0.8.5
+- **轻量原生 API 调试客户端**：基于 Tauri v2 + Rust (`reqwest`/`tokio`) + React 19 + CodeMirror 6，支持 HTTP、GraphQL、SSE、WebSocket、原生 gRPC 与可扩展插件（含 Java RPC 插件）。
+- **本地优先与 AI 原生**：支持 `.wepost` 文件工作区与零依赖 MCP Server（`cli/wepost-mcp.mjs`），可直接接入 Antigravity / Claude Code / Cursor 进行接口测试。
+- **体验与安全优化**：常驻滚动条与加宽拖拽热区、自定义背景图（含位置/透明度/模糊度调节与防溢出校验）、自动更新启用严格 TLS 证书校验。
 
 ### 安装说明
-- **macOS**：在 `v0.8.4` 中点击「检查更新 → 立即更新并重启」即可一键静默升级至 `v0.8.5`。
+- **macOS**：下载对应架构的 `.dmg`（Apple Silicon 选 `aarch64`，Intel 选 `x64`）拖入 Applications；首次打开如遇提示可执行 `xattr -cr /Applications/WePost.app`。
+- **Windows / Linux**：下载 `.exe`/`.msi` 或 `.AppImage`/`.deb`/`.rpm` 直接安装。
 
 ---
 
 ## Release Notes (English)
 
-### UX Improvements
-- **Persistent Scrollbars for Request & Response Panes**: Scrollbars in the main workspace (Request Editor, Plugin Workspace, Response Viewer, and CodeMirror) now stay visible whenever content overflows, with a wider 9px grab target and refined inset pill thumb for effortless dragging.
-- **Longer Sidebar Scrollbar Fade Delay**: Extended sidebar auto-hide scrollbar timeout from 750ms to 1.4s.
+### WePost v0.8.5
+- **Lightweight Native API Client**: Built with Tauri v2 + Rust (`reqwest`/`tokio`) + React 19 + CodeMirror 6, supporting HTTP, GraphQL, SSE, WebSocket, native gRPC, and extensible plugins (including Java RPC).
+- **Local-First & AI-Native**: Plain-text `.wepost` workspace sync and a zero-dependency stdio MCP Server (`cli/wepost-mcp.mjs`) for AI coding agents.
+- **UX & Security Improvements**: Persistent scrollbars with wider grab targets, customizable workspace backgrounds with validation, and strict TLS verification for app updates.
 
 ### Installation Notes
-- **macOS**: Click **Check for Updates → Update & Restart** inside `v0.8.4` for silent in-place upgrade to `v0.8.5`.
+- **macOS**: Download the matching `.dmg` (`aarch64` for Apple Silicon, `x64` for Intel) and drag `WePost.app` to Applications.
+- **Windows / Linux**: Install via `.exe`/`.msi` or `.AppImage`/`.deb`/`.rpm`.

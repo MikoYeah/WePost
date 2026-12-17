@@ -253,7 +253,7 @@ export const DEFAULT_PREFS: UserPrefs = {
   language: detectDefaultLanguage(),
   themeMode: 'light',
   colorTheme: 'graphite',
-  logoPreset: 'sail',
+  logoPreset: 'origami',
   uiFontFamily: 'system',
   uiFontCustom: '',
   uiFontSize: 13,

@@ -220,15 +220,27 @@ export function SettingsModal({
   const [pluginConfigDraft, setPluginConfigDraft] = useState<Record<string, unknown>>({});
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
   const [importingPlugin, setImportingPlugin] = useState(false);
+  const [bgError, setBgError] = useState<string | null>(null);
+  const [bgDragging, setBgDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bgImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleBackgroundFile = (file: File) => {
-    if (!file.type.startsWith('image/')) return;
+    setBgError(null);
+    if (!file.type.startsWith('image/')) {
+      setBgError(language === 'zh' ? '请选择图片文件（PNG / JPG / WebP 等）' : 'Please select an image file');
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => {
+      setBgError(language === 'zh' ? '读取图片失败，请重试' : 'Failed to read image file');
+    };
     reader.onload = () => {
       const rawUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!rawUrl) return;
+      if (!rawUrl.startsWith('data:image/')) {
+        setBgError(language === 'zh' ? '不支持的图片格式' : 'Unsupported image format');
+        return;
+      }
       const img = new window.Image();
       img.onload = () => {
         const maxDim = 1920;
@@ -244,6 +256,14 @@ export function SettingsModal({
             finalUrl = canvas.toDataURL('image/webp', 0.84);
           }
         }
+        if (finalUrl.length > 2_500_000) {
+          setBgError(
+            language === 'zh'
+              ? '图片体积过大，请选择更小的图片（压缩后需小于 2.5 MB）'
+              : 'Image is too large even after compression (max 2.5 MB)'
+          );
+          return;
+        }
         onChangeCustomBackground({
           ...customBackground,
           enabled: true,
@@ -252,12 +272,7 @@ export function SettingsModal({
         });
       };
       img.onerror = () => {
-        onChangeCustomBackground({
-          ...customBackground,
-          enabled: true,
-          imageDataUrl: rawUrl,
-          fileName: file.name,
-        });
+        setBgError(language === 'zh' ? '图片解析失败，请更换其他图片' : 'Could not decode image');
       };
       img.src = rawUrl;
     };
@@ -984,14 +999,22 @@ export function SettingsModal({
                   />
 
                   <div
-                    onDragOver={(e) => e.preventDefault()}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setBgDragging(true);
+                    }}
+                    onDragLeave={() => setBgDragging(false)}
                     onDrop={(e) => {
                       e.preventDefault();
+                      setBgDragging(false);
                       const file = e.dataTransfer.files?.[0];
                       if (file) handleBackgroundFile(file);
                     }}
                     className="flex items-center gap-3 p-2 rounded-[8px] border border-dashed transition-colors hover:border-[var(--border-focus)]"
-                    style={{ borderColor: 'var(--border-subtle)' }}
+                    style={{
+                      borderColor: bgDragging ? 'var(--accent)' : 'var(--border-subtle)',
+                      backgroundColor: bgDragging ? 'var(--surface-subtle)' : undefined,
+                    }}
                   >
                     {customBackground.imageDataUrl ? (
                       <div
@@ -1054,6 +1077,10 @@ export function SettingsModal({
                       )}
                     </div>
                   </div>
+
+                  {bgError && (
+                    <p className="text-[11px] text-rose-500">{bgError}</p>
+                  )}
 
                   {customBackground.imageDataUrl && (
                     <div
@@ -1154,6 +1181,7 @@ export function SettingsModal({
                               { id: 'center' as BackgroundPosition, zh: '居中', en: 'Center' },
                               { id: 'top' as BackgroundPosition, zh: '顶部', en: 'Top' },
                               { id: 'bottom' as BackgroundPosition, zh: '底部', en: 'Bottom' },
+                              { id: 'left' as BackgroundPosition, zh: '左侧', en: 'Left' },
                               { id: 'right' as BackgroundPosition, zh: '右侧', en: 'Right' },
                             ]
                           ).map((opt) => {

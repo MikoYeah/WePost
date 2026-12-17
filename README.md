@@ -78,7 +78,8 @@ npm run tauri build -- --bundles dmg
 | `⌘ S` | Save current request |
 | `⌘ K` | Command palette / quick switch |
 | `⌘ +` / `⌘ -` / `⌘ 0` | Zoom editor font size in / out / reset |
-| `⌘ \` | Toggle sidebar |
+| `⌘ B` | Toggle sidebar |
+| `⌘ \` | Toggle horizontal / vertical split layout |
 
 ## Installation & Platform Notes
 
