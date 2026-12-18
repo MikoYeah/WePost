@@ -97,7 +97,11 @@ Download the latest native installer from [GitHub Releases](https://github.com/M
 
 ## License
 
-MIT License — see [LICENSE](./LICENSE).
+WePost is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only).
+
+Versions released before 2026-12-18 were available under the MIT License; that grant remains valid for those versions. From this change onward, the project is distributed under the GPL-3.0-only.
+
+Contributions are welcome and are accepted under our [Contributor License Agreement](CLA.md) — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Version
 
