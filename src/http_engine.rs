@@ -67,17 +67,15 @@ pub async fn execute_request(
         .collect();
 
     if !enabled_params.is_empty() {
-        let qs: String = enabled_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
-        if url_with_params.contains('?') {
-            url_with_params.push('&');
-        } else {
-            url_with_params.push('?');
+        let mut req_url = reqwest::Url::parse(&url_with_params)
+            .map_err(|e| format!("无效请求 URL: {e}"))?;
+        {
+            let mut pairs = req_url.query_pairs_mut();
+            for (k, v) in &enabled_params {
+                pairs.append_pair(k, v);
+            }
         }
-        url_with_params.push_str(&qs);
+        url_with_params = req_url.to_string();
     }
 
     let method = Method::from_bytes(node.method_str().to_uppercase().as_bytes())
