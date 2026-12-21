@@ -276,6 +276,7 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
             Some(formatted_body)
         },
         body_type: Some(body_type),
+        form_params: vec![],
         auth,
         plugin_protocol: None,
         plugin_payload: None,

@@ -1,4 +1,4 @@
-use crate::model::{EnvConfig, HttpResponseData, ProxyConfig, TreeNode};
+use crate::model::{CookieRecord, EnvConfig, HttpResponseData, ProxyConfig, TreeNode};
 use reqwest::Method;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -32,6 +32,9 @@ pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    if content_type.contains("event-stream") || trimmed.starts_with("data:") {
+        return format_sse_stream(trimmed);
+    }
     if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Ok(pretty) = serde_json::to_string_pretty(&val) {
@@ -42,11 +45,85 @@ pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
     raw.to_string()
 }
 
+/// Parse SSE (`text/event-stream`) chunks and stitch AI/LLM `delta.content` or `text` tokens.
+pub fn format_sse_stream(raw: &str) -> String {
+    let mut stitched = String::new();
+    let mut event_count = 0usize;
+    for line in raw.lines() {
+        let l = line.trim();
+        let Some(data) = l.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        event_count += 1;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+            // OpenAI chat completion delta
+            if let Some(c) = val
+                .pointer("/choices/0/delta/content")
+                .and_then(|v| v.as_str())
+            {
+                stitched.push_str(c);
+            } else if let Some(c) = val.pointer("/delta/text").and_then(|v| v.as_str()) {
+                // Anthropic SSE delta
+                stitched.push_str(c);
+            } else if let Some(c) = val
+                .pointer("/candidates/0/content/parts/0/text")
+                .and_then(|v| v.as_str())
+            {
+                // Gemini SSE delta
+                stitched.push_str(c);
+            }
+        }
+    }
+    if !stitched.is_empty() {
+        format!(
+            "=== AI SSE 流式合并内容 ({event_count} events) ===\n{stitched}\n\n=== 原始 SSE 事件流 ===\n{raw}"
+        )
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Extract `Set-Cookie` headers from a response into `CookieRecord` items.
+pub fn extract_set_cookies(final_url: &str, headers: &[(String, String)]) -> Vec<CookieRecord> {
+    let domain = reqwest::Url::parse(final_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    if domain.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let first = v.split(';').next().unwrap_or("").trim();
+        if let Some((name, val)) = first.split_once('=') {
+            let n = name.trim().to_string();
+            if !n.is_empty() {
+                out.push(CookieRecord {
+                    id: crate::model::new_id(),
+                    domain: domain.clone(),
+                    name: n,
+                    value: val.trim().to_string(),
+                    path: "/".to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
 pub async fn execute_request(
     node: TreeNode,
     env: Option<EnvConfig>,
     proxy_mode: String,
     proxy_config: ProxyConfig,
+    cookies: &[CookieRecord],
 ) -> Result<HttpResponseData, String> {
     let vars = env.map(|e| e.vars).unwrap_or_default();
     let raw_url = resolve_template(node.url_str(), &vars).trim().to_string();
@@ -173,18 +250,97 @@ pub async fn execute_request(
         }
     }
 
+    // Auto-attach matching Cookie Jar entries if user didn't set an explicit Cookie header
+    let has_cookie_hdr = node
+        .headers
+        .iter()
+        .any(|h| h.enabled && h.key.eq_ignore_ascii_case("cookie"));
+    if !has_cookie_hdr && !cookies.is_empty() {
+        if let Ok(parsed_url) = reqwest::Url::parse(&url_with_params) {
+            if let Some(host) = parsed_url.host_str() {
+                let matched: Vec<String> = cookies
+                    .iter()
+                    .filter(|c| host == c.domain || host.ends_with(&format!(".{}", c.domain)))
+                    .map(|c| format!("{}={}", c.name, c.value))
+                    .collect();
+                if !matched.is_empty() {
+                    req_builder = req_builder.header("Cookie", matched.join("; "));
+                }
+            }
+        }
+    }
+
     let body_type = node.body_type_str();
     if method != Method::GET && body_type != "none" {
-        let raw_body = resolve_template(node.body_str(), &vars);
-        let body = if body_type == "json" {
-            crate::toolbox::strip_json_comments(&raw_body)
+        if body_type == "urlencoded" {
+            let encoded: Vec<String> = node
+                .form_params
+                .iter()
+                .filter(|p| p.enabled && !p.key.trim().is_empty())
+                .map(|p| {
+                    let k = resolve_template(&p.key, &vars);
+                    let v = resolve_template(&p.value, &vars);
+                    format!("{}={}", url_encode_component(&k), url_encode_component(&v))
+                })
+                .collect();
+            if !has_ct {
+                req_builder =
+                    req_builder.header("Content-Type", "application/x-www-form-urlencoded");
+            }
+            req_builder = req_builder.body(encoded.join("&"));
+        } else if body_type == "form-data" {
+            let boundary = format!("----WePostBoundary{}", crate::model::new_id().replace('-', ""));
+            let mut multipart_bytes: Vec<u8> = Vec::new();
+            for p in &node.form_params {
+                if !p.enabled || p.key.trim().is_empty() {
+                    continue;
+                }
+                let k = resolve_template(&p.key, &vars);
+                let v = resolve_template(&p.value, &vars);
+                multipart_bytes.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                if let Some(file_path) = v.strip_prefix('@') {
+                    let path = std::path::Path::new(file_path.trim());
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file.bin");
+                    let content = std::fs::read(path)
+                        .map_err(|e| format!("读取上传文件 `{file_path}` 失败: {e}"))?;
+                    multipart_bytes.extend_from_slice(
+                        format!(
+                            "Content-Disposition: form-data; name=\"{k}\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                    multipart_bytes.extend_from_slice(&content);
+                    multipart_bytes.extend_from_slice(b"\r\n");
+                } else {
+                    multipart_bytes.extend_from_slice(
+                        format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                            .as_bytes(),
+                    );
+                }
+            }
+            multipart_bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            if !has_ct {
+                req_builder = req_builder.header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                );
+            }
+            req_builder = req_builder.body(multipart_bytes);
         } else {
-            raw_body
-        };
-        if !has_ct && body_type == "json" {
-            req_builder = req_builder.header("Content-Type", "application/json");
+            let raw_body = resolve_template(node.body_str(), &vars);
+            let body = if body_type == "json" {
+                crate::toolbox::strip_json_comments(&raw_body)
+            } else {
+                raw_body
+            };
+            if !has_ct && body_type == "json" {
+                req_builder = req_builder.header("Content-Type", "application/json");
+            }
+            req_builder = req_builder.body(body);
         }
-        req_builder = req_builder.body(body);
     }
 
     let started = Instant::now();
@@ -345,6 +501,118 @@ pub async fn check_latest_release() -> Result<(String, String), String> {
         .unwrap_or("https://github.com/MikoYeah/WePost/releases")
         .to_string();
     Ok((tag, url))
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchReport {
+    pub total: usize,
+    pub ok: usize,
+    pub fail: usize,
+    pub total_ms: u64,
+    pub qps: f64,
+    pub min_ms: u64,
+    pub avg_ms: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub p99_ms: u64,
+    pub max_ms: u64,
+}
+
+/// High-concurrency Pure Rust + Tokio load benchmark for the active HTTP request.
+pub async fn run_load_benchmark(
+    node: TreeNode,
+    env: Option<EnvConfig>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
+    cookies: Vec<CookieRecord>,
+    concurrency: usize,
+    total_requests: usize,
+) -> BenchReport {
+    let conc = concurrency.clamp(1, 200);
+    let total = total_requests.clamp(1, 2000);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(conc));
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(total);
+
+    for _ in 0..total {
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let n = node.clone();
+        let e = env.clone();
+        let pm = proxy_mode.clone();
+        let pc = proxy_config.clone();
+        let ck = cookies.clone();
+        handles.push(tokio::spawn(async move {
+            let _p = permit;
+            let t0 = Instant::now();
+            let res = execute_request(n, e, pm, pc, &ck).await;
+            let ms = t0.elapsed().as_millis() as u64;
+            let is_ok = res.is_ok_and(|r| (200..400).contains(&r.status));
+            (is_ok, ms)
+        }));
+    }
+
+    let mut latencies = Vec::with_capacity(total);
+    let mut ok = 0usize;
+    let mut fail = 0usize;
+    for h in handles {
+        if let Ok((is_ok, ms)) = h.await {
+            if is_ok {
+                ok += 1;
+            } else {
+                fail += 1;
+            }
+            latencies.push(ms);
+        } else {
+            fail += 1;
+        }
+    }
+    let total_ms = started.elapsed().as_millis().max(1) as u64;
+    latencies.sort_unstable();
+    let min_ms = *latencies.first().unwrap_or(&0);
+    let max_ms = *latencies.last().unwrap_or(&0);
+    let avg_ms = if latencies.is_empty() {
+        0
+    } else {
+        latencies.iter().sum::<u64>() / latencies.len() as u64
+    };
+    let pct = |p: f64| -> u64 {
+        if latencies.is_empty() {
+            return 0;
+        }
+        let idx = (((latencies.len() as f64) * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(latencies.len() - 1);
+        latencies[idx]
+    };
+    let qps = (total as f64) / (total_ms as f64 / 1000.0);
+
+    BenchReport {
+        total,
+        ok,
+        fail,
+        total_ms,
+        qps,
+        min_ms,
+        avg_ms,
+        p50_ms: pct(0.50),
+        p95_ms: pct(0.95),
+        p99_ms: pct(0.99),
+        max_ms,
+    }
 }
 
 #[cfg(test)]

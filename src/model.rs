@@ -70,6 +70,8 @@ pub struct TreeNode {
     #[serde(default)]
     pub body_type: Option<String>,
     #[serde(default)]
+    pub form_params: Vec<KVItem>,
+    #[serde(default)]
     pub auth: Option<AuthConfig>,
     #[serde(default)]
     pub plugin_protocol: Option<String>,
@@ -188,6 +190,22 @@ impl Default for ProxyConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CookieRecord {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub domain: String,
+    pub name: String,
+    pub value: String,
+    #[serde(default = "default_cookie_path")]
+    pub path: String,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProxyProfile {
     #[serde(default = "new_id")]
     pub id: String,
@@ -225,6 +243,22 @@ pub struct AppData {
     pub expanded_ids: Vec<String>,
     #[serde(default)]
     pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub cookies: Vec<CookieRecord>,
+    #[serde(default = "default_language")]
+    pub language: String, // "zh" | "en"
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+}
+
+fn default_language() -> String {
+    "zh".to_string()
+}
+
+fn default_mcp_port() -> u16 {
+    4524
 }
 
 fn default_theme_mode() -> String {
@@ -265,6 +299,7 @@ impl Default for AppData {
                 params: vec![],
                 body: None,
                 body_type: None,
+                form_params: vec![],
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
@@ -290,6 +325,7 @@ impl Default for AppData {
                 params: vec![],
                 body: None,
                 body_type: Some("none".to_string()),
+                form_params: vec![],
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
@@ -315,6 +351,7 @@ impl Default for AppData {
                 params: vec![],
                 body: Some("{\n  \"title\": \"WePost GPUI\",\n  \"body\": \"Pure Rust GPU-accelerated API Client\",\n  \"userId\": 1\n}".to_string()),
                 body_type: Some("json".to_string()),
+                form_params: vec![],
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
@@ -368,6 +405,10 @@ impl Default for AppData {
             active_req_id: None,
             expanded_ids: Vec::new(),
             history: Vec::new(),
+            cookies: Vec::new(),
+            language: "zh".to_string(),
+            mcp_enabled: false,
+            mcp_port: 4524,
         }
     }
 }

@@ -85,12 +85,104 @@ fn backfill_missing_plugin_fields(data: &mut AppData) -> bool {
     updated
 }
 
+/// Atomically writes `data.json` via temp file + rename, and keeps rolling snapshots in `backups/`.
 pub fn save_app_data(data: &AppData) -> Result<(), String> {
     let dir = app_data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
     let json = serde_json::to_string_pretty(data)
         .map_err(|e| format!("Failed to serialize data: {e}"))?;
-    fs::write(data_file_path(), json).map_err(|e| format!("Failed to write data: {e}"))
+    let target = data_file_path();
+    let tmp = dir.join("data.json.tmp");
+    fs::write(&tmp, &json).map_err(|e| format!("Failed to write temp data: {e}"))?;
+    fs::rename(&tmp, &target).map_err(|e| format!("Failed to commit data.json: {e}"))?;
+
+    // Rolling backup (at most once every 5 minutes, keeping latest 10 snapshots)
+    let backup_dir = dir.join("backups");
+    let _ = fs::create_dir_all(&backup_dir);
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bucket = now_sec / 300;
+    let snap_path = backup_dir.join(format!("data_{bucket}.json"));
+    if !snap_path.exists() {
+        let _ = fs::write(&snap_path, &json);
+        if let Ok(rd) = fs::read_dir(&backup_dir) {
+            let mut snaps: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                .collect();
+            snaps.sort();
+            while snaps.len() > 10 {
+                if let Some(old) = snaps.first().cloned() {
+                    let _ = fs::remove_file(old);
+                    snaps.remove(0);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Export a workspace into a Git-friendly directory structure (one readable JSON file per request).
+pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<usize, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    let envs_json = serde_json::to_string_pretty(&ws.envs)
+        .map_err(|e| format!("序列化环境失败: {e}"))?;
+    fs::write(out_dir.join("environments.json"), envs_json)
+        .map_err(|e| format!("写入 environments.json 失败: {e}"))?;
+
+    let mut count = 0usize;
+    for node in &ws.nodes {
+        if !node.is_request() {
+            continue;
+        }
+        // Build safe folder path from ancestors
+        let mut parts = Vec::new();
+        let mut cur_parent = node.parent_id.as_deref();
+        let mut guard = 0;
+        while let Some(pid) = cur_parent {
+            guard += 1;
+            if guard > 12 {
+                break;
+            }
+            if let Some(p) = ws.nodes.iter().find(|n| n.id == pid) {
+                parts.push(sanitize_filename(&p.name));
+                cur_parent = p.parent_id.as_deref();
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        let mut folder = out_dir.to_path_buf();
+        for seg in parts {
+            folder = folder.join(seg);
+        }
+        fs::create_dir_all(&folder).map_err(|e| format!("创建目录失败: {e}"))?;
+        let fname = format!("{}_{}.wepost.json", sanitize_filename(&node.name), &node.id[..node.id.len().min(6)]);
+        let content = serde_json::to_string_pretty(node)
+            .map_err(|e| format!("序列化请求失败: {e}"))?;
+        fs::write(folder.join(fname), content).map_err(|e| format!("写入文件失败: {e}"))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        "untitled".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
 }
 
 fn find_files_named(root: &Path, target_name: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
