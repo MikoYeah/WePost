@@ -140,8 +140,14 @@ pub struct AppData {
     pub active_workspace_id: String,
     #[serde(default)]
     pub dark_mode: bool,
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String, // "studio" | "nordic" | "warm"
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String, // "auto" | "direct"
+}
+
+fn default_theme_preset() -> String {
+    "studio".to_string()
 }
 
 fn default_proxy_mode() -> String {
@@ -252,6 +258,7 @@ impl Default for AppData {
             workspaces: vec![ws],
             active_workspace_id: "ws_default".to_string(),
             dark_mode: false,
+            theme_preset: "studio".to_string(),
             proxy_mode: "auto".to_string(),
         }
     }
