@@ -23,7 +23,7 @@ const C = {
 
 function printHelp() {
   console.log(`
-${C.bold}WePost CLI v0.1.0${C.reset} — Native .wepost Collection & CI Runner
+${C.bold}WePost CLI v0.1.1${C.reset} — Native .wepost Collection & CI Runner
 
 ${C.bold}Usage:${C.reset}
   wepost run <dir> [options]

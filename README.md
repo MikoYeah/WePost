@@ -105,4 +105,4 @@ Contributions are welcome and are accepted under our [Contributor License Agreem
 
 ## Version
 
-Current release: **`v0.1.0`**
+Current release: **`v0.1.1`**
