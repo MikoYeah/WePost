@@ -1151,58 +1151,78 @@ impl WePostApp {
                                 }),
                             ),
                     )
-                    .child(
+                    .child(if self.active_field == ActiveField::ReqName {
                         div()
-                            .id("topbar-breadcrumb")
-                            .flex_1()
-                            .min_w_0()
+                            .id("topbar-req-rename")
+                            .w(px(240.0))
                             .h(px(24.0))
-                            .px(px(6.0))
-                            .rounded(px(5.0))
-                            .bg(if self.active_field == ActiveField::ReqName {
-                                theme.bg_input
-                            } else {
-                                gpui::transparent_black()
-                            })
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.bg_input)
                             .border_1()
-                            .border_color(if self.active_field == ActiveField::ReqName {
-                                theme.border_focus
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme.bg_hover))
+                            .border_color(theme.border_focus)
                             .flex()
                             .items_center()
                             .cursor_text()
                             .text_size(px(12.0))
-                            .text_color(if self.active_field == ActiveField::ReqName {
-                                theme.text_primary
-                            } else {
-                                theme.text_muted
-                            })
+                            .text_color(theme.text_primary)
                             .whitespace_nowrap()
                             .truncate()
-                            .child(if self.active_field == ActiveField::ReqName {
-                                format!(
-                                    "{}|",
-                                    self.active_request()
-                                        .map(|r| r.name.as_str())
-                                        .unwrap_or("")
-                                )
-                            } else {
-                                breadcrumb
+                            .child(format!(
+                                "{}|",
+                                self.active_request()
+                                    .map(|r| r.name.as_str())
+                                    .unwrap_or("")
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    if this.active_req_id.is_some() {
-                                        cx.stop_propagation();
-                                        this.active_field = ActiveField::ReqName;
-                                        cx.notify();
-                                    }
-                                }),
-                            ),
-                    ),
+                            .into_any_element()
+                    } else {
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(breadcrumb),
+                            )
+                            .when(self.active_req_id.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-rename-req")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
+                                        .flex_shrink_0()
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .child(icon_svg(
+                                            "icons/pencil.svg",
+                                            px(11.0),
+                                            theme.text_muted,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.active_field = ActiveField::ReqName;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                            })
+                            .into_any_element()
+                    }),
             )
             .child(
                 div()
