@@ -2658,7 +2658,14 @@ impl WePostApp {
                         let node_id = node.id.clone();
                         let ctx_id = node.id.clone();
                         let del_id = node.id.clone();
-                        let indent = px(8.0 + (depth.min(5) as f32) * 13.0);
+                        let capped_depth = depth.min(5);
+                        let base_indent = 8.0 + (capped_depth as f32) * 14.0;
+                        // Align request badges under sibling folder icons (past the chevron slot)
+                        let indent = px(if is_req && capped_depth > 0 {
+                            base_indent + 14.0
+                        } else {
+                            base_indent
+                        });
 
                         let row = div()
                             .id(SharedString::from(format!("tree-{}", node.id)))
@@ -2679,6 +2686,16 @@ impl WePostApp {
                                 gpui::transparent_black()
                             })
                             .relative()
+                            .children((0..capped_depth).map(|lvl| {
+                                let gx = 8.0 + (lvl as f32) * 14.0 + 6.0;
+                                div()
+                                    .absolute()
+                                    .left(px(gx))
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .w(px(1.0))
+                                    .bg(theme.border_hairline)
+                            }))
                             .when(is_active, |d| {
                                 d.child(
                                     div()
@@ -8247,8 +8264,13 @@ impl WePostApp {
         }
     }
 
-    fn render_context_menu(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some((node_id, x, y)) = self.ctx_menu.clone() else {
+    fn render_context_menu(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((node_id, raw_x, raw_y)) = self.ctx_menu.clone() else {
             return div().into_any_element();
         };
         let Some(node) = self
@@ -8259,6 +8281,19 @@ impl WePostApp {
             return div().into_any_element();
         };
         let is_req = node.is_request();
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 176.0_f32;
+        let menu_h = if is_req { 168.0_f32 } else { 112.0_f32 };
+        let rx: f32 = raw_x.into();
+        let ry: f32 = raw_y.into();
+        let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = if ry + menu_h + 12.0 > vp_h {
+            (ry - menu_h).max(44.0)
+        } else {
+            ry.max(44.0)
+        };
         let id1 = node.id.clone();
         let id2 = node.id.clone();
         let id3 = node.id.clone();
@@ -8269,8 +8304,8 @@ impl WePostApp {
             .id("ctx-menu-wrap")
             .occlude()
             .absolute()
-            .left(x)
-            .top(y)
+            .left(px(clamped_x))
+            .top(px(clamped_y))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(animate_popover(
                 "anim-ctx-menu",
@@ -9274,7 +9309,7 @@ impl Render for WePostApp {
                 d.child(self.render_popup_menu(&theme, cx))
             })
             .when(self.ctx_menu.is_some(), |d| {
-                d.child(self.render_context_menu(&theme, cx))
+                d.child(self.render_context_menu(&theme, window, cx))
             })
             .when(self.cmd_palette_open, |d| {
                 d.child(self.render_command_palette(&theme, cx))
