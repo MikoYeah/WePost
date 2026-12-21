@@ -25,6 +25,29 @@ pub fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfig {
+    #[serde(rename = "type", default = "default_auth_type")]
+    pub auth_type: String, // "none" | "bearer" | "basic" | "apikey"
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub api_key_name: Option<String>,
+    #[serde(default)]
+    pub api_key_value: Option<String>,
+    #[serde(default)]
+    pub api_key_in: Option<String>, // "header" | "query"
+}
+
+fn default_auth_type() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeNode {
@@ -46,6 +69,12 @@ pub struct TreeNode {
     pub body: Option<String>,
     #[serde(default)]
     pub body_type: Option<String>,
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+    #[serde(default)]
+    pub plugin_protocol: Option<String>,
+    #[serde(default)]
+    pub plugin_payload: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub docs: Option<String>,
     #[serde(default)]
@@ -137,6 +166,9 @@ impl Default for AppData {
                 params: vec![],
                 body: None,
                 body_type: None,
+                auth: None,
+                plugin_protocol: None,
+                plugin_payload: None,
                 docs: None,
                 is_draft: None,
             },
@@ -157,6 +189,9 @@ impl Default for AppData {
                 params: vec![],
                 body: None,
                 body_type: Some("none".to_string()),
+                auth: None,
+                plugin_protocol: None,
+                plugin_payload: None,
                 docs: Some("# Get Sample Post\n\nPress Cmd+Enter or click Send to execute via pure Rust reqwest.".to_string()),
                 is_draft: None,
             },
@@ -177,6 +212,9 @@ impl Default for AppData {
                 params: vec![],
                 body: Some("{\n  \"title\": \"WePost GPUI\",\n  \"body\": \"Pure Rust GPU-accelerated API Client\",\n  \"userId\": 1\n}".to_string()),
                 body_type: Some("json".to_string()),
+                auth: None,
+                plugin_protocol: None,
+                plugin_payload: None,
                 docs: None,
                 is_draft: None,
             },

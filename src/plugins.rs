@@ -1,0 +1,437 @@
+use crate::model::{HttpResponseData, TreeNode};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginExecutorConfig {
+    pub command: String,
+    #[serde(default)]
+    pub default_command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginFieldDef {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub protocol_id: String,
+    pub protocol_label: String,
+    #[serde(default)]
+    pub protocol_badge: Option<String>,
+    pub executor: PluginExecutorConfig,
+    #[serde(default)]
+    pub config_fields: Vec<PluginFieldDef>,
+    #[serde(default)]
+    pub request_fields: Vec<PluginFieldDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistryEntry {
+    enabled: bool,
+    #[serde(default)]
+    config: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    installed_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginRegistry {
+    #[serde(default)]
+    plugins: HashMap<String, RegistryEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledPlugin {
+    pub manifest: PluginManifest,
+    pub enabled: bool,
+    pub config: HashMap<String, serde_json::Value>,
+    pub plugin_dir: PathBuf,
+}
+
+pub fn plugins_root_dir() -> PathBuf {
+    let dir = crate::storage::app_data_dir().join("plugins");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir failed: {e}"))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read_dir failed: {e}"))?;
+    for entry in entries.flatten() {
+        let s = entry.path();
+        let d = dst.join(entry.file_name());
+        if s.is_dir() {
+            copy_dir_recursive(&s, &d)?;
+        } else if s.is_file() {
+            fs::copy(&s, &d).map_err(|e| format!("copy failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Auto-migrates plugins from WePost v0.1 or Vela if the GPUI plugins directory has none yet.
+pub fn sync_legacy_plugins_if_needed() -> usize {
+    let dst = plugins_root_dir();
+    let has_any = fs::read_dir(&dst)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.path().is_dir() && e.path().join("plugin.json").is_file())
+        })
+        .unwrap_or(false);
+    if has_any {
+        return 0;
+    }
+
+    let Some(data_base) = dirs::data_dir() else {
+        return 0;
+    };
+    let candidates = [
+        data_base.join("com.wepost.apiclient/plugins"),
+        data_base.join("com.vela.apiclient/plugins"),
+    ];
+
+    let mut migrated = 0;
+    for src in candidates {
+        if !src.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&src) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("plugin.json").is_file() {
+                    let target = dst.join(entry.file_name());
+                    if !target.exists() && copy_dir_recursive(&p, &target).is_ok() {
+                        migrated += 1;
+                    }
+                }
+            }
+        }
+        let src_reg = src.join("registry.json");
+        let dst_reg = dst.join("registry.json");
+        if src_reg.is_file() && !dst_reg.is_file() {
+            let _ = fs::copy(&src_reg, &dst_reg);
+        }
+        if migrated > 0 {
+            break;
+        }
+    }
+    migrated
+}
+
+fn load_registry(root: &Path) -> PluginRegistry {
+    let p = root.join("registry.json");
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PluginRegistry>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_registry(root: &Path, reg: &PluginRegistry) -> Result<(), String> {
+    let p = root.join("registry.json");
+    let raw = serde_json::to_string_pretty(reg).map_err(|e| format!("{e}"))?;
+    fs::write(&p, raw).map_err(|e| format!("{e}"))
+}
+
+pub fn list_plugins() -> Vec<InstalledPlugin> {
+    let _ = sync_legacy_plugins_if_needed();
+    let root = plugins_root_dir();
+    let reg = load_registry(&root);
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let manifest_path = p.join("plugin.json");
+        if !p.is_dir() || !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) else {
+            continue;
+        };
+        let reg_entry = reg.plugins.get(&manifest.id);
+        let enabled = reg_entry.map(|r| r.enabled).unwrap_or(true);
+        let mut config = HashMap::new();
+        for f in &manifest.config_fields {
+            if let Some(def) = &f.default {
+                config.insert(f.key.clone(), def.clone());
+            }
+        }
+        if let Some(saved) = reg_entry {
+            for (k, v) in &saved.config {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+        out.push(InstalledPlugin {
+            manifest,
+            enabled,
+            config,
+            plugin_dir: p,
+        });
+    }
+    out.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+    out
+}
+
+pub fn toggle_plugin_enabled(plugin_id: &str, enabled: bool) -> Result<(), String> {
+    let root = plugins_root_dir();
+    let mut reg = load_registry(&root);
+    let entry = reg.plugins.entry(plugin_id.to_string()).or_insert(RegistryEntry {
+        enabled,
+        config: HashMap::new(),
+        installed_at: 0,
+    });
+    entry.enabled = enabled;
+    save_registry(&root, &reg)
+}
+
+fn resolve_template(tpl: &str, plugin_dir: &Path, config: &HashMap<String, serde_json::Value>) -> String {
+    let mut out = tpl.replace("{{pluginDir}}", &plugin_dir.to_string_lossy());
+    for (k, v) in config {
+        let needle = format!("{{{{config.{k}}}}}");
+        if out.contains(&needle) {
+            let val_str = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out = out.replace(&needle, &val_str);
+        }
+    }
+    out
+}
+
+/// Collect inherited jarPaths from ancestor folders up to the root collection.
+pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> Vec<String> {
+    let mut jars: Vec<String> = Vec::new();
+    let mut chain = vec![node];
+    let mut cur_parent = node.parent_id.as_deref();
+    let mut guard = 0;
+    while let Some(pid) = cur_parent {
+        guard += 1;
+        if guard > 12 {
+            break;
+        }
+        if let Some(p) = all_nodes.iter().find(|n| n.id == pid) {
+            chain.push(p);
+            cur_parent = p.parent_id.as_deref();
+        } else {
+            break;
+        }
+    }
+    // Walk from outermost ancestor down to request
+    for item in chain.into_iter().rev() {
+        if let Some(payload) = &item.plugin_payload {
+            if let Some(arr) = payload.get("jarPaths").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        let t = s.trim().to_string();
+                        if !t.is_empty() && !jars.contains(&t) {
+                            jars.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jars
+}
+
+pub async fn execute_plugin_node(
+    node: TreeNode,
+    all_nodes: Vec<TreeNode>,
+    env_vars: HashMap<String, String>,
+) -> Result<HttpResponseData, String> {
+    let plugins = list_plugins();
+    let target_proto = node
+        .plugin_protocol
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("java-rpc");
+
+    let plugin = plugins
+        .into_iter()
+        .find(|p| p.enabled && p.manifest.protocol_id == target_proto)
+        .ok_or_else(|| {
+            format!(
+                "未找到已启用的 `{target_proto}` 插件。请打开「设置 → 插件」确认插件已安装并启用。"
+            )
+        })?;
+
+    let mut cmd_str = resolve_template(
+        &plugin.manifest.executor.command,
+        &plugin.plugin_dir,
+        &plugin.config,
+    );
+    if cmd_str.trim().is_empty() || cmd_str.contains("{{") {
+        cmd_str = plugin
+            .manifest
+            .executor
+            .default_command
+            .clone()
+            .unwrap_or_else(|| "java".to_string());
+    }
+
+    let args: Vec<String> = plugin
+        .manifest
+        .executor
+        .args
+        .iter()
+        .map(|a| resolve_template(a, &plugin.plugin_dir, &plugin.config))
+        .collect();
+
+    let url = crate::http_engine::resolve_template(node.url_str(), &env_vars);
+    let mut headers = HashMap::new();
+    for h in &node.headers {
+        if h.enabled && !h.key.trim().is_empty() {
+            headers.insert(
+                crate::http_engine::resolve_template(&h.key, &env_vars),
+                crate::http_engine::resolve_template(&h.value, &env_vars),
+            );
+        }
+    }
+
+    let mut payload = node.plugin_payload.clone().unwrap_or_default();
+    let inherited_jars = resolve_inherited_jar_paths(&node, &all_nodes);
+    if !inherited_jars.is_empty() {
+        payload.insert(
+            "jarPaths".to_string(),
+            serde_json::Value::Array(
+                inherited_jars
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    let stdin_json = serde_json::json!({
+        "url": url,
+        "headers": headers,
+        "timeoutMs": 30000,
+        "config": plugin.config,
+        "payload": payload,
+    })
+    .to_string();
+
+    let started = Instant::now();
+    let mut child = tokio::process::Command::new(&cmd_str)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动插件进程 `{cmd_str}` 失败: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_json.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output())
+        .await
+        .map_err(|_| "插件执行超时 (35s)".to_string())?
+        .map_err(|e| format!("等待插件输出失败: {e}"))?;
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if stdout.is_empty() {
+        return Err(if stderr.is_empty() {
+            format!("插件无输出 (exit={})", output.status)
+        } else {
+            format!("插件执行失败:\n{stderr}")
+        });
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(output.status.success());
+        let status = parsed
+            .get("status")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(if ok { 200 } else { 500 }) as u16;
+        let body_val = parsed.get("body").cloned().unwrap_or(parsed.clone());
+        let body_str = match &body_val {
+            serde_json::Value::String(s) => s.clone(),
+            other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+        };
+        let mut resp_headers = Vec::new();
+        if let Some(hobj) = parsed.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in hobj {
+                resp_headers.push((
+                    k.clone(),
+                    v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()),
+                ));
+            }
+        }
+        if !stderr.is_empty() {
+            resp_headers.push(("x-plugin-stderr".to_string(), stderr));
+        }
+        let formatted_body = crate::http_engine::format_body_pretty(&body_str, "application/json");
+        let size_bytes = body_str.len();
+        return Ok(HttpResponseData {
+            status,
+            status_text: if ok { "OK".into() } else { "Plugin Error".into() },
+            duration_ms,
+            size_bytes,
+            headers: resp_headers,
+            body: body_str,
+            formatted_body,
+            content_type: "application/json".to_string(),
+            final_url: url,
+        });
+    }
+
+    let size_bytes = stdout.len();
+    Ok(HttpResponseData {
+        status: if output.status.success() { 200 } else { 500 },
+        status_text: if output.status.success() {
+            "OK".into()
+        } else {
+            "Error".into()
+        },
+        duration_ms,
+        size_bytes,
+        headers: if stderr.is_empty() {
+            vec![]
+        } else {
+            vec![("x-plugin-stderr".into(), stderr)]
+        },
+        formatted_body: crate::http_engine::format_body_pretty(&stdout, "application/json"),
+        body: stdout,
+        content_type: "application/json".to_string(),
+        final_url: url,
+    })
+}

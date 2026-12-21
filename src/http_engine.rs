@@ -78,6 +78,20 @@ pub async fn execute_request(
         url_with_params = req_url.to_string();
     }
 
+    // Apply API Key in query if configured
+    if let Some(auth) = &node.auth {
+        if auth.auth_type == "apikey" && auth.api_key_in.as_deref() == Some("query") {
+            let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("api_key"), &vars);
+            let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
+            if !k.trim().is_empty() {
+                if let Ok(mut req_url) = reqwest::Url::parse(&url_with_params) {
+                    req_url.query_pairs_mut().append_pair(&k, &v);
+                    url_with_params = req_url.to_string();
+                }
+            }
+        }
+    }
+
     let method = Method::from_bytes(node.method_str().to_uppercase().as_bytes())
         .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
 
@@ -106,6 +120,31 @@ pub async fn execute_request(
             has_ct = true;
         }
         req_builder = req_builder.header(k, v);
+    }
+
+    // Apply Auth header (Bearer / Basic / API Key in header)
+    if let Some(auth) = &node.auth {
+        match auth.auth_type.as_str() {
+            "bearer" => {
+                let tok = resolve_template(auth.token.as_deref().unwrap_or(""), &vars);
+                if !tok.trim().is_empty() {
+                    req_builder = req_builder.bearer_auth(tok);
+                }
+            }
+            "basic" => {
+                let user = resolve_template(auth.username.as_deref().unwrap_or(""), &vars);
+                let pass = resolve_template(auth.password.as_deref().unwrap_or(""), &vars);
+                req_builder = req_builder.basic_auth(user, Some(pass));
+            }
+            "apikey" if auth.api_key_in.as_deref() != Some("query") => {
+                let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
+                let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
+                if !k.trim().is_empty() {
+                    req_builder = req_builder.header(k, v);
+                }
+            }
+            _ => {}
+        }
     }
 
     let body_type = node.body_type_str();
@@ -160,6 +199,32 @@ pub async fn execute_request(
         content_type,
         final_url,
     })
+}
+
+pub fn build_curl_command(node: &TreeNode, env: Option<&EnvConfig>) -> String {
+    let vars = env.map(|e| &e.vars);
+    let resolve = |s: &str| match vars {
+        Some(v) => resolve_template(s, v),
+        None => s.to_string(),
+    };
+    let mut parts = vec![format!("curl -X {}", node.method_str().to_uppercase())];
+    parts.push(format!("'{}'", resolve(node.url_str()).replace('\'', "'\\''")));
+    for h in &node.headers {
+        if h.enabled && !h.key.trim().is_empty() {
+            parts.push(format!(
+                "-H '{}: {}'",
+                resolve(&h.key).replace('\'', "'\\''"),
+                resolve(&h.value).replace('\'', "'\\''")
+            ));
+        }
+    }
+    if node.method_str() != "GET" && node.body_type_str() != "none" && !node.body_str().is_empty() {
+        parts.push(format!(
+            "-d '{}'",
+            resolve(node.body_str()).replace('\'', "'\\''")
+        ));
+    }
+    parts.join(" \\\n  ")
 }
 
 pub fn format_bytes(bytes: usize) -> String {
