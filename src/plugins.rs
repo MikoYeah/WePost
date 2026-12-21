@@ -323,6 +323,12 @@ pub async fn execute_plugin_node(
     }
 
     let mut payload = node.plugin_payload.clone().unwrap_or_default();
+    // Resolve {{envVar}} placeholders inside string payload fields (e.g. params, serviceName)
+    for val in payload.values_mut() {
+        if let serde_json::Value::String(s) = val {
+            *s = crate::http_engine::resolve_template(s, &env_vars);
+        }
+    }
     let inherited_jars = resolve_inherited_jar_paths(&node, &all_nodes);
     if !inherited_jars.is_empty() {
         payload.insert(
@@ -377,15 +383,29 @@ pub async fn execute_plugin_node(
     }
 
     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
-        let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(output.status.success());
-        let status = parsed
+        let ok = parsed
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(output.status.success());
+        let raw_status = parsed
             .get("status")
             .and_then(|v| v.as_u64())
             .unwrap_or(if ok { 200 } else { 500 }) as u16;
-        let body_val = parsed.get("body").cloned().unwrap_or(parsed.clone());
-        let body_str = match &body_val {
-            serde_json::Value::String(s) => s.clone(),
-            other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+        let status = if !ok && raw_status == 0 { 500 } else { raw_status };
+        let body_str = if let Some(body_val) = parsed.get("body") {
+            match body_val {
+                serde_json::Value::String(s) => s.clone(),
+                other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+            }
+        } else if let Some(raw_err) = parsed.get("rawError").and_then(|v| v.as_str()) {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "error": raw_err,
+                "ok": ok,
+                "status": raw_status,
+            }))
+            .unwrap_or_else(|_| raw_err.to_string())
+        } else {
+            serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| stdout.clone())
         };
         let mut resp_headers = Vec::new();
         if let Some(hobj) = parsed.get("headers").and_then(|v| v.as_object()) {

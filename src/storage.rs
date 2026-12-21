@@ -17,13 +17,64 @@ pub fn data_file_path() -> PathBuf {
 pub fn load_app_data() -> AppData {
     let path = data_file_path();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(parsed) = serde_json::from_str::<AppData>(&raw) {
+        if let Ok(mut parsed) = serde_json::from_str::<AppData>(&raw) {
             if !parsed.workspaces.is_empty() {
+                if backfill_missing_plugin_fields(&mut parsed) {
+                    let _ = save_app_data(&parsed);
+                }
                 return parsed;
             }
         }
     }
     AppData::default()
+}
+
+/// If an earlier import saved PLUGIN requests before `plugin_payload` / `auth` fields were added
+/// to `TreeNode`, seamlessly backfill those fields by node ID from local WePost v0.1 or Vela data.
+fn backfill_missing_plugin_fields(data: &mut AppData) -> bool {
+    let needs_backfill = data.workspaces.iter().any(|ws| {
+        ws.nodes.iter().any(|n| {
+            n.method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("PLUGIN"))
+                && n.plugin_payload.as_ref().is_none_or(|p| p.is_empty())
+        })
+    });
+    if !needs_backfill {
+        return false;
+    }
+
+    let Ok((legacy_ws, _, _)) = import_from_legacy_webview() else {
+        return false;
+    };
+
+    let mut legacy_by_id: HashMap<String, TreeNode> = HashMap::new();
+    for ws in legacy_ws {
+        for n in ws.nodes {
+            legacy_by_id.insert(n.id.clone(), n);
+        }
+    }
+
+    let mut updated = false;
+    for ws in &mut data.workspaces {
+        for node in &mut ws.nodes {
+            if let Some(src) = legacy_by_id.get(&node.id) {
+                if node.plugin_payload.as_ref().is_none_or(|p| p.is_empty())
+                    && src.plugin_payload.as_ref().is_some_and(|p| !p.is_empty())
+                {
+                    node.plugin_payload = src.plugin_payload.clone();
+                    updated = true;
+                }
+                if node.plugin_protocol.is_none() && src.plugin_protocol.is_some() {
+                    node.plugin_protocol = src.plugin_protocol.clone();
+                    updated = true;
+                }
+                if node.auth.is_none() && src.auth.is_some() {
+                    node.auth = src.auth.clone();
+                    updated = true;
+                }
+            }
+        }
+    }
+    updated
 }
 
 pub fn save_app_data(data: &AppData) -> Result<(), String> {

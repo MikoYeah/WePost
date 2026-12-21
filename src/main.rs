@@ -85,9 +85,13 @@ enum ActiveField {
     None,
     Search,
     RespSearch,
+    ReqName,
     Url,
     Body,
     Docs,
+    PluginService,
+    PluginMethod,
+    PluginParams,
     AuthToken,
     AuthUser,
     AuthPass,
@@ -98,6 +102,8 @@ enum ActiveField {
     HeaderKey(usize),
     HeaderVal(usize),
     EnvVarVal(String),
+    NewEnvKey,
+    NewEnvVal,
 }
 
 struct WePostApp {
@@ -109,6 +115,7 @@ struct WePostApp {
     split_horizontal: bool,
     search_query: String,
     resp_search: String,
+    resp_wrap: bool,
     expanded: HashSet<String>,
     open_tabs: Vec<String>,
     dirty_ids: HashSet<String>,
@@ -122,8 +129,11 @@ struct WePostApp {
     settings_open: bool,
     settings_tab: SettingsTab,
     env_modal_open: bool,
+    new_env_key: String,
+    new_env_val: String,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
+    toast_seq: u64,
 }
 
 impl WePostApp {
@@ -166,6 +176,7 @@ impl WePostApp {
             split_horizontal: true,
             search_query: String::new(),
             resp_search: String::new(),
+            resp_wrap: true,
             expanded,
             open_tabs,
             dirty_ids: HashSet::new(),
@@ -177,11 +188,33 @@ impl WePostApp {
             active_field: ActiveField::None,
             popup_menu: PopupMenu::None,
             settings_open: false,
-            settings_tab: SettingsTab::Plugins,
+            settings_tab: SettingsTab::General,
             env_modal_open: false,
+            new_env_key: String::new(),
+            new_env_val: String::new(),
             responses: HashMap::new(),
             status_toast: None,
+            toast_seq: 0,
         }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.status_toast = Some(msg.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_seq == seq {
+                    this.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn active_workspace(&self) -> Option<&WorkspaceRecord> {
@@ -285,12 +318,50 @@ impl WePostApp {
         let is_plugin = self
             .active_request()
             .is_some_and(|r| r.method_str().eq_ignore_ascii_case("PLUGIN"));
-        if is_plugin && self.req_tab == ReqTab::Params {
+        if is_plugin {
             self.req_tab = ReqTab::Plugin;
-        } else if !is_plugin && self.req_tab == ReqTab::Plugin {
+        } else if self.req_tab == ReqTab::Plugin {
             self.req_tab = ReqTab::Params;
         }
         cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_req_id.clone() {
+            self.open_tabs.retain(|t| t == &active);
+            self.show_toast("已关闭其他标签页", cx);
+        }
+    }
+
+    fn duplicate_active_request(&mut self, cx: &mut Context<Self>) {
+        let Some(mut cloned) = self.active_request().cloned() else {
+            return;
+        };
+        let new_req_id = new_id();
+        cloned.id = new_req_id.clone();
+        cloned.name = format!("{} (副本)", cloned.name);
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.nodes.push(cloned);
+        }
+        self.persist();
+        self.select_request(new_req_id, cx);
+        self.show_toast("已复制当前请求", cx);
+    }
+
+    fn commit_new_env_var(&mut self, cx: &mut Context<Self>) {
+        let k = self.new_env_key.trim().to_string();
+        if k.is_empty() {
+            return;
+        }
+        let v = self.new_env_val.clone();
+        if let Some(env) = self.active_env_mut() {
+            env.vars.insert(k.clone(), v);
+        }
+        self.new_env_key.clear();
+        self.new_env_val.clear();
+        self.active_field = ActiveField::NewEnvKey;
+        self.persist();
+        self.show_toast(format!("已添加变量 {k}"), cx);
     }
 
     fn close_tab(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -581,6 +652,29 @@ impl WePostApp {
                 .active_env()
                 .and_then(|e| e.vars.get(k))
                 .cloned(),
+            ActiveField::ReqName => self.active_request().map(|r| r.name.clone()),
+            ActiveField::PluginService => self
+                .active_request()
+                .and_then(|r| r.plugin_payload.as_ref())
+                .and_then(|p| p.get("serviceName"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            ActiveField::PluginMethod => self
+                .active_request()
+                .and_then(|r| r.plugin_payload.as_ref())
+                .and_then(|p| p.get("methodName"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            ActiveField::PluginParams => self
+                .active_request()
+                .and_then(|r| r.plugin_payload.as_ref())
+                .and_then(|p| p.get("params"))
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                }),
+            ActiveField::NewEnvKey => Some(self.new_env_key.clone()),
+            ActiveField::NewEnvVal => Some(self.new_env_val.clone()),
         }
     }
 
@@ -688,6 +782,55 @@ impl WePostApp {
                     f(val);
                 }
             }
+            ActiveField::ReqName => {
+                if let Some(req) = self.active_request_mut() {
+                    f(&mut req.name);
+                    modified_req = true;
+                }
+            }
+            ActiveField::PluginService => {
+                if let Some(req) = self.active_request_mut() {
+                    let map = req.plugin_payload.get_or_insert_with(HashMap::new);
+                    let mut cur = map
+                        .get("serviceName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    f(&mut cur);
+                    map.insert("serviceName".to_string(), serde_json::Value::String(cur));
+                    modified_req = true;
+                }
+            }
+            ActiveField::PluginMethod => {
+                if let Some(req) = self.active_request_mut() {
+                    let map = req.plugin_payload.get_or_insert_with(HashMap::new);
+                    let mut cur = map
+                        .get("methodName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    f(&mut cur);
+                    map.insert("methodName".to_string(), serde_json::Value::String(cur));
+                    modified_req = true;
+                }
+            }
+            ActiveField::PluginParams => {
+                if let Some(req) = self.active_request_mut() {
+                    let map = req.plugin_payload.get_or_insert_with(HashMap::new);
+                    let mut cur = map
+                        .get("params")
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                        })
+                        .unwrap_or_default();
+                    f(&mut cur);
+                    map.insert("params".to_string(), serde_json::Value::String(cur));
+                    modified_req = true;
+                }
+            }
+            ActiveField::NewEnvKey => f(&mut self.new_env_key),
+            ActiveField::NewEnvVal => f(&mut self.new_env_val),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -709,7 +852,24 @@ impl WePostApp {
         }
         if cmd && ks.key.eq_ignore_ascii_case("s") {
             self.persist();
-            self.status_toast = Some("已保存到本地".to_string());
+            self.show_toast("已保存到本地", cx);
+            return;
+        }
+        if cmd && ks.key.eq_ignore_ascii_case("d") {
+            self.duplicate_active_request(cx);
+            return;
+        }
+        if cmd && matches!(ks.key.as_str(), "1" | "2" | "3" | "4" | "5") {
+            let is_plugin = self
+                .active_request()
+                .is_some_and(|r| r.method_str().eq_ignore_ascii_case("PLUGIN"));
+            self.req_tab = match ks.key.as_str() {
+                "1" => if is_plugin { ReqTab::Plugin } else { ReqTab::Params },
+                "2" => if is_plugin { ReqTab::Params } else { ReqTab::Auth },
+                "3" => if is_plugin { ReqTab::Auth } else { ReqTab::Headers },
+                "4" => if is_plugin { ReqTab::Headers } else { ReqTab::Body },
+                _ => ReqTab::Docs,
+            };
             cx.notify();
             return;
         }
@@ -806,9 +966,12 @@ impl WePostApp {
             }
             "tab" => {
                 match self.active_field.clone() {
-                    ActiveField::Body | ActiveField::Docs => {
+                    ActiveField::Body | ActiveField::Docs | ActiveField::PluginParams => {
                         self.mutate_active_field(|s| s.push_str("  "));
                     }
+                    ActiveField::PluginService => self.active_field = ActiveField::PluginMethod,
+                    ActiveField::PluginMethod => self.active_field = ActiveField::PluginParams,
+                    ActiveField::NewEnvKey => self.active_field = ActiveField::NewEnvVal,
                     ActiveField::ParamKey(i) => self.active_field = ActiveField::ParamVal(i),
                     ActiveField::ParamVal(i) => self.active_field = ActiveField::ParamKey(i + 1),
                     ActiveField::HeaderKey(i) => self.active_field = ActiveField::HeaderVal(i),
@@ -821,13 +984,28 @@ impl WePostApp {
                 if self.active_field == ActiveField::Url {
                     self.active_field = ActiveField::None;
                     self.send_active_request(cx);
-                } else if matches!(self.active_field, ActiveField::Body | ActiveField::Docs) {
+                } else if self.active_field == ActiveField::ReqName {
+                    self.active_field = ActiveField::None;
+                    self.persist();
+                    self.show_toast("已重命名接口", cx);
+                } else if matches!(self.active_field, ActiveField::NewEnvKey | ActiveField::NewEnvVal) {
+                    self.commit_new_env_var(cx);
+                } else if matches!(
+                    self.active_field,
+                    ActiveField::Body | ActiveField::Docs | ActiveField::PluginParams
+                ) {
                     self.mutate_active_field(|s| s.push('\n'));
                     cx.notify();
                 }
             }
             "escape" => {
-                self.active_field = ActiveField::None;
+                if self.active_field == ActiveField::Search && !self.search_query.is_empty() {
+                    self.search_query.clear();
+                } else if self.active_field == ActiveField::RespSearch && !self.resp_search.is_empty() {
+                    self.resp_search.clear();
+                } else {
+                    self.active_field = ActiveField::None;
+                }
                 cx.notify();
             }
             "space" => {
@@ -975,13 +1153,55 @@ impl WePostApp {
                     )
                     .child(
                         div()
+                            .id("topbar-breadcrumb")
                             .flex_1()
                             .min_w_0()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(if self.active_field == ActiveField::ReqName {
+                                theme.bg_input
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if self.active_field == ActiveField::ReqName {
+                                theme.border_focus
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_text()
                             .text_size(px(12.0))
-                            .text_color(theme.text_muted)
+                            .text_color(if self.active_field == ActiveField::ReqName {
+                                theme.text_primary
+                            } else {
+                                theme.text_muted
+                            })
                             .whitespace_nowrap()
                             .truncate()
-                            .child(breadcrumb),
+                            .child(if self.active_field == ActiveField::ReqName {
+                                format!(
+                                    "{}|",
+                                    self.active_request()
+                                        .map(|r| r.name.as_str())
+                                        .unwrap_or("")
+                                )
+                            } else {
+                                breadcrumb
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.active_req_id.is_some() {
+                                        cx.stop_propagation();
+                                        this.active_field = ActiveField::ReqName;
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
                     ),
             )
             .child(
@@ -1196,8 +1416,23 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.expanded.clear();
-                                            cx.notify();
+                                            if this.expanded.is_empty() {
+                                                if let Some(ws) = this.active_workspace() {
+                                                    let top_ids: Vec<String> = ws
+                                                        .nodes
+                                                        .iter()
+                                                        .filter(|n| !n.is_request() && n.parent_id.is_none())
+                                                        .map(|n| n.id.clone())
+                                                        .collect();
+                                                    for id in top_ids {
+                                                        this.expanded.insert(id);
+                                                    }
+                                                }
+                                                this.show_toast("已展开顶层集合", cx);
+                                            } else {
+                                                this.expanded.clear();
+                                                this.show_toast("已折叠全部目录", cx);
+                                            }
                                         }),
                                     ),
                             )
@@ -1279,6 +1514,38 @@ impl WePostApp {
                             .when(!self.search_query.is_empty(), |d| {
                                 d.child(
                                     div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .flex_shrink_0()
+                                        .child(format!("{}", rows.len())),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-clear-search")
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(4.0))
+                                        .flex_shrink_0()
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .child(icon_svg("icons/x.svg", px(10.5), theme.text_muted))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.search_query.clear();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                            })
+                            .when(!self.search_query.is_empty(), |d| {
+                                d.child(
+                                    div()
                                         .id("btn-clear-search")
                                         .w(px(16.0))
                                         .h(px(16.0))
@@ -1350,7 +1617,7 @@ impl WePostApp {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .left(px(0.0))
+                                        .left(px(3.0))
                                         .top(px(5.0))
                                         .bottom(px(5.0))
                                         .w(px(2.5))
@@ -1483,6 +1750,7 @@ impl WePostApp {
 
     fn render_tabbar(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.active_workspace();
+        let tab_count = self.open_tabs.len();
         div()
             .h(px(36.0))
             .w_full()
@@ -1494,128 +1762,179 @@ impl WePostApp {
             .bg(theme.bg_window)
             .border_b_1()
             .border_color(theme.border_hairline)
-            .overflow_hidden()
-            .children(self.open_tabs.iter().filter_map(|tab_id| {
-                let node = ws?.nodes.iter().find(|n| &n.id == tab_id)?;
-                let is_active = self.active_req_id.as_deref() == Some(tab_id.as_str());
-                let is_dirty = self.dirty_ids.contains(tab_id);
-                let id_select = tab_id.clone();
-                let id_close = tab_id.clone();
-                let raw_m = node.method_str();
-                let short_m = method_short_label(raw_m);
-                let m_col = method_color(theme, raw_m);
-                Some(
-                    div()
-                        .id(SharedString::from(format!("tab-{tab_id}")))
-                        .h(px(26.0))
-                        .max_w(px(210.0))
-                        .flex_shrink_0()
-                        .px(px(9.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .bg(if is_active {
-                            theme.bg_surface
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            theme.border_subtle
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| s.bg(theme.bg_hover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.select_request(id_select.clone(), cx);
-                            }),
-                        )
-                        .child(
+            .child(
+                div()
+                    .id("tabbar-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(self.open_tabs.iter().filter_map(|tab_id| {
+                        let node = ws?.nodes.iter().find(|n| &n.id == tab_id)?;
+                        let is_active = self.active_req_id.as_deref() == Some(tab_id.as_str());
+                        let is_dirty = self.dirty_ids.contains(tab_id);
+                        let id_select = tab_id.clone();
+                        let id_close = tab_id.clone();
+                        let id_mid_close = tab_id.clone();
+                        let raw_m = node.method_str();
+                        let short_m = method_short_label(raw_m);
+                        let m_col = method_color(theme, raw_m);
+                        Some(
                             div()
+                                .id(SharedString::from(format!("tab-{tab_id}")))
+                                .h(px(26.0))
+                                .max_w(px(200.0))
                                 .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .font_family("Menlo")
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(m_col)
-                                .whitespace_nowrap()
-                                .child(short_m),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_secondary
-                                })
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(node.name.clone()),
-                        )
-                        .when(is_dirty, |d| {
-                            d.child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.status_warn)
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tab-x-{tab_id}")))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded(px(4.0))
-                                .flex_shrink_0()
+                                .px(px(9.0))
+                                .rounded(px(6.0))
                                 .flex()
                                 .items_center()
-                                .justify_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .bg(if is_active {
+                                    theme.bg_surface
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    theme.border_subtle
+                                } else {
+                                    gpui::transparent_black()
+                                })
                                 .hover(|s| s.bg(theme.bg_hover))
-                                .child(icon_svg("icons/x.svg", px(11.0), theme.text_muted))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab(&id_close, cx);
+                                        this.select_request(id_select.clone(), cx);
                                     }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(&id_mid_close, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .font_family("Menlo")
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(m_col)
+                                        .whitespace_nowrap()
+                                        .child(short_m),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(node.name.clone()),
+                                )
+                                .when(is_dirty, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.status_warn)
+                                            .flex_shrink_0(),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("tab-x-{tab_id}")))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(4.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .child(icon_svg("icons/x.svg", px(11.0), theme.text_muted))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_tab(&id_close, cx);
+                                            }),
+                                        ),
                                 ),
-                        ),
-                )
-            }))
+                        )
+                    })),
+            )
             .child(
                 div()
-                    .id("tab-add-btn")
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
                     .flex_shrink_0()
-                    .hover(|s| s.bg(theme.bg_hover))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(icon_svg("icons/plus.svg", px(13.0), theme.text_muted))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.create_new_request(cx);
-                        }),
-                    ),
+                    .gap(px(2.0))
+                    .pl(px(4.0))
+                    .border_l_1()
+                    .border_color(theme.border_hairline)
+                    .child(
+                        div()
+                            .id("tab-add-btn")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(icon_svg("icons/plus.svg", px(13.0), theme.text_secondary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.create_new_request(cx);
+                                }),
+                            ),
+                    )
+                    .when(tab_count >= 2, |d| {
+                        d.child(
+                            div()
+                                .id("tab-close-others")
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .child("关闭其他")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_other_tabs(cx);
+                                    }),
+                                ),
+                        )
+                    }),
             )
     }
 
@@ -2384,16 +2703,33 @@ impl WePostApp {
             .map(|w| w.nodes.as_slice())
             .unwrap_or(&[]);
         let inherited_jars = resolve_inherited_jar_paths(req, all_nodes);
-        let payload_pretty = req
-            .plugin_payload
-            .as_ref()
-            .and_then(|p| serde_json::to_string_pretty(p).ok())
-            .unwrap_or_else(|| "{}".to_string());
+        let payload_map = req.plugin_payload.as_ref();
+        let service_name = payload_map
+            .and_then(|p| p.get("serviceName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let method_name = payload_map
+            .and_then(|p| p.get("methodName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let params_str = payload_map
+            .and_then(|p| p.get("params"))
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => serde_json::to_string_pretty(other).unwrap_or_default(),
+            })
+            .unwrap_or_else(|| "[]".to_string());
         let proto = req.plugin_protocol.as_deref().unwrap_or("java-rpc");
         let matched_plugin = self
             .plugins
             .iter()
             .find(|p| p.manifest.protocol_id == proto);
+        let svc_focused = self.active_field == ActiveField::PluginService;
+        let mth_focused = self.active_field == ActiveField::PluginMethod;
+        let prm_focused = self.active_field == ActiveField::PluginParams;
+        let copy_params = params_str.clone();
 
         div()
             .id("req-plugin-scroll")
@@ -2462,6 +2798,124 @@ impl WePostApp {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child("服务接口全限定名 (serviceName)"),
+                            )
+                            .child(
+                                div()
+                                    .id("plg-input-service")
+                                    .h(px(30.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if svc_focused {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.5))
+                                    .text_color(if service_name.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(if service_name.is_empty() && !svc_focused {
+                                        "例如: com.example.service.IUserService".to_string()
+                                    } else {
+                                        format!(
+                                            "{}{}",
+                                            service_name,
+                                            if svc_focused { "|" } else { "" }
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.active_field = ActiveField::PluginService;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child("调用方法名 (methodName)"),
+                            )
+                            .child(
+                                div()
+                                    .id("plg-input-method")
+                                    .h(px(30.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if mth_focused {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.5))
+                                    .text_color(if method_name.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(if method_name.is_empty() && !mth_focused {
+                                        "例如: queryById".to_string()
+                                    } else {
+                                        format!(
+                                            "{}{}",
+                                            method_name,
+                                            if mth_focused { "|" } else { "" }
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.active_field = ActiveField::PluginMethod;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
             .when(!inherited_jars.is_empty(), |d| {
                 d.child(
                     div()
@@ -2473,12 +2927,12 @@ impl WePostApp {
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
-                                .child(format!("继承的 JAR 依赖 ({})", inherited_jars.len())),
+                                .child(format!("JAR / API 依赖路径 ({})", inherited_jars.len())),
                         )
                         .children(inherited_jars.into_iter().map(|jar| {
                             div()
                                 .px(px(8.0))
-                                .py(px(3.0))
+                                .py(px(3.5))
                                 .rounded(px(5.0))
                                 .bg(theme.bg_subtle)
                                 .font_family("Menlo")
@@ -2494,29 +2948,134 @@ impl WePostApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child("插件调用参数 (Payload JSON)"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child("参数数组 JSON (params · 点击编辑)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("btn-fmt-plg-params")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .child("格式化")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let cur = this
+                                                        .active_request()
+                                                        .and_then(|r| r.plugin_payload.as_ref())
+                                                        .and_then(|p| p.get("params"))
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("")
+                                                        .to_string();
+                                                    match serde_json::from_str::<serde_json::Value>(&cur) {
+                                                        Ok(v) => {
+                                                            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                                                                if let Some(req) = this.active_request_mut() {
+                                                                    req.plugin_payload
+                                                                        .get_or_insert_with(HashMap::new)
+                                                                        .insert(
+                                                                            "params".to_string(),
+                                                                            serde_json::Value::String(pretty),
+                                                                        );
+                                                                }
+                                                                this.mark_active_dirty();
+                                                                this.show_toast("已格式化参数 JSON", cx);
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            this.show_toast(format!("JSON 语法错误: {e}"), cx);
+                                                        }
+                                                    }
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-copy-plg-params")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .child("复制")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        copy_params.clone(),
+                                                    ));
+                                                    this.show_toast("已复制插件参数 JSON", cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
+                            .id("plg-input-params")
+                            .min_h(px(140.0))
                             .p(px(10.0))
                             .rounded(px(8.0))
-                            .bg(theme.bg_subtle)
+                            .bg(if prm_focused {
+                                theme.bg_input
+                            } else {
+                                theme.bg_subtle
+                            })
                             .border_1()
-                            .border_color(theme.border_hairline)
+                            .border_color(if prm_focused {
+                                theme.border_focus
+                            } else {
+                                theme.border_hairline
+                            })
+                            .cursor_text()
                             .font_family("Menlo")
                             .text_size(px(11.5))
                             .line_height(px(18.0))
                             .flex()
                             .flex_col()
-                            .children(payload_pretty.lines().map(|line| {
-                                render_highlighted_line(line, "json", theme, "")
-                            })),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.active_field = ActiveField::PluginParams;
+                                    cx.notify();
+                                }),
+                            )
+                            .children(
+                                format!(
+                                    "{}{}",
+                                    params_str,
+                                    if prm_focused { "|" } else { "" }
+                                )
+                                .lines()
+                                .map(|line| render_highlighted_line(line, "json", theme, "")),
+                            ),
                     ),
             )
     }
@@ -3085,9 +3644,10 @@ impl WePostApp {
                     )
                     .child(match &state {
                         ResponseState::Success(res) => {
-                            let st_col = if res.status < 300 {
+                            let is_ok_status = (200..300).contains(&res.status);
+                            let st_col = if is_ok_status {
                                 theme.status_ok
-                            } else if res.status < 400 {
+                            } else if (300..400).contains(&res.status) {
                                 theme.status_warn
                             } else {
                                 theme.status_err
@@ -3117,7 +3677,7 @@ impl WePostApp {
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(st_col)
                                         .whitespace_nowrap()
-                                        .when(res.status < 300, |d| {
+                                        .when(is_ok_status, |d| {
                                             d.child(render_pulse_dot("resp-ok-dot", st_col, 5.5))
                                         })
                                         .child(format!("{} {}", res.status, res.status_text)),
@@ -3127,14 +3687,40 @@ impl WePostApp {
                                         .font_family("Menlo")
                                         .text_color(theme.text_muted)
                                         .whitespace_nowrap()
-                                        .child(format!("{} ms", res.duration_ms)),
+                                        .child(format!(
+                                            "{} ms · {}",
+                                            res.duration_ms,
+                                            format_bytes(res.size_bytes)
+                                        )),
                                 )
                                 .child(
                                     div()
-                                        .font_family("Menlo")
-                                        .text_color(theme.text_muted)
+                                        .id("btn-resp-wrap-toggle")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(if self.resp_wrap {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.bg_subtle
+                                        })
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_color(if self.resp_wrap {
+                                            theme.accent
+                                        } else {
+                                            theme.text_secondary
+                                        })
                                         .whitespace_nowrap()
-                                        .child(format_bytes(res.size_bytes)),
+                                        .child("换行")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.resp_wrap = !this.resp_wrap;
+                                                cx.notify();
+                                            }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -3184,9 +3770,7 @@ impl WePostApp {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copy_body.clone(),
                                                 ));
-                                                this.status_toast =
-                                                    Some("已复制响应体到剪贴板".to_string());
-                                                cx.notify();
+                                                this.show_toast("已复制响应体到剪贴板", cx);
                                             }),
                                         ),
                                 )
@@ -3292,6 +3876,16 @@ impl WePostApp {
                         let lang = detect_body_lang(&res.content_type, content);
                         let lines: Vec<String> =
                             content.lines().take(1500).map(str::to_string).collect();
+                        let gutter_w = if lines.len() >= 1000 { 42.0 } else { 32.0 };
+                        let needle_lower = self.resp_search.to_lowercase();
+                        let match_count = if needle_lower.is_empty() {
+                            0
+                        } else {
+                            lines
+                                .iter()
+                                .filter(|l| l.to_lowercase().contains(&needle_lower))
+                                .count()
+                        };
                         div()
                             .flex_1()
                             .min_h_0()
@@ -3362,7 +3956,42 @@ impl WePostApp {
                                                     this.active_field = ActiveField::RespSearch;
                                                     cx.notify();
                                                 }),
-                                            ),
+                                            )
+                                            .when(!self.resp_search.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.accent)
+                                                        .flex_shrink_0()
+                                                        .child(format!("{match_count} 行")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-clear-resp-search")
+                                                        .w(px(15.0))
+                                                        .h(px(15.0))
+                                                        .rounded(px(4.0))
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .child(icon_svg(
+                                                            "icons/x.svg",
+                                                            px(10.0),
+                                                            theme.text_muted,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.resp_search.clear();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -3380,6 +4009,7 @@ impl WePostApp {
                                     .py(px(10.0))
                                     .px(px(8.0))
                                     .overflow_y_scroll()
+                                    .when(!self.resp_wrap, |d| d.overflow_x_scroll().whitespace_nowrap())
                                     .font_family("Menlo")
                                     .text_size(px(12.0))
                                     .line_height(px(19.0))
@@ -3392,7 +4022,7 @@ impl WePostApp {
                                             .gap(px(10.0))
                                             .child(
                                                 div()
-                                                    .w(px(34.0))
+                                                    .w(px(gutter_w))
                                                     .flex_shrink_0()
                                                     .text_right()
                                                     .text_size(px(11.0))
@@ -4105,6 +4735,147 @@ impl WePostApp {
                                                     ),
                                             )
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("new-env-key")
+                                            .w(px(150.0))
+                                            .h(px(30.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_input)
+                                            .border_1()
+                                            .border_color(
+                                                if self.active_field == ActiveField::NewEnvKey {
+                                                    theme.border_focus
+                                                } else {
+                                                    theme.border_subtle
+                                                },
+                                            )
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .font_family("Menlo")
+                                            .text_size(px(11.5))
+                                            .text_color(if self.new_env_key.is_empty() {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .child(
+                                                if self.new_env_key.is_empty()
+                                                    && self.active_field != ActiveField::NewEnvKey
+                                                {
+                                                    "新变量名...".to_string()
+                                                } else {
+                                                    format!(
+                                                        "{}{}",
+                                                        self.new_env_key,
+                                                        if self.active_field
+                                                            == ActiveField::NewEnvKey
+                                                        {
+                                                            "|"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    )
+                                                },
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.active_field = ActiveField::NewEnvKey;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("new-env-val")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(30.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_input)
+                                            .border_1()
+                                            .border_color(
+                                                if self.active_field == ActiveField::NewEnvVal {
+                                                    theme.border_focus
+                                                } else {
+                                                    theme.border_subtle
+                                                },
+                                            )
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .font_family("Menlo")
+                                            .text_size(px(11.5))
+                                            .text_color(if self.new_env_val.is_empty() {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(
+                                                if self.new_env_val.is_empty()
+                                                    && self.active_field != ActiveField::NewEnvVal
+                                                {
+                                                    "变量值...".to_string()
+                                                } else {
+                                                    format!(
+                                                        "{}{}",
+                                                        self.new_env_val,
+                                                        if self.active_field
+                                                            == ActiveField::NewEnvVal
+                                                        {
+                                                            "|"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    )
+                                                },
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.active_field = ActiveField::NewEnvVal;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-add-env-var")
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent_fg)
+                                            .child("添加")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.commit_new_env_var(cx);
+                                                }),
+                                            ),
+                                    ),
                             ),
                     ),
             ))
@@ -4829,6 +5600,7 @@ fn open_main_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(860.0), px(560.0))),
             app_owns_titlebar_drag: true,
             titlebar: Some(TitlebarOptions {
                 title: Some("WePost".into()),
