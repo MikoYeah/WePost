@@ -141,6 +141,7 @@ enum ActiveField {
     PreScript,
     PostScript,
     ToolboxInput,
+    SaveReqName,
 }
 
 struct WePostApp {
@@ -190,6 +191,10 @@ struct WePostApp {
     toolbox_open: bool,
     toolbox_input: String,
     toolbox_output: String,
+    save_modal_open: bool,
+    save_req_name: String,
+    save_target_parent: Option<String>,
+    pending_delete_id: Option<String>,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -326,6 +331,10 @@ impl WePostApp {
             toolbox_open: false,
             toolbox_input: String::new(),
             toolbox_output: String::new(),
+            save_modal_open: false,
+            save_req_name: String::new(),
+            save_target_parent: None,
+            pending_delete_id: None,
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -612,12 +621,13 @@ impl WePostApp {
                 pre_script: None,
                 post_script: None,
                 docs: None,
-                is_draft: None,
+                is_draft: Some(true),
             });
         }
-        self.persist();
-        self.select_request(id, cx);
+        self.select_request(id.clone(), cx);
+        self.dirty_ids.insert(id);
         self.set_active_field(ActiveField::Url);
+        cx.notify();
     }
 
     fn create_folder_in_parent(&mut self, parent_id: Option<String>, cx: &mut Context<Self>) {
@@ -737,48 +747,104 @@ impl WePostApp {
     }
 
     fn create_new_request(&mut self, cx: &mut Context<Self>) {
-        let id = new_id();
-        if let Some(ws) = self.active_workspace_mut() {
-            let parent_id = ws
-                .nodes
-                .iter()
-                .find(|n| n.node_type == "collection")
-                .map(|n| n.id.clone());
-            ws.nodes.push(TreeNode {
-                id: id.clone(),
-                name: "New Request".to_string(),
-                node_type: "request".to_string(),
-                parent_id,
-                method: Some("GET".to_string()),
-                url: Some("https://httpbin.org/get".to_string()),
-                headers: vec![],
-                params: vec![],
-                body: None,
-                body_type: Some("none".to_string()),
-                auth: None,
-                plugin_protocol: None,
-                plugin_payload: None,
-                pre_script: None,
-                post_script: None,
-                docs: None,
-                is_draft: None,
-            });
+        let parent_id = self
+            .active_workspace()
+            .and_then(|w| w.nodes.iter().find(|n| n.node_type == "collection"))
+            .map(|n| n.id.clone());
+        self.create_request_in_parent(parent_id, cx);
+    }
+
+    fn handle_save_request(&mut self, cx: &mut Context<Self>) {
+        let draft_info = self.active_request().and_then(|req| {
+            if req.is_draft == Some(true) {
+                Some((req.name.clone(), req.parent_id.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((name, parent_id)) = draft_info {
+            self.save_req_name = name;
+            self.save_target_parent = parent_id;
+            self.save_modal_open = true;
+            self.popup_menu = PopupMenu::None;
+            self.ctx_menu = None;
+            self.set_active_field(ActiveField::SaveReqName);
+            cx.notify();
+            return;
         }
         self.persist();
-        self.select_request(id, cx);
-        self.active_field = ActiveField::Url;
+        self.show_toast("已保存到本地", cx);
+    }
+
+    fn confirm_save_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self.save_req_name.trim().to_string();
+        let final_name = if name.is_empty() {
+            "未命名请求".to_string()
+        } else {
+            name
+        };
+        let target_parent = self.save_target_parent.clone();
+        if let Some(pid) = &target_parent {
+            self.expanded.insert(pid.clone());
+        }
+        if let Some(req) = self.active_request_mut() {
+            req.name = final_name.clone();
+            req.parent_id = target_parent;
+            req.is_draft = Some(false);
+        }
+        self.save_modal_open = false;
+        self.active_field = ActiveField::None;
+        self.persist();
+        self.show_toast(format!("已保存请求: {final_name}"), cx);
+    }
+
+    fn request_delete_node(&mut self, id: String, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        self.popup_menu = PopupMenu::None;
+        self.pending_delete_id = Some(id);
+        cx.notify();
+    }
+
+    fn collect_descendant_ids(&self, root_id: &str) -> Vec<String> {
+        let mut to_remove = vec![root_id.to_string()];
+        let Some(ws) = self.active_workspace() else {
+            return to_remove;
+        };
+        let mut idx = 0;
+        while idx < to_remove.len() {
+            let parent = to_remove[idx].clone();
+            for n in &ws.nodes {
+                if n.parent_id.as_deref() == Some(parent.as_str())
+                    && !to_remove.contains(&n.id)
+                {
+                    to_remove.push(n.id.clone());
+                }
+            }
+            idx += 1;
+        }
+        to_remove
     }
 
     fn delete_request(&mut self, id: &str, cx: &mut Context<Self>) {
+        let all_ids = self.collect_descendant_ids(id);
+        let removed_count = all_ids.len();
         if let Some(ws) = self.active_workspace_mut() {
-            ws.nodes.retain(|n| n.id != id);
+            ws.nodes.retain(|n| !all_ids.contains(&n.id));
         }
-        self.dirty_ids.remove(id);
-        self.responses.remove(id);
-        self.close_tab(id, cx);
+        for rid in &all_ids {
+            self.dirty_ids.remove(rid);
+            self.responses.remove(rid);
+            self.script_results.remove(rid);
+            self.expanded.remove(rid);
+            self.close_tab(rid, cx);
+        }
+        self.pending_delete_id = None;
         self.persist();
-        self.status_toast = Some("已删除请求".to_string());
-        cx.notify();
+        if removed_count > 1 {
+            self.show_toast(format!("已删除目录及 {} 项子内容", removed_count - 1), cx);
+        } else {
+            self.show_toast("已删除", cx);
+        }
     }
 
     fn set_method(&mut self, method: &str, cx: &mut Context<Self>) {
@@ -1233,6 +1299,7 @@ impl WePostApp {
                 .active_request()
                 .map(|r| r.post_script.clone().unwrap_or_default()),
             ActiveField::ToolboxInput => Some(self.toolbox_input.clone()),
+            ActiveField::SaveReqName => Some(self.save_req_name.clone()),
         }
     }
 
@@ -1431,6 +1498,7 @@ impl WePostApp {
                 }
             }
             ActiveField::ToolboxInput => f(&mut self.toolbox_input),
+            ActiveField::SaveReqName => f(&mut self.save_req_name),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -1451,8 +1519,7 @@ impl WePostApp {
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("s") {
-            self.persist();
-            self.show_toast("已保存到本地", cx);
+            self.handle_save_request(cx);
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("d") {
@@ -1549,6 +1616,25 @@ impl WePostApp {
             self.popup_menu = PopupMenu::None;
             cx.notify();
             return;
+        }
+        if self.save_modal_open && ks.key == "escape" {
+            self.save_modal_open = false;
+            self.active_field = ActiveField::None;
+            cx.notify();
+            return;
+        }
+        if self.pending_delete_id.is_some() {
+            if ks.key == "escape" {
+                self.pending_delete_id = None;
+                cx.notify();
+                return;
+            }
+            if ks.key == "enter" {
+                if let Some(id) = self.pending_delete_id.clone() {
+                    self.delete_request(&id, cx);
+                }
+                return;
+            }
         }
         if self.prod_confirm_open && ks.key == "escape" {
             self.prod_confirm_open = false;
@@ -1703,7 +1789,9 @@ impl WePostApp {
                 cx.notify();
             }
             "enter" => {
-                if self.active_field == ActiveField::CmdPalette {
+                if self.active_field == ActiveField::SaveReqName {
+                    self.confirm_save_modal(cx);
+                } else if self.active_field == ActiveField::CmdPalette {
                     self.execute_top_palette_match(cx);
                 } else if self.active_field == ActiveField::Url {
                     self.active_field = ActiveField::None;
@@ -2799,7 +2887,7 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.delete_request(&del_id, cx);
+                                            this.request_delete_node(del_id.clone(), cx);
                                         }),
                                     ),
                             )
@@ -3299,9 +3387,7 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.persist();
-                                            this.status_toast = Some("已保存".to_string());
-                                            cx.notify();
+                                            this.handle_save_request(cx);
                                         }),
                                     ),
                             ),
@@ -5989,6 +6075,31 @@ impl WePostApp {
                     .gap(px(12.0))
                     .child(
                         div()
+                            .id("btn-status-cmdk")
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(theme.bg_subtle)
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .whitespace_nowrap()
+                            .child("⌘K 命令")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cmd_palette_open = true;
+                                    this.cmd_query.clear();
+                                    this.set_active_field(ActiveField::CmdPalette);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("btn-proxy-mode")
                             .px(px(6.0))
                             .py(px(1.5))
@@ -8480,8 +8591,7 @@ impl WePostApp {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.ctx_menu = None;
-                                    this.delete_request(&node_id, cx);
+                                    this.request_delete_node(node_id.clone(), cx);
                                 }),
                             ),
                     ),
@@ -9176,6 +9286,440 @@ impl WePostApp {
                     ),
             ))
     }
+    fn render_save_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.active_field == ActiveField::SaveReqName;
+        // Collect all folders & collections in hierarchical order
+        let mut folders: Vec<(String, String, usize)> = Vec::new();
+        if let Some(ws) = self.active_workspace() {
+            let mut children_map: HashMap<Option<String>, Vec<&TreeNode>> = HashMap::new();
+            for n in &ws.nodes {
+                if !n.is_request() {
+                    children_map.entry(n.parent_id.clone()).or_default().push(n);
+                }
+            }
+            fn walk_dirs(
+                parent: Option<String>,
+                depth: usize,
+                map: &HashMap<Option<String>, Vec<&TreeNode>>,
+                out: &mut Vec<(String, String, usize)>,
+            ) {
+                if let Some(list) = map.get(&parent) {
+                    for n in list {
+                        out.push((n.id.clone(), n.name.clone(), depth));
+                        walk_dirs(Some(n.id.clone()), depth + 1, map, out);
+                    }
+                }
+            }
+            walk_dirs(None, 0, &children_map, &mut folders);
+        }
+
+        div()
+            .id("save-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.save_modal_open = false;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-save-modal",
+                div()
+                    .w(px(460.0))
+                    .max_h(px(460.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_svg("icons/save.svg", px(14.5), theme.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("保存新请求"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-close-save-modal")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.save_modal_open = false;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
+                                            .child("请求名称"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("save-req-name-input")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(7.0))
+                                            .bg(theme.bg_input)
+                                            .border_1()
+                                            .border_color(if focused {
+                                                theme.border_focus
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_primary)
+                                            .child(self.render_with_caret(
+                                                &self.save_req_name,
+                                                focused,
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_active_field(ActiveField::SaveReqName);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
+                                            .child("保存到集合 / 文件夹"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("save-folder-list")
+                                            .max_h(px(190.0))
+                                            .overflow_y_scroll()
+                                            .p(px(4.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.bg_window)
+                                            .border_1()
+                                            .border_color(theme.border_hairline)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .children(folders.into_iter().map(|(fid, fname, depth)| {
+                                                let sel = self.save_target_parent.as_deref()
+                                                    == Some(fid.as_str());
+                                                let fid_c = fid.clone();
+                                                div()
+                                                    .id(SharedString::from(format!("sdir-{fid}")))
+                                                    .h(px(26.0))
+                                                    .pl(px(8.0 + (depth.min(5) as f32) * 14.0))
+                                                    .pr(px(8.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(if sel {
+                                                        theme.accent_soft
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .min_w_0()
+                                                            .child(icon_svg(
+                                                                "icons/folder.svg",
+                                                                px(12.5),
+                                                                if sel {
+                                                                    theme.accent
+                                                                } else {
+                                                                    theme.text_muted
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(if sel {
+                                                                        theme.accent
+                                                                    } else {
+                                                                        theme.text_primary
+                                                                    })
+                                                                    .whitespace_nowrap()
+                                                                    .truncate()
+                                                                    .child(fname),
+                                                            ),
+                                                    )
+                                                    .when(sel, |d| {
+                                                        d.child(icon_svg(
+                                                            "icons/check.svg",
+                                                            px(12.0),
+                                                            theme.accent,
+                                                        ))
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.save_target_parent =
+                                                                Some(fid_c.clone());
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("btn-save-modal-cancel")
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded(px(7.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child("取消")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.save_modal_open = false;
+                                                    this.active_field = ActiveField::None;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-save-modal-ok")
+                                            .h(px(30.0))
+                                            .px(px(14.0))
+                                            .rounded(px(7.0))
+                                            .bg(theme.accent)
+                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_fg)
+                                            .child("保存")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.confirm_save_modal(cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            ))
+    }
+
+    fn render_delete_confirm_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(target_id) = self.pending_delete_id.clone() else {
+            return div().into_any_element();
+        };
+        let (name, is_req) = self
+            .active_workspace()
+            .and_then(|w| w.nodes.iter().find(|n| n.id == target_id))
+            .map(|n| (n.name.clone(), n.is_request()))
+            .unwrap_or_else(|| ("未知项".to_string(), true));
+        let desc_count = self.collect_descendant_ids(&target_id).len().saturating_sub(1);
+
+        div()
+            .id("del-confirm-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pending_delete_id = None;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-del-confirm",
+                div()
+                    .w(px(400.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon_svg("icons/trash.svg", px(16.0), theme.status_err))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(if is_req { "确认删除接口？" } else { "确认删除目录？" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(theme.text_secondary)
+                            .child(if !is_req && desc_count > 0 {
+                                format!(
+                                    "即将删除「{name}」及其包含的 {desc_count} 个子接口/子文件夹，此操作不可撤销。"
+                                )
+                            } else {
+                                format!("即将永久删除「{name}」，此操作不可撤销。")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-del-cancel")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("取消")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.pending_delete_id = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-del-confirm")
+                                    .h(px(30.0))
+                                    .px(px(14.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.status_err)
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_fg)
+                                    .child("确认删除")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_request(&target_id, cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            ))
+            .into_any_element()
+    }
 }
 
 impl Render for WePostApp {
@@ -9322,6 +9866,12 @@ impl Render for WePostApp {
             })
             .when(self.prod_confirm_open, |d| {
                 d.child(self.render_prod_confirm_modal(&theme, cx))
+            })
+            .when(self.save_modal_open, |d| {
+                d.child(self.render_save_modal(&theme, cx))
+            })
+            .when(self.pending_delete_id.is_some(), |d| {
+                d.child(self.render_delete_confirm_modal(&theme, cx))
             })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings_modal(&theme, cx))
