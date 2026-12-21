@@ -175,7 +175,12 @@ pub async fn execute_request(
 
     let body_type = node.body_type_str();
     if method != Method::GET && body_type != "none" {
-        let body = resolve_template(node.body_str(), &vars);
+        let raw_body = resolve_template(node.body_str(), &vars);
+        let body = if body_type == "json" {
+            crate::toolbox::strip_json_comments(&raw_body)
+        } else {
+            raw_body
+        };
         if !has_ct && body_type == "json" {
             req_builder = req_builder.header("Content-Type", "application/json");
         }

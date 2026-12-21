@@ -9,8 +9,10 @@ mod markdown;
 mod model;
 mod motion;
 mod plugins;
+mod script_engine;
 mod storage;
 mod theme;
+mod toolbox;
 
 use curl_import::{parse_curl_to_node, rebuild_url_with_params, split_url_query};
 use gpui::{
@@ -28,8 +30,8 @@ use icons::{icon_svg, WePostAssets};
 use json_tree::{flatten_json_tree, JsonNodeKind};
 use markdown::render_markdown;
 use model::{
-    new_id, AppData, AuthConfig, EnvConfig, HistoryEntry, KVItem, ResponseState, TreeNode,
-    WorkspaceRecord,
+    new_id, AppData, AuthConfig, EnvConfig, HistoryEntry, KVItem, ProxyProfile, ResponseState,
+    TreeNode, WorkspaceRecord,
 };
 use motion::{
     animate_modal_card, animate_popover, animate_reveal, animate_toast, render_loading_dots,
@@ -39,6 +41,7 @@ use plugins::{
     execute_plugin_node, list_plugins, resolve_inherited_jar_paths, toggle_plugin_enabled,
     update_plugin_config_field, InstalledPlugin,
 };
+use script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use storage::{import_from_legacy_webview, load_app_data, save_app_data};
@@ -46,6 +49,7 @@ use theme::{
     method_color, method_short_label, method_tint_bg, shadow_accent, shadow_modal, shadow_popover,
     shadow_sm, theme_for, AppTheme, THEME_PRESETS,
 };
+use toolbox::{base64_decode, base64_encode, decode_jwt, unescape_json_string};
 
 const ALL_METHODS: [&str; 8] = ["GET", "POST", "PUT", "DELETE", "PATCH", "GRPC", "WS", "PLUGIN"];
 const BODY_MODES: [(&str, &str); 4] = [
@@ -68,6 +72,7 @@ enum ReqTab {
     Headers,
     Body,
     Plugin,
+    Scripts,
     Docs,
 }
 
@@ -75,6 +80,7 @@ enum ReqTab {
 enum RespTab {
     Body,
     Headers,
+    Scripts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +137,10 @@ enum ActiveField {
     ProxyUser,
     ProxyPass,
     ProxyNoProxy,
+    ProxyProfileName,
+    PreScript,
+    PostScript,
+    ToolboxInput,
 }
 
 struct WePostApp {
@@ -171,8 +181,15 @@ struct WePostApp {
     new_env_val: String,
     proxy_pass_visible: bool,
     proxy_test_status: Option<String>,
+    proxy_profile_name: String,
     update_status: Option<String>,
     update_url: Option<String>,
+    script_is_post: bool,
+    script_results: HashMap<String, ScriptExecutionResult>,
+    prod_confirm_open: bool,
+    toolbox_open: bool,
+    toolbox_input: String,
+    toolbox_output: String,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -300,8 +317,15 @@ impl WePostApp {
             new_env_val: String::new(),
             proxy_pass_visible: false,
             proxy_test_status: None,
+            proxy_profile_name: String::new(),
             update_status: None,
             update_url: None,
+            script_is_post: false,
+            script_results: HashMap::new(),
+            prod_confirm_open: false,
+            toolbox_open: false,
+            toolbox_input: String::new(),
+            toolbox_output: String::new(),
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -585,6 +609,8 @@ impl WePostApp {
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
+                pre_script: None,
+                post_script: None,
                 docs: None,
                 is_draft: None,
             });
@@ -614,6 +640,8 @@ impl WePostApp {
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
+                pre_script: None,
+                post_script: None,
                 docs: None,
                 is_draft: None,
             });
@@ -730,6 +758,8 @@ impl WePostApp {
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
+                pre_script: None,
+                post_script: None,
                 docs: None,
                 is_draft: None,
             });
@@ -871,12 +901,68 @@ impl WePostApp {
         cx.notify();
     }
 
+    fn is_prod_env(&self) -> bool {
+        self.active_env().is_some_and(|e| {
+            let n = e.name.to_lowercase();
+            n.contains("prod") || n.contains("生产") || n.contains("线上")
+        })
+    }
+
     fn send_active_request(&mut self, cx: &mut Context<Self>) {
-        let Some(node) = self.active_request().cloned() else {
+        let Some(node) = self.active_request() else {
             return;
         };
+        let is_write = matches!(
+            node.method_str().to_uppercase().as_str(),
+            "POST" | "PUT" | "DELETE" | "PATCH" | "PLUGIN"
+        );
+        if self.is_prod_env() && is_write {
+            self.prod_confirm_open = true;
+            cx.notify();
+            return;
+        }
+        self.execute_active_request_now(cx);
+    }
+
+    fn execute_active_request_now(&mut self, cx: &mut Context<Self>) {
+        let Some(mut node) = self.active_request().cloned() else {
+            return;
+        };
+        self.prod_confirm_open = false;
         let req_id = node.id.clone();
+
+        // 1. Execute Pre-request script if present
+        let mut pre_logs: Vec<String> = Vec::new();
+        if let Some(pre) = node.pre_script.clone() {
+            if !pre.trim().is_empty() {
+                let env_vars = self
+                    .active_env()
+                    .map(|e| e.vars.clone())
+                    .unwrap_or_default();
+                let pre_res = run_script(&pre, &env_vars, None);
+                if !pre_res.env_updates.is_empty() {
+                    if let Some(env_mut) = self.active_env_mut() {
+                        for (k, v) in pre_res.env_updates {
+                            match v {
+                                Some(val) => {
+                                    env_mut.vars.insert(k, val);
+                                }
+                                None => {
+                                    env_mut.vars.remove(&k);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !pre_res.added_headers.is_empty() {
+                    apply_added_headers(&mut node.headers, &pre_res.added_headers);
+                }
+                pre_logs = pre_res.logs;
+            }
+        }
+
         let env = self.active_env().cloned();
+        let post_script = node.post_script.clone().unwrap_or_default();
         let proxy_mode = self.data.proxy_mode.clone();
         let proxy_config = self.data.proxy_config.clone();
         let rt = Arc::clone(&self.rt);
@@ -897,7 +983,13 @@ impl WePostApp {
                 .spawn(async move {
                     if is_plugin {
                         let env_vars = env.map(|e| e.vars).unwrap_or_default();
-                        rt.block_on(execute_plugin_node(node, all_nodes, env_vars))
+                        rt.block_on(execute_plugin_node(
+                            node,
+                            all_nodes,
+                            env_vars,
+                            proxy_mode,
+                            proxy_config,
+                        ))
                     } else {
                         rt.block_on(execute_request(node, env, proxy_mode, proxy_config))
                     }
@@ -907,6 +999,40 @@ impl WePostApp {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(data) => {
+                        // 2. Execute Post-response script & assertions
+                        let mut combined_res = ScriptExecutionResult {
+                            logs: pre_logs,
+                            ..Default::default()
+                        };
+                        if !post_script.trim().is_empty() {
+                            let cur_vars = app
+                                .active_env()
+                                .map(|e| e.vars.clone())
+                                .unwrap_or_default();
+                            let post_res = run_script(&post_script, &cur_vars, Some(&data));
+                            if !post_res.env_updates.is_empty() {
+                                if let Some(env_mut) = app.active_env_mut() {
+                                    for (k, v) in post_res.env_updates {
+                                        match v {
+                                            Some(val) => {
+                                                env_mut.vars.insert(k, val);
+                                            }
+                                            None => {
+                                                env_mut.vars.remove(&k);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            combined_res.assertions = post_res.assertions;
+                            combined_res.logs.extend(post_res.logs);
+                        }
+                        if !combined_res.assertions.is_empty() || !combined_res.logs.is_empty() {
+                            app.script_results.insert(req_id.clone(), combined_res);
+                        } else {
+                            app.script_results.remove(&req_id);
+                        }
+
                         let ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
@@ -1099,6 +1225,14 @@ impl WePostApp {
             ActiveField::ProxyUser => Some(self.data.proxy_config.username.clone()),
             ActiveField::ProxyPass => Some(self.data.proxy_config.password.clone()),
             ActiveField::ProxyNoProxy => Some(self.data.proxy_config.no_proxy.clone()),
+            ActiveField::ProxyProfileName => Some(self.proxy_profile_name.clone()),
+            ActiveField::PreScript => self
+                .active_request()
+                .map(|r| r.pre_script.clone().unwrap_or_default()),
+            ActiveField::PostScript => self
+                .active_request()
+                .map(|r| r.post_script.clone().unwrap_or_default()),
+            ActiveField::ToolboxInput => Some(self.toolbox_input.clone()),
         }
     }
 
@@ -1281,6 +1415,22 @@ impl WePostApp {
             ActiveField::ProxyUser => f(&mut self.data.proxy_config.username),
             ActiveField::ProxyPass => f(&mut self.data.proxy_config.password),
             ActiveField::ProxyNoProxy => f(&mut self.data.proxy_config.no_proxy),
+            ActiveField::ProxyProfileName => f(&mut self.proxy_profile_name),
+            ActiveField::PreScript => {
+                if let Some(req) = self.active_request_mut() {
+                    let s = req.pre_script.get_or_insert_with(String::new);
+                    f(s);
+                    modified_req = true;
+                }
+            }
+            ActiveField::PostScript => {
+                if let Some(req) = self.active_request_mut() {
+                    let s = req.post_script.get_or_insert_with(String::new);
+                    f(s);
+                    modified_req = true;
+                }
+            }
+            ActiveField::ToolboxInput => f(&mut self.toolbox_input),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -1338,6 +1488,25 @@ impl WePostApp {
             }
             return;
         }
+        if cmd && ks.key.eq_ignore_ascii_case("t") {
+            self.toolbox_open = !self.toolbox_open;
+            if self.toolbox_open {
+                if let Some(tok) = self
+                    .active_request()
+                    .and_then(|r| r.auth.as_ref())
+                    .and_then(|a| a.token.clone())
+                {
+                    if self.toolbox_input.is_empty() && !tok.is_empty() {
+                        self.toolbox_input = tok;
+                    }
+                }
+                self.set_active_field(ActiveField::ToolboxInput);
+            } else {
+                self.active_field = ActiveField::None;
+            }
+            cx.notify();
+            return;
+        }
         if cmd && ks.key.eq_ignore_ascii_case("k") {
             self.cmd_palette_open = !self.cmd_palette_open;
             self.cmd_query.clear();
@@ -1378,6 +1547,17 @@ impl WePostApp {
             self.env_modal_open = false;
             self.active_field = ActiveField::None;
             self.popup_menu = PopupMenu::None;
+            cx.notify();
+            return;
+        }
+        if self.prod_confirm_open && ks.key == "escape" {
+            self.prod_confirm_open = false;
+            cx.notify();
+            return;
+        }
+        if self.toolbox_open && ks.key == "escape" {
+            self.toolbox_open = false;
+            self.active_field = ActiveField::None;
             cx.notify();
             return;
         }
@@ -1500,7 +1680,11 @@ impl WePostApp {
             }
             "tab" => {
                 match self.active_field.clone() {
-                    ActiveField::Body | ActiveField::Docs | ActiveField::PluginParams => {
+                    ActiveField::Body
+                    | ActiveField::Docs
+                    | ActiveField::PluginParams
+                    | ActiveField::PreScript
+                    | ActiveField::PostScript => {
                         self.insert_at_cursor("  ");
                     }
                     ActiveField::PluginService => self.set_active_field(ActiveField::PluginMethod),
@@ -1532,7 +1716,12 @@ impl WePostApp {
                     self.commit_new_env_var(cx);
                 } else if matches!(
                     self.active_field,
-                    ActiveField::Body | ActiveField::Docs | ActiveField::PluginParams
+                    ActiveField::Body
+                        | ActiveField::Docs
+                        | ActiveField::PluginParams
+                        | ActiveField::PreScript
+                        | ActiveField::PostScript
+                        | ActiveField::ToolboxInput
                 ) {
                     self.insert_at_cursor("\n");
                     cx.notify();
@@ -1772,6 +1961,43 @@ impl WePostApp {
                     .flex()
                     .items_center()
                     .gap(px(3.0))
+                    .child(
+                        div()
+                            .id("btn-open-toolbox")
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .bg(if self.toolbox_open {
+                                theme.bg_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(icon_svg(
+                                "icons/shield.svg",
+                                px(14.5),
+                                if self.toolbox_open {
+                                    theme.accent
+                                } else {
+                                    theme.text_secondary
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toolbox_open = !this.toolbox_open;
+                                    if this.toolbox_open {
+                                        this.set_active_field(ActiveField::ToolboxInput);
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                    )
                     .child(
                         div()
                             .id("btn-toggle-split")
@@ -2403,6 +2629,8 @@ impl WePostApp {
                                             auth: None,
                                             plugin_protocol: None,
                                             plugin_payload: None,
+                                            pre_script: None,
+                                            post_script: None,
                                             docs: None,
                                             is_draft: None,
                                         });
@@ -3965,6 +4193,8 @@ impl WePostApp {
             .as_ref()
             .is_some_and(|a| a.auth_type != "none" && !a.auth_type.is_empty());
         let has_docs = req.docs.as_deref().is_some_and(|d| !d.trim().is_empty());
+        let has_scripts = req.pre_script.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || req.post_script.as_deref().is_some_and(|s| !s.trim().is_empty());
         let cur_body_mode = req.body_type_str().to_string();
 
         let body_section = match self.req_tab {
@@ -3979,6 +4209,248 @@ impl WePostApp {
                 .into_any_element(),
 
             ReqTab::Plugin => self.render_plugin_panel(theme, req, cx).into_any_element(),
+
+            ReqTab::Scripts => {
+                let pre_text = req.pre_script.clone().unwrap_or_default();
+                let post_text = req.post_script.clone().unwrap_or_default();
+                let has_pre = !pre_text.trim().is_empty();
+                let has_post = !post_text.trim().is_empty();
+                let is_post = self.script_is_post;
+                let active_text = if is_post { post_text } else { pre_text };
+                let field = if is_post {
+                    ActiveField::PostScript
+                } else {
+                    ActiveField::PreScript
+                };
+                let focused = self.active_field == field;
+                let snippets: &[(&str, &str)] = if is_post {
+                    &[
+                        ("断言 200", "assertStatus(200);"),
+                        ("断言 code=0000", "assertJson(\"$.code\", \"0000\");"),
+                        ("提取 Token", "extract(\"token\", \"$.data.token\");"),
+                        ("包含校验", "assertContains(\"success\");"),
+                        ("打印状态", "console.log(pm.response.code);"),
+                    ]
+                } else {
+                    &[
+                        ("注入时间戳头", "setHeader(\"X-Timestamp\", timestamp());"),
+                        ("注入 TraceId", "setHeader(\"X-Trace-Id\", uuid());"),
+                        ("设置环境变量", "pm.environment.set(\"reqTime\", timestamp());"),
+                        ("打印日志", "console.log(\"Pre-request started\");"),
+                    ]
+                };
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_subtle)
+                                    .child(
+                                        div()
+                                            .id("script-sub-pre")
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded(px(4.5))
+                                            .bg(if !is_post {
+                                                theme.bg_surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(if !is_post {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if !is_post {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child("前置脚本 (Pre)")
+                                            .when(has_pre, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(5.0))
+                                                        .h(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(theme.accent),
+                                                )
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.script_is_post = false;
+                                                    this.set_active_field(ActiveField::PreScript);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("script-sub-post")
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded(px(4.5))
+                                            .bg(if is_post {
+                                                theme.bg_surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(if is_post {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_post {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child("后置脚本 / 断言 (Post)")
+                                            .when(has_post, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(5.0))
+                                                        .h(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(theme.status_ok),
+                                                )
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.script_is_post = true;
+                                                    this.set_active_field(ActiveField::PostScript);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("快捷片段:"),
+                            )
+                            .children(snippets.iter().map(|(label, code)| {
+                                let code_s = (*code).to_string();
+                                div()
+                                    .id(SharedString::from(format!("snip-{label}")))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.5))
+                                    .bg(theme.bg_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("+ {label}"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let is_p = this.script_is_post;
+                                            if let Some(r) = this.active_request_mut() {
+                                                let slot = if is_p {
+                                                    r.post_script.get_or_insert_with(String::new)
+                                                } else {
+                                                    r.pre_script.get_or_insert_with(String::new)
+                                                };
+                                                if !slot.is_empty() && !slot.ends_with('\n') {
+                                                    slot.push('\n');
+                                                }
+                                                slot.push_str(&code_s);
+                                            }
+                                            this.mark_active_dirty();
+                                            this.set_active_field(if is_p {
+                                                ActiveField::PostScript
+                                            } else {
+                                                ActiveField::PreScript
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("script-editor-area")
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(12.0))
+                            .overflow_y_scroll()
+                            .cursor_text()
+                            .font_family("Menlo")
+                            .text_size(px(12.0))
+                            .line_height(px(19.0))
+                            .text_color(if active_text.is_empty() && !focused {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(if active_text.is_empty() && !focused {
+                                if is_post {
+                                    "// 点击此处编写后置脚本或点上方快捷片段，例如:\n// assertStatus(200);\n// extract(\"hxToken\", \"$.data.token\");".to_string()
+                                } else {
+                                    "// 点击此处编写前置脚本或点上方快捷片段，例如:\n// setHeader(\"X-Trace-Id\", uuid());\n// pm.environment.set(\"ts\", timestamp());".to_string()
+                                }
+                            } else {
+                                self.render_with_caret(&active_text, focused)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_active_field(field.clone());
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .into_any_element()
+            }
 
             ReqTab::Body => {
                 let body_text = req.body_str().to_string();
@@ -4330,6 +4802,7 @@ impl WePostApp {
         if !is_plugin {
             tabs.push((ReqTab::Body, "请求体".to_string(), false));
         }
+        tabs.push((ReqTab::Scripts, "脚本".to_string(), has_scripts));
         tabs.push((ReqTab::Docs, "文档".to_string(), has_docs));
 
         let mut pane = div()
@@ -4453,6 +4926,29 @@ impl WePostApp {
                                             format!("响应头 ({resp_hdr_count})")
                                         } else {
                                             "响应头".to_string()
+                                        },
+                                    ),
+                                    (
+                                        RespTab::Scripts,
+                                        {
+                                            let sr = self
+                                                .active_req_id
+                                                .as_ref()
+                                                .and_then(|id| self.script_results.get(id));
+                                            match sr {
+                                                Some(r) if !r.assertions.is_empty() => {
+                                                    let ok_n = r
+                                                        .assertions
+                                                        .iter()
+                                                        .filter(|a| a.passed)
+                                                        .count();
+                                                    format!("断言 ({ok_n}/{})", r.assertions.len())
+                                                }
+                                                Some(r) if !r.logs.is_empty() => {
+                                                    format!("控制台 ({})", r.logs.len())
+                                                }
+                                                _ => "断言/脚本".to_string(),
+                                            }
                                         },
                                     ),
                                 ]
@@ -4851,6 +5347,41 @@ impl WePostApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("btn-resp-unescape")
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(theme.bg_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("反转义")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(id) = this.active_req_id.clone() {
+                                                                if let Some(ResponseState::Success(res)) =
+                                                                    this.responses.get_mut(&id)
+                                                                {
+                                                                    match unescape_json_string(&res.body) {
+                                                                        Ok(u) => {
+                                                                            res.formatted_body = u;
+                                                                            this.resp_raw_mode = false;
+                                                                            this.show_toast("已反转义嵌套 JSON", cx);
+                                                                        }
+                                                                        Err(e) => {
+                                                                            this.show_toast(e, cx);
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }),
+                                                    ),
+                                            )
                                             .when(lang == "json", |d| {
                                                 d.child(
                                                     div()
@@ -5238,6 +5769,124 @@ impl WePostApp {
                                 })),
                         )
                         .into_any_element(),
+
+                    RespTab::Scripts => {
+                        let sr = self
+                            .active_req_id
+                            .as_ref()
+                            .and_then(|id| self.script_results.get(id))
+                            .cloned()
+                            .unwrap_or_default();
+                        div()
+                            .id("resp-scripts-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .when(sr.assertions.is_empty() && sr.logs.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .p(px(16.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.bg_subtle)
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("暂无断言或脚本日志。请在左侧「脚本」Tab 编写前置/后置脚本后重新发送请求。"),
+                                )
+                            })
+                            .when(!sr.assertions.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_secondary)
+                                                .child(format!("断言结果 ({})", sr.assertions.len())),
+                                        )
+                                        .children(sr.assertions.into_iter().map(|a| {
+                                            let col = if a.passed {
+                                                theme.status_ok
+                                            } else {
+                                                theme.status_err
+                                            };
+                                            let mut bg = col;
+                                            bg.a = if theme.is_dark { 0.14 } else { 0.09 };
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(px(7.0))
+                                                .bg(bg)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .font_family("Menlo")
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(col)
+                                                                .child(if a.passed { "PASS" } else { "FAIL" }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(theme.text_primary)
+                                                                .child(a.name),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_secondary)
+                                                        .child(a.message),
+                                                )
+                                        })),
+                                )
+                            })
+                            .when(!sr.logs.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_secondary)
+                                                .child("脚本控制台输出"),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(theme.bg_subtle)
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .line_height(px(18.0))
+                                                .text_color(theme.text_primary)
+                                                .flex()
+                                                .flex_col()
+                                                .children(sr.logs.into_iter().map(|l| div().child(l))),
+                                        ),
+                                )
+                            })
+                            .into_any_element()
+                    }
                     };
                     div()
                         .flex_1()
@@ -6789,6 +7438,202 @@ impl WePostApp {
                                         }),
                                 ),
                         )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child("已保存的代理机器方案"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("proxy-profile-name")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(
+                                                    if self.active_field == ActiveField::ProxyProfileName {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                )
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .text_size(px(11.5))
+                                                .text_color(if self.proxy_profile_name.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(
+                                                    if self.proxy_profile_name.is_empty()
+                                                        && self.active_field
+                                                            != ActiveField::ProxyProfileName
+                                                    {
+                                                        "方案名（如：上海跳板机A）...".to_string()
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &self.proxy_profile_name,
+                                                            self.active_field
+                                                                == ActiveField::ProxyProfileName,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(
+                                                            ActiveField::ProxyProfileName,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-save-proxy-profile")
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_subtle)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_primary)
+                                                .child("保存为方案")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let name = if this.proxy_profile_name.trim().is_empty() {
+                                                            format!(
+                                                                "{}:{}",
+                                                                this.data.proxy_config.host,
+                                                                this.data.proxy_config.port
+                                                            )
+                                                        } else {
+                                                            this.proxy_profile_name.trim().to_string()
+                                                        };
+                                                        if this.data.proxy_config.host.trim().is_empty() {
+                                                            this.show_toast("请先填写代理主机地址", cx);
+                                                            return;
+                                                        }
+                                                        this.data.proxy_profiles.push(ProxyProfile {
+                                                            id: new_id(),
+                                                            name: name.clone(),
+                                                            config: this.data.proxy_config.clone(),
+                                                        });
+                                                        this.proxy_profile_name.clear();
+                                                        this.persist();
+                                                        this.show_toast(format!("已保存代理方案: {name}"), cx);
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .children(self.data.proxy_profiles.iter().map(|prof| {
+                                    let pid = prof.id.clone();
+                                    let cfg = prof.config.clone();
+                                    let pname = prof.name.clone();
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.bg_window)
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("use-prof-{pid}")))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_primary)
+                                                        .child(prof.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_muted)
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{}://{}:{}",
+                                                            prof.config.scheme,
+                                                            prof.config.host,
+                                                            prof.config.port
+                                                        )),
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.proxy_config = cfg.clone();
+                                                        this.data.proxy_mode = "manual".to_string();
+                                                        this.persist();
+                                                        this.show_toast(
+                                                            format!("已切换到代理方案: {pname}"),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("del-prof-{pid}")))
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded(px(4.0))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .child(icon_svg("icons/x.svg", px(10.5), theme.text_muted))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.proxy_profiles.retain(|p| p.id != pid);
+                                                        this.persist();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                })),
+                        )
                     })
                     .into_any_element()
             }
@@ -7882,6 +8727,420 @@ impl WePostApp {
                     ),
             ))
     }
+    fn render_prod_confirm_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let env_name = self
+            .active_env()
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "PROD".to_string());
+        let (method, url) = self
+            .active_request()
+            .map(|r| (r.method_str().to_string(), r.url_str().to_string()))
+            .unwrap_or_default();
+
+        div()
+            .id("prod-guard-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.prod_confirm_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-prod-guard",
+                div()
+                    .w(px(440.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.status_err)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon_svg("icons/shield.svg", px(18.0), theme.status_err))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.status_err)
+                                    .child(format!("生产环境写操作确认 ({env_name})")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .font_family("Menlo")
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child(format!("{method} {url}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child("当前处于生产环境，继续发送可能修改线上真实数据。请确认无误后再执行。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-prod-cancel")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("取消")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.prod_confirm_open = false;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-prod-confirm")
+                                    .h(px(30.0))
+                                    .px(px(14.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.status_err)
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_fg)
+                                    .child("确认发送到生产")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.execute_active_request_now(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            ))
+    }
+
+    fn render_toolbox_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.active_field == ActiveField::ToolboxInput;
+        let out_copy = self.toolbox_output.clone();
+
+        div()
+            .id("toolbox-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.toolbox_open = false;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-toolbox-card",
+                div()
+                    .w(px(580.0))
+                    .max_h(px(500.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_svg("icons/shield.svg", px(15.0), theme.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("开发者工具箱 · JWT / Base64 / JSON 反转义 (⌘T)"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-close-toolbox")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toolbox_open = false;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id("toolbox-input-box")
+                                    .min_h(px(74.0))
+                                    .max_h(px(120.0))
+                                    .p(px(9.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if focused {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .overflow_y_scroll()
+                                    .cursor_text()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.5))
+                                    .text_color(if self.toolbox_input.is_empty() && !focused {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .child(if self.toolbox_input.is_empty() && !focused {
+                                        "粘贴 JWT Token、Base64 字符串或转义 JSON...".to_string()
+                                    } else {
+                                        self.render_with_caret(&self.toolbox_input, focused)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_active_field(ActiveField::ToolboxInput);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("tb-jwt")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent_fg)
+                                            .child("解码 JWT")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    match decode_jwt(&this.toolbox_input) {
+                                                        Ok((h, p)) => {
+                                                            this.toolbox_output = format!(
+                                                                "// Header\n{h}\n\n// Payload\n{p}"
+                                                            );
+                                                        }
+                                                        Err(e) => this.toolbox_output = e,
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tb-b64-enc")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Base64 编码")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toolbox_output =
+                                                        base64_encode(this.toolbox_input.as_bytes());
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tb-b64-dec")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Base64 解码")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toolbox_output =
+                                                        match base64_decode(&this.toolbox_input) {
+                                                            Ok(b) => String::from_utf8_lossy(&b)
+                                                                .to_string(),
+                                                            Err(e) => e,
+                                                        };
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tb-unescape")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("JSON 反转义")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toolbox_output =
+                                                        match unescape_json_string(&this.toolbox_input) {
+                                                            Ok(s) => s,
+                                                            Err(e) => e,
+                                                        };
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .when(!self.toolbox_output.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("tb-copy-out")
+                                                .h(px(26.0))
+                                                .px(px(10.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent_soft)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.accent)
+                                                .child("复制结果")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                out_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast("已复制工具箱结果", cx);
+                                                    }),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when(!self.toolbox_output.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("toolbox-output-scroll")
+                                        .max_h(px(210.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.bg_subtle)
+                                        .overflow_y_scroll()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.5))
+                                        .line_height(px(18.0))
+                                        .text_color(theme.text_primary)
+                                        .child(self.toolbox_output.clone()),
+                                )
+                            }),
+                    ),
+            ))
+    }
 }
 
 impl Render for WePostApp {
@@ -8022,6 +9281,12 @@ impl Render for WePostApp {
             })
             .when(self.env_modal_open, |d| {
                 d.child(self.render_env_modal(&theme, cx))
+            })
+            .when(self.toolbox_open, |d| {
+                d.child(self.render_toolbox_modal(&theme, cx))
+            })
+            .when(self.prod_confirm_open, |d| {
+                d.child(self.render_prod_confirm_modal(&theme, cx))
             })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings_modal(&theme, cx))

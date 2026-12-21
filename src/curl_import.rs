@@ -279,6 +279,8 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
         auth,
         plugin_protocol: None,
         plugin_payload: None,
+        pre_script: None,
+        post_script: None,
         docs: None,
         is_draft: None,
     })

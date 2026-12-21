@@ -1,4 +1,4 @@
-use crate::model::{HttpResponseData, TreeNode};
+use crate::model::{HttpResponseData, ProxyConfig, TreeNode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -294,6 +294,8 @@ pub async fn execute_plugin_node(
     node: TreeNode,
     all_nodes: Vec<TreeNode>,
     env_vars: HashMap<String, String>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
 ) -> Result<HttpResponseData, String> {
     let plugins = list_plugins();
     let target_proto = node
@@ -374,11 +376,39 @@ pub async fn execute_plugin_node(
     .to_string();
 
     let started = Instant::now();
-    let mut child = tokio::process::Command::new(&cmd_str)
-        .args(&args)
+    let mut cmd = tokio::process::Command::new(&cmd_str);
+    cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if proxy_mode == "manual" && !proxy_config.host.trim().is_empty() {
+        let scheme = if proxy_config.scheme.trim().is_empty() {
+            "http"
+        } else {
+            proxy_config.scheme.trim()
+        };
+        let auth_part = if !proxy_config.username.is_empty() {
+            format!("{}:{}@", proxy_config.username, proxy_config.password)
+        } else {
+            String::new()
+        };
+        let host_port = if proxy_config.port.trim().is_empty() {
+            proxy_config.host.trim().to_string()
+        } else {
+            format!("{}:{}", proxy_config.host.trim(), proxy_config.port.trim())
+        };
+        let proxy_url = format!("{scheme}://{auth_part}{host_port}");
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url);
+        if !proxy_config.no_proxy.trim().is_empty() {
+            cmd.env("NO_PROXY", proxy_config.no_proxy.trim());
+        }
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动插件进程 `{cmd_str}` 失败: {e}"))?;
 

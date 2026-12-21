@@ -71,6 +71,14 @@ fn backfill_missing_plugin_fields(data: &mut AppData) -> bool {
                     node.auth = src.auth.clone();
                     updated = true;
                 }
+                if node.pre_script.is_none() && src.pre_script.is_some() {
+                    node.pre_script = src.pre_script.clone();
+                    updated = true;
+                }
+                if node.post_script.is_none() && src.post_script.is_some() {
+                    node.post_script = src.post_script.clone();
+                    updated = true;
+                }
             }
         }
     }

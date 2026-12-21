@@ -76,6 +76,10 @@ pub struct TreeNode {
     #[serde(default)]
     pub plugin_payload: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
+    pub pre_script: Option<String>,
+    #[serde(default)]
+    pub post_script: Option<String>,
+    #[serde(default)]
     pub docs: Option<String>,
     #[serde(default)]
     pub is_draft: Option<bool>,
@@ -184,6 +188,16 @@ impl Default for ProxyConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProxyProfile {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub config: ProxyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppData {
     pub workspaces: Vec<WorkspaceRecord>,
     pub active_workspace_id: String,
@@ -197,6 +211,8 @@ pub struct AppData {
     pub proxy_mode: String, // "auto" | "direct" | "manual"
     #[serde(default)]
     pub proxy_config: ProxyConfig,
+    #[serde(default)]
+    pub proxy_profiles: Vec<ProxyProfile>,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_split_ratio")]
@@ -252,6 +268,8 @@ impl Default for AppData {
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
+                pre_script: None,
+                post_script: None,
                 docs: None,
                 is_draft: None,
             },
@@ -275,6 +293,8 @@ impl Default for AppData {
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
+                pre_script: None,
+                post_script: None,
                 docs: Some("# Get Sample Post\n\nPress Cmd+Enter or click Send to execute via pure Rust reqwest.".to_string()),
                 is_draft: None,
             },
@@ -298,6 +318,8 @@ impl Default for AppData {
                 auth: None,
                 plugin_protocol: None,
                 plugin_payload: None,
+                pre_script: None,
+                post_script: None,
                 docs: None,
                 is_draft: None,
             },
@@ -339,6 +361,7 @@ impl Default for AppData {
             theme_preset: "studio".to_string(),
             proxy_mode: "auto".to_string(),
             proxy_config: ProxyConfig::default(),
+            proxy_profiles: Vec::new(),
             sidebar_width: 276.0,
             split_ratio: 0.50,
             open_tabs: Vec::new(),
