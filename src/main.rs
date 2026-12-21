@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod http_engine;
+mod icons;
 mod model;
 mod storage;
 mod theme;
@@ -11,7 +12,8 @@ use gpui::{
     WindowOptions,
 };
 use gpui_platform::application;
-use http_engine::{execute_request, format_bytes, resolve_template};
+use http_engine::{execute_request, format_bytes};
+use icons::{icon_svg, WePostAssets};
 use model::{new_id, AppData, EnvConfig, KVItem, ResponseState, TreeNode, WorkspaceRecord};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -606,7 +608,7 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-import-vela")
-                            .h(px(24.0))
+                            .h(px(26.0))
                             .px(px(9.0))
                             .rounded(px(6.0))
                             .bg(theme.bg_surface)
@@ -615,11 +617,13 @@ impl WePostApp {
                             .hover(|s| s.bg(theme.bg_hover))
                             .flex()
                             .items_center()
+                            .gap(px(5.0))
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .text_color(theme.text_primary)
                             .whitespace_nowrap()
-                            .child("导入 Vela 数据")
+                            .child(icon_svg("icons/download.svg", px(13.0), theme.text_secondary))
+                            .child("导入 Vela")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.import_legacy_data(cx)),
@@ -628,17 +632,23 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-toggle-sidebar")
-                            .h(px(24.0))
-                            .px(px(8.0))
+                            .w(px(28.0))
+                            .h(px(26.0))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(theme.bg_hover))
                             .flex()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_secondary)
-                            .whitespace_nowrap()
-                            .child(if self.sidebar_open { "侧栏" } else { "展开侧栏" })
+                            .child(icon_svg(
+                                "icons/panel-left.svg",
+                                px(14.5),
+                                if self.sidebar_open {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -650,17 +660,23 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-toggle-theme")
-                            .h(px(24.0))
-                            .px(px(8.0))
+                            .w(px(28.0))
+                            .h(px(26.0))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(theme.bg_hover))
                             .flex()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_secondary)
-                            .whitespace_nowrap()
-                            .child(if theme.is_dark { "浅色" } else { "深色" })
+                            .child(icon_svg(
+                                if theme.is_dark {
+                                    "icons/sun.svg"
+                                } else {
+                                    "icons/moon.svg"
+                                },
+                                px(14.5),
+                                theme.text_secondary,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -705,6 +721,7 @@ impl WePostApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(icon_svg("icons/layers.svg", px(13.5), theme.text_secondary))
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -729,20 +746,15 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-new-req")
-                            .h(px(22.0))
-                            .px(px(7.0))
+                            .w(px(24.0))
+                            .h(px(24.0))
                             .rounded(px(5.0))
-                            .bg(theme.bg_surface)
-                            .border_1()
-                            .border_color(theme.border_subtle)
                             .hover(|s| s.bg(theme.bg_hover))
                             .flex()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_primary)
-                            .whitespace_nowrap()
-                            .child("+ 新建")
+                            .child(icon_svg("icons/plus.svg", px(14.0), theme.text_secondary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.create_new_request(cx)),
@@ -760,7 +772,7 @@ impl WePostApp {
                         div()
                             .id("sidebar-search")
                             .h(px(28.0))
-                            .px(px(9.0))
+                            .px(px(8.0))
                             .rounded(px(7.0))
                             .bg(theme.bg_input)
                             .border_1()
@@ -771,30 +783,37 @@ impl WePostApp {
                             })
                             .flex()
                             .items_center()
+                            .gap(px(6.0))
                             .cursor_text()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_size(px(12.0))
-                            .text_color(if self.search_query.is_empty() {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(if self.search_query.is_empty() {
-                                if search_focused {
-                                    "输入关键词筛选...".to_string()
-                                } else {
-                                    "搜索接口名或 URL...".to_string()
-                                }
-                            } else {
-                                format!(
-                                    "{}{}",
-                                    self.search_query,
-                                    if search_focused { "|" } else { "" }
-                                )
-                            })
+                            .child(icon_svg("icons/search.svg", px(13.0), theme.text_muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .text_color(if self.search_query.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(if self.search_query.is_empty() {
+                                        if search_focused {
+                                            "输入关键词筛选...".to_string()
+                                        } else {
+                                            "搜索接口名或 URL...".to_string()
+                                        }
+                                    } else {
+                                        format!(
+                                            "{}{}",
+                                            self.search_query,
+                                            if search_focused { "|" } else { "" }
+                                        )
+                                    }),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -897,24 +916,36 @@ impl WePostApp {
                                     .child(node.name),
                             )
                         } else {
-                            row.child(
-                                div()
-                                    .w(px(12.0))
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .whitespace_nowrap()
-                                    .child(if is_expanded { "▾" } else { "▸" }),
-                            )
+                            let is_collection = node.node_type == "collection";
+                            row.child(icon_svg(
+                                if is_expanded {
+                                    "icons/chevron-down.svg"
+                                } else {
+                                    "icons/chevron-right.svg"
+                                },
+                                px(13.0),
+                                theme.text_muted,
+                            ))
+                            .when(!is_collection, |r| {
+                                r.child(icon_svg(
+                                    if is_expanded {
+                                        "icons/folder-open.svg"
+                                    } else {
+                                        "icons/folder.svg"
+                                    },
+                                    px(13.5),
+                                    theme.text_muted,
+                                ))
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.0))
-                                    .font_weight(if depth == 0 {
+                                    .text_size(px(12.5))
+                                    .font_weight(if is_collection {
                                         FontWeight::SEMIBOLD
                                     } else {
-                                        FontWeight::MEDIUM
+                                        FontWeight::NORMAL
                                     })
                                     .text_color(theme.text_primary)
                                     .whitespace_nowrap()
@@ -1010,13 +1041,15 @@ impl WePostApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("tab-x-{tab_id}")))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.0))
                                 .flex_shrink_0()
-                                .pl(px(2.0))
-                                .text_size(px(12.0))
-                                .text_color(theme.text_muted)
-                                .hover(|s| s.text_color(theme.text_primary))
-                                .whitespace_nowrap()
-                                .child("×")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .child(icon_svg("icons/x.svg", px(11.0), theme.text_muted))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -1029,7 +1062,7 @@ impl WePostApp {
             }))
     }
 
-    /// Full-width URL bar sitting cleanly above the aligned Request / Response split.
+    /// Full-width composite URL bar with highlighted `{{var}}` tokens and compact resolved pill.
     fn render_url_bar(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(req) = self.active_request() else {
             return div().into_any_element();
@@ -1038,15 +1071,48 @@ impl WePostApp {
         let raw_m = req.method_str();
         let short_m = method_short_label(raw_m);
         let m_col = method_color(theme, raw_m);
-        let m_bg = method_tint_bg(theme, raw_m);
         let url_focused = self.active_field == ActiveField::Url;
         let raw_url = req.url_str().to_string();
-        let resolved_url = self
+        let env_vars = self
             .active_env()
-            .map(|e| resolve_template(&raw_url, &e.vars))
-            .unwrap_or_else(|| raw_url.clone());
-        let show_resolved = resolved_url != raw_url && !raw_url.is_empty();
+            .map(|e| e.vars.clone())
+            .unwrap_or_default();
         let is_loading = matches!(self.responses.get(&req.id), Some(ResponseState::Loading));
+
+        // Tokenize URL into literal segments and `{{var}}` pills
+        let mut url_tokens: Vec<(String, bool, Option<String>)> = Vec::new();
+        let mut resolved_pills: Vec<(String, String)> = Vec::new();
+        {
+            let bytes = raw_url.as_bytes();
+            let mut i = 0;
+            let mut lit_start = 0;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+                    if let Some(end_rel) = raw_url[i + 2..].find("}}") {
+                        if i > lit_start {
+                            url_tokens.push((raw_url[lit_start..i].to_string(), false, None));
+                        }
+                        let raw_var = raw_url[i..i + 2 + end_rel + 2].to_string();
+                        let var_name = raw_url[i + 2..i + 2 + end_rel].trim().to_string();
+                        let val = env_vars.get(&var_name).cloned();
+                        if let Some(ref v) = val {
+                            if !resolved_pills.iter().any(|(k, _)| k == &raw_var) {
+                                resolved_pills.push((raw_var.clone(), v.clone()));
+                            }
+                        }
+                        url_tokens.push((raw_var, true, val));
+                        i += 2 + end_rel + 2;
+                        lit_start = i;
+                        continue;
+                    }
+                }
+                let ch = raw_url[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            if lit_start < raw_url.len() {
+                url_tokens.push((raw_url[lit_start..].to_string(), false, None));
+            }
+        }
 
         div()
             .w_full()
@@ -1058,7 +1124,7 @@ impl WePostApp {
             .border_color(theme.border_hairline)
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(7.0))
             .child(
                 div()
                     .w_full()
@@ -1066,38 +1132,12 @@ impl WePostApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(
+                        // Unified Method + URL Input bar
                         div()
-                            .id("btn-method")
-                            .h(px(34.0))
-                            .w(px(64.0))
-                            .flex_shrink_0()
-                            .rounded(px(7.0))
-                            .bg(m_bg)
-                            .border_1()
-                            .border_color(theme.border_hairline)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .font_family("Menlo")
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(m_col)
-                            .whitespace_nowrap()
-                            .child(short_m)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.cycle_method(cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("input-url")
                             .flex_1()
                             .min_w_0()
-                            .h(px(34.0))
-                            .px(px(11.0))
-                            .rounded(px(7.0))
+                            .h(px(36.0))
+                            .rounded(px(8.0))
                             .bg(theme.bg_input)
                             .border_1()
                             .border_color(if url_focused {
@@ -1108,65 +1148,176 @@ impl WePostApp {
                             .flex()
                             .items_center()
                             .overflow_hidden()
-                            .cursor_text()
-                            .text_size(px(12.5))
-                            .font_family("Menlo")
-                            .text_color(if raw_url.is_empty() {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(if raw_url.is_empty() {
-                                "https://api.example.com/v1/...".to_string()
-                            } else {
-                                format!("{raw_url}{}", if url_focused { "|" } else { "" })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_field = ActiveField::Url;
-                                    cx.notify();
-                                }),
+                            .child(
+                                div()
+                                    .id("btn-method")
+                                    .h_full()
+                                    .px(px(12.0))
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(theme.bg_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(theme.border_hairline)
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_family("Menlo")
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(m_col)
+                                            .whitespace_nowrap()
+                                            .child(short_m),
+                                    )
+                                    .child(icon_svg(
+                                        "icons/chevron-down.svg",
+                                        px(11.5),
+                                        theme.text_muted,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.cycle_method(cx)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("input-url")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(1.0))
+                                    .overflow_hidden()
+                                    .cursor_text()
+                                    .font_family("Menlo")
+                                    .text_size(px(12.5))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_field = ActiveField::Url;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .when(raw_url.is_empty(), |d| {
+                                        d.text_color(theme.text_muted)
+                                            .whitespace_nowrap()
+                                            .child("https://api.example.com/v1/...")
+                                    })
+                                    .when(!raw_url.is_empty(), |d| {
+                                        d.children(url_tokens.into_iter().map(
+                                            |(seg, is_var, resolved)| {
+                                                if is_var {
+                                                    let var_col = if resolved.is_some() {
+                                                        theme.badge_get
+                                                    } else {
+                                                        theme.status_warn
+                                                    };
+                                                    let mut var_bg = var_col;
+                                                    var_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(var_bg)
+                                                        .text_color(var_col)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .whitespace_nowrap()
+                                                        .child(seg)
+                                                } else {
+                                                    div()
+                                                        .text_color(theme.text_primary)
+                                                        .whitespace_nowrap()
+                                                        .child(seg)
+                                                }
+                                            },
+                                        ))
+                                        .when(url_focused, |d| {
+                                            d.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(15.0))
+                                                    .bg(theme.border_focus),
+                                            )
+                                        })
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-save-req")
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .mr(px(4.0))
+                                    .rounded(px(6.0))
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(theme.bg_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(icon_svg("icons/save.svg", px(14.0), theme.text_muted))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.persist();
+                                            this.status_toast = Some("已保存".to_string());
+                                            cx.notify();
+                                        }),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .id("btn-send")
-                            .h(px(34.0))
-                            .px(px(18.0))
+                            .h(px(36.0))
+                            .px(px(16.0))
                             .flex_shrink_0()
-                            .rounded(px(7.0))
+                            .rounded(px(8.0))
                             .bg(theme.accent)
+                            .hover(|s| s.opacity(0.9))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(6.0))
                             .cursor_pointer()
-                            .text_size(px(12.0))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.accent_fg)
                             .whitespace_nowrap()
-                            .child(if is_loading { "发送中..." } else { "发送  ↵" })
+                            .child(if is_loading { "发送中" } else { "发送" })
+                            .when(!is_loading, |d| {
+                                d.child(icon_svg("icons/arrow-up.svg", px(13.5), theme.accent_fg))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.send_active_request(cx)),
                             ),
                     ),
             )
-            .when(show_resolved, |d| {
+            .when(!resolved_pills.is_empty(), |d| {
                 d.child(
                     div()
-                        .px(px(9.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(theme.bg_subtle)
-                        .text_size(px(11.0))
-                        .font_family("Menlo")
-                        .text_color(theme.text_muted)
-                        .whitespace_nowrap()
-                        .truncate()
-                        .child(format!("→ {resolved_url}")),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(resolved_pills.into_iter().map(|(var, val)| {
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(theme.bg_subtle)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .font_family("Menlo")
+                                .whitespace_nowrap()
+                                .child(div().text_color(theme.text_muted).child(var))
+                                .child(div().text_color(theme.text_muted).child("→"))
+                                .child(div().text_color(theme.text_secondary).child(val))
+                        })),
                 )
             })
             .into_any_element()
@@ -1698,7 +1849,7 @@ impl WePostApp {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .text_size(px(13.0))
@@ -1708,9 +1859,33 @@ impl WePostApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child("⌘↵ 发送请求 · ⌘S 保存 · ⌘B 切换侧栏"),
+                            .children(
+                                [("⌘↵", "发送"), ("⌘S", "保存"), ("⌘B", "侧栏")]
+                                    .into_iter()
+                                    .map(|(k, label)| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.bg_subtle)
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(k),
+                                            )
+                                            .child(label)
+                                    }),
+                            ),
                     )
                     .into_any_element(),
                 ResponseState::Loading => div()
@@ -1935,7 +2110,7 @@ fn open_main_window(cx: &mut App) {
 }
 
 fn main() {
-    let app = application();
+    let app = application().with_assets(WePostAssets);
     app.on_reopen(|cx: &mut App| {
         if cx.windows().is_empty() {
             open_main_window(cx);
