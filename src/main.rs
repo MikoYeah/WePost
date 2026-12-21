@@ -30,8 +30,8 @@ use gpui::{
 use gpui_platform::application;
 use highlight::{detect_body_lang, render_highlighted_line};
 use http_engine::{
-    build_curl_command, check_latest_release, execute_request, extract_set_cookies, format_bytes,
-    run_load_benchmark, test_proxy_connection, BenchReport,
+    build_curl_command, check_latest_release, execute_request, execute_request_with_stream,
+    extract_set_cookies, format_bytes, run_load_benchmark, test_proxy_connection, BenchReport,
 };
 use i18n::tr;
 use icons::{icon_svg, WePostAssets};
@@ -183,6 +183,9 @@ struct WePostApp {
     resp_search: String,
     resp_wrap: bool,
     resp_tree_mode: bool,
+    resp_sel_anchor: Option<usize>,
+    resp_sel_end: Option<usize>,
+    resp_selecting: bool,
     json_collapsed: HashSet<String>,
     expanded: HashSet<String>,
     open_tabs: Vec<String>,
@@ -336,6 +339,9 @@ impl WePostApp {
             resp_search: String::new(),
             resp_wrap: true,
             resp_tree_mode: false,
+            resp_sel_anchor: None,
+            resp_sel_end: None,
+            resp_selecting: false,
             json_collapsed: HashSet::new(),
             expanded,
             open_tabs,
@@ -736,6 +742,9 @@ impl WePostApp {
         self.active_field = ActiveField::None;
         self.popup_menu = PopupMenu::None;
         self.docs_editing = false;
+        self.resp_sel_anchor = None;
+        self.resp_sel_end = None;
+        self.resp_selecting = false;
         let is_plugin = self
             .active_request()
             .is_some_and(|r| r.method_str().eq_ignore_ascii_case("PLUGIN"));
@@ -1093,15 +1102,58 @@ impl WePostApp {
             .unwrap_or_default();
 
         self.responses.insert(req_id.clone(), ResponseState::Loading);
+        self.resp_sel_anchor = None;
+        self.resp_sel_end = None;
+        self.resp_selecting = false;
         self.status_toast = None;
         self.popup_menu = PopupMenu::None;
         cx.notify();
+
+        let (stream_tx, stream_rx) =
+            tokio::sync::mpsc::unbounded_channel::<model::HttpResponseData>();
+        if !is_plugin {
+            let req_id_stream = req_id.clone();
+            let rt_stream = Arc::clone(&self.rt);
+            let rx_shared = Arc::new(tokio::sync::Mutex::new(stream_rx));
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let rx_c = Arc::clone(&rx_shared);
+                    let rt_s = Arc::clone(&rt_stream);
+                    let next_chunk = cx
+                        .background_executor()
+                        .spawn(async move {
+                            rt_s.block_on(async move {
+                                let mut guard = rx_c.lock().await;
+                                guard.recv().await
+                            })
+                        })
+                        .await;
+                    let Some(partial) = next_chunk else {
+                        break;
+                    };
+                    let keep = this
+                        .update(cx, |app, cx| {
+                            app.responses.insert(
+                                req_id_stream.clone(),
+                                ResponseState::Success(partial),
+                            );
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     if is_plugin {
+                        drop(stream_tx);
                         let env_vars = env.map(|e| e.vars).unwrap_or_default();
                         rt.block_on(execute_plugin_node(
                             node,
@@ -1111,13 +1163,15 @@ impl WePostApp {
                             proxy_config,
                         ))
                     } else {
-                        rt.block_on(execute_request(
+                        let res = rt.block_on(execute_request_with_stream(
                             node,
                             env,
                             proxy_mode,
                             proxy_config,
                             &cookies,
-                        ))
+                            Some(stream_tx),
+                        ));
+                        res
                     }
                 })
                 .await;
@@ -1414,6 +1468,38 @@ impl WePostApp {
             self.show_toast("内置 MCP Server 已停止", cx);
         }
         self.persist();
+    }
+
+    fn copy_selected_response_lines(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(a), Some(b)) = (self.resp_sel_anchor, self.resp_sel_end) else {
+            return false;
+        };
+        let lo = a.min(b);
+        let hi = a.max(b);
+        let Some(req_id) = self.active_req_id.as_deref() else {
+            return false;
+        };
+        let Some(ResponseState::Success(res)) = self.responses.get(req_id) else {
+            return false;
+        };
+        let content = if self.resp_raw_mode {
+            &res.body
+        } else {
+            &res.formatted_body
+        };
+        let picked: Vec<&str> = content
+            .lines()
+            .enumerate()
+            .filter(|(i, _)| *i >= lo && *i <= hi)
+            .map(|(_, l)| l)
+            .collect();
+        if picked.is_empty() {
+            return false;
+        }
+        let count = picked.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(picked.join("\n")));
+        self.show_toast(format!("已复制选中的 {count} 行"), cx);
+        true
     }
 
     fn test_manual_proxy(&mut self, cx: &mut Context<Self>) {
@@ -2001,6 +2087,8 @@ impl WePostApp {
         if cmd && ks.key.eq_ignore_ascii_case("c") {
             if let Some(text) = self.current_field_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+            } else {
+                self.copy_selected_response_lines(cx);
             }
             return;
         }
@@ -2036,6 +2124,12 @@ impl WePostApp {
         }
 
         if self.active_field == ActiveField::None {
+            if ks.key == "escape" && self.resp_sel_anchor.is_some() {
+                self.resp_sel_anchor = None;
+                self.resp_sel_end = None;
+                self.resp_selecting = false;
+                cx.notify();
+            }
             return;
         }
 
@@ -5995,6 +6089,33 @@ impl WePostApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .when_some(
+                                                self.resp_sel_anchor.zip(self.resp_sel_end),
+                                                |d, (a, b)| {
+                                                    let n = a.abs_diff(b) + 1;
+                                                    d.child(
+                                                        div()
+                                                            .id("btn-copy-sel-lines")
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.5))
+                                                            .bg(theme.accent_soft)
+                                                            .hover(|s| s.bg(theme.bg_hover))
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.accent)
+                                                            .child(format!("已选 {n} 行 · 复制"))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.copy_selected_response_lines(cx);
+                                                                }),
+                                                            ),
+                                                    )
+                                                },
+                                            )
                                             .child(
                                                 div()
                                                     .id("btn-resp-unescape")
@@ -6280,6 +6401,11 @@ impl WePostApp {
                                     let needle_copy = self.resp_search.clone();
                                     let lang_copy = lang;
                                     let wrap_on = self.resp_wrap;
+                                    let sel_range = self
+                                        .resp_sel_anchor
+                                        .zip(self.resp_sel_end)
+                                        .map(|(a, b)| a.min(b)..=a.max(b));
+                                    let view_entity = cx.entity().clone();
                                     div()
                                         .flex_1()
                                         .min_h_0()
@@ -6299,9 +6425,25 @@ impl WePostApp {
                                                                 .get(i)
                                                                 .map(String::as_str)
                                                                 .unwrap_or("");
+                                                            let is_sel = sel_range
+                                                                .as_ref()
+                                                                .is_some_and(|r| r.contains(&i));
+                                                            let ent_down = view_entity.clone();
+                                                            let ent_move = view_entity.clone();
                                                             div()
+                                                                .id(SharedString::from(format!(
+                                                                    "rline-{i}"
+                                                                )))
                                                                 .h(px(19.0))
                                                                 .w_full()
+                                                                .px(px(3.0))
+                                                                .rounded(px(3.0))
+                                                                .bg(if is_sel {
+                                                                    theme_copy.accent_soft
+                                                                } else {
+                                                                    gpui::transparent_black()
+                                                                })
+                                                                .cursor_text()
                                                                 .font_family("Menlo")
                                                                 .text_size(px(12.0))
                                                                 .line_height(px(19.0))
@@ -6311,15 +6453,63 @@ impl WePostApp {
                                                                 .when(!wrap_on, |d| {
                                                                     d.whitespace_nowrap()
                                                                 })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    move |ev, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        ent_down.update(
+                                                                            cx,
+                                                                            |app, cx| {
+                                                                                app.active_field =
+                                                                                    ActiveField::None;
+                                                                                if ev.modifiers.shift
+                                                                                    && app
+                                                                                        .resp_sel_anchor
+                                                                                        .is_some()
+                                                                                {
+                                                                                    app.resp_sel_end =
+                                                                                        Some(i);
+                                                                                } else {
+                                                                                    app.resp_sel_anchor =
+                                                                                        Some(i);
+                                                                                    app.resp_sel_end =
+                                                                                        Some(i);
+                                                                                    app.resp_selecting =
+                                                                                        true;
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .on_mouse_move(
+                                                                    move |_, _, cx| {
+                                                                        ent_move.update(
+                                                                            cx,
+                                                                            |app, cx| {
+                                                                                if app.resp_selecting
+                                                                                    && app.resp_sel_end
+                                                                                        != Some(i)
+                                                                                {
+                                                                                    app.resp_sel_end =
+                                                                                        Some(i);
+                                                                                    cx.notify();
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
                                                                 .child(
                                                                     div()
                                                                         .w(px(gutter_w))
                                                                         .flex_shrink_0()
                                                                         .text_right()
                                                                         .text_size(px(11.0))
-                                                                        .text_color(
-                                                                            theme_copy.text_muted,
-                                                                        )
+                                                                        .text_color(if is_sel {
+                                                                            theme_copy.accent
+                                                                        } else {
+                                                                            theme_copy.text_muted
+                                                                        })
                                                                         .child(format!("{}", i + 1)),
                                                                 )
                                                                 .child(render_highlighted_line(
@@ -11172,6 +11362,9 @@ impl Render for WePostApp {
                         this.resizing_split = false;
                         this.persist();
                         cx.notify();
+                    }
+                    if this.resp_selecting {
+                        this.resp_selecting = false;
                     }
                 }),
             )

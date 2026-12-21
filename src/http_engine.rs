@@ -125,6 +125,17 @@ pub async fn execute_request(
     proxy_config: ProxyConfig,
     cookies: &[CookieRecord],
 ) -> Result<HttpResponseData, String> {
+    execute_request_with_stream(node, env, proxy_mode, proxy_config, cookies, None).await
+}
+
+pub async fn execute_request_with_stream(
+    node: TreeNode,
+    env: Option<EnvConfig>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
+    cookies: &[CookieRecord],
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<HttpResponseData>>,
+) -> Result<HttpResponseData, String> {
     let vars = env.map(|e| e.vars).unwrap_or_default();
     let raw_url = resolve_template(node.url_str(), &vars).trim().to_string();
     if raw_url.is_empty() {
@@ -344,7 +355,7 @@ pub async fn execute_request(
     }
 
     let started = Instant::now();
-    let resp = req_builder
+    let mut resp = req_builder
         .send()
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
@@ -366,13 +377,41 @@ pub async fn execute_request(
         headers.push((k.as_str().to_string(), val));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取响应体失败: {e}"))?;
+    let is_sse = content_type.to_lowercase().contains("event-stream");
+    let body = if is_sse && stream_tx.is_some() {
+        let tx = stream_tx.unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取 SSE 流失败: {e}"))?
+        {
+            buf.extend_from_slice(&chunk);
+            let partial = String::from_utf8_lossy(&buf).to_string();
+            let formatted = format_sse_stream(&partial);
+            let _ = tx.send(HttpResponseData {
+                status,
+                status_text: "Streaming...".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                size_bytes: buf.len(),
+                headers: headers.clone(),
+                body: partial,
+                formatted_body: formatted,
+                content_type: content_type.clone(),
+                final_url: final_url.clone(),
+            });
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    } else {
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取响应体失败: {e}"))?;
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+
     let duration_ms = started.elapsed().as_millis() as u64;
-    let size_bytes = bytes.len();
-    let body = String::from_utf8_lossy(&bytes).to_string();
+    let size_bytes = body.len();
     let formatted_body = format_body_pretty(&body, &content_type);
 
     Ok(HttpResponseData {
