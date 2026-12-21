@@ -58,6 +58,7 @@ interface SidebarProps {
   onOpenCurlImport: () => void;
   onOpenCollectionImport: () => void;
   onOpenBrunoImport: () => void;
+  onOpenWsdlImport?: () => void;
   onOpenContextMenu: (e: React.MouseEvent, nodeId: string | null) => void;
   onDropOnNode: (draggedId: string, targetId: string, position: DropPosition) => void;
   onSelectHistory: (entry: HistoryEntry) => void;
@@ -88,6 +89,7 @@ export function Sidebar({
   onOpenCurlImport,
   onOpenCollectionImport,
   onOpenBrunoImport,
+  onOpenWsdlImport,
   onOpenContextMenu,
   onDropOnNode,
   onSelectHistory,
@@ -95,7 +97,7 @@ export function Sidebar({
   customBackground,
   dark = false,
 }: SidebarProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -628,6 +630,21 @@ export function Sidebar({
                       <FolderOpen size={12.5} className="text-[var(--text-muted)] shrink-0" />
                       <span className="truncate">{t('importBrunoFolder')}</span>
                     </button>
+                    {onOpenWsdlImport && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddMenuOpen(false);
+                          onOpenWsdlImport();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-[5px] text-left flex items-center gap-2 hover:bg-[var(--surface-hover)] text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <Upload size={12.5} className="text-[var(--text-muted)] shrink-0" />
+                        <span className="truncate">
+                          {lang === 'zh' ? '导入 WSDL / SOAP' : 'Import WSDL / SOAP'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 )}
                 </div>

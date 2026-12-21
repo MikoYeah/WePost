@@ -8,9 +8,10 @@ import type {
   MultipartField,
   TreeNode,
 } from '../types';
+import { importWsdlSpec } from './wsdl';
 
 export interface ImportedCollectionResult {
-  format: 'postman' | 'openapi' | 'bruno';
+  format: 'postman' | 'openapi' | 'bruno' | 'wsdl';
   collectionName: string;
   nodes: TreeNode[];
   requestCount: number;
@@ -704,8 +705,11 @@ export function parseExternalCollectionJson(
       }
     }
   } catch {
-    // Not JSON — try Bruno .bru syntax below
+    // Not JSON — try WSDL XML or Bruno .bru syntax below
   }
+
+  const wsdlResult = importWsdlSpec(rawText, fileName);
+  if (wsdlResult) return wsdlResult;
 
   return parseSingleBruFile(rawText, fileName);
 }

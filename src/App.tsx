@@ -94,6 +94,7 @@ import { resolvePluginInheritance } from './utils/pluginInheritance';
 import { UpdateModal } from './components/UpdateModal';
 import { MockServerModal } from './components/MockServerModal';
 import { FlowRunnerModal } from './components/FlowRunnerModal';
+import { WsdlImportModal } from './components/WsdlImportModal';
 import pkg from '../package.json';
 
 const APP_VERSION = pkg.version;
@@ -240,6 +241,7 @@ export default function App() {
   const [mockModalOpen, setMockModalOpen] = useState(false);
   const [mockRunning, setMockRunning] = useState(false);
   const [flowModalOpen, setFlowModalOpen] = useState(false);
+  const [wsdlModalOpen, setWsdlModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -1253,6 +1255,43 @@ export default function App() {
     showToast(t('toastExportedBackup'));
   }, [nodes, envs, showToast, t]);
 
+  const applyImportedCollection = useCallback(
+    (imported: {
+      collectionName: string;
+      nodes: TreeNode[];
+      requestCount: number;
+      baseUrlVar?: string;
+    }) => {
+      setNodes((prev) => [...prev, ...imported.nodes]);
+      const nextExpanded: Record<string, boolean> = {};
+      imported.nodes.forEach((n) => {
+        if (n.type !== 'request') nextExpanded[n.id] = true;
+      });
+      setExpanded((prev) => ({ ...prev, ...nextExpanded }));
+      if (imported.baseUrlVar) {
+        setEnvs((prev) =>
+          prev.map((e) =>
+            e.id === activeEnvId && !e.vars.baseUrl
+              ? { ...e, vars: { ...e.vars, baseUrl: imported.baseUrlVar! } }
+              : e
+          )
+        );
+      }
+      const firstReq = imported.nodes.find((n) => n.type === 'request');
+      if (firstReq) {
+        setOpenTabs((prev) => (prev.includes(firstReq.id) ? prev : [...prev, firstReq.id]));
+        setActiveId(firstReq.id);
+      }
+      showToast(
+        t('toastImportedCollection', {
+          name: imported.collectionName,
+          count: imported.requestCount,
+        })
+      );
+    },
+    [activeEnvId, showToast, t]
+  );
+
   const handleImportExternalCollection = useCallback(
     (file: File) => {
       const reader = new FileReader();
@@ -1263,36 +1302,11 @@ export default function App() {
           showToast(t('toastImportUnsupported'));
           return;
         }
-        setNodes((prev) => [...prev, ...imported.nodes]);
-        const nextExpanded: Record<string, boolean> = {};
-        imported.nodes.forEach((n) => {
-          if (n.type !== 'request') nextExpanded[n.id] = true;
-        });
-        setExpanded((prev) => ({ ...prev, ...nextExpanded }));
-        if (imported.baseUrlVar) {
-          setEnvs((prev) =>
-            prev.map((e) =>
-              e.id === activeEnvId && !e.vars.baseUrl
-                ? { ...e, vars: { ...e.vars, baseUrl: imported.baseUrlVar! } }
-                : e
-            )
-          );
-        }
-        const firstReq = imported.nodes.find((n) => n.type === 'request');
-        if (firstReq) {
-          setOpenTabs((prev) => (prev.includes(firstReq.id) ? prev : [...prev, firstReq.id]));
-          setActiveId(firstReq.id);
-        }
-        showToast(
-          t('toastImportedCollection', {
-            name: imported.collectionName,
-            count: imported.requestCount,
-          })
-        );
+        applyImportedCollection(imported);
       };
       reader.readAsText(file);
     },
-    [activeEnvId, showToast, t]
+    [applyImportedCollection, showToast, t]
   );
 
   const handleImportBrunoFolder = useCallback(async () => {
@@ -2902,6 +2916,7 @@ export default function App() {
                 onOpenCurlImport={() => setCurlModalOpen(true)}
                 onOpenCollectionImport={() => collectionImportInputRef.current?.click()}
                 onOpenBrunoImport={() => void handleImportBrunoFolder()}
+                onOpenWsdlImport={() => setWsdlModalOpen(true)}
                 onOpenContextMenu={(e, nodeId) => {
                   setTabContextMenu(null);
                   setContextMenu({ x: e.clientX, y: e.clientY, nodeId });
@@ -4289,11 +4304,22 @@ export default function App() {
           );
         })()}
 
-        {/* Hidden file input for Postman / OpenAPI / single .bru import */}
+        {/* WSDL / SOAP Import Modal */}
+        <WsdlImportModal
+          open={wsdlModalOpen}
+          proxyMode={proxyMode}
+          customProxyUrl={customProxyUrl}
+          noProxy={noProxy}
+          verifySsl={verifySsl}
+          onImport={applyImportedCollection}
+          onClose={() => setWsdlModalOpen(false)}
+        />
+
+        {/* Hidden file input for Postman / OpenAPI / WSDL / single .bru import */}
         <input
           ref={collectionImportInputRef}
           type="file"
-          accept=".json,.bru,application/json,text/plain"
+          accept=".json,.bru,.wsdl,.xml,application/json,application/xml,text/xml,text/plain"
           onChange={(e) => {
             const file = e.target.files?.[0];
             if (file) {

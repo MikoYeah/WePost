@@ -588,10 +588,22 @@ export function RequestEditor({
                 <CodeEditor
                   value={node.body || ''}
                   onChange={(val) => onUpdate({ body: val })}
-                  language={bodyType === 'json' ? 'json' : 'text'}
+                  language={
+                    bodyType === 'json'
+                      ? 'json'
+                      : (node.body || '').trimStart().startsWith('<') ||
+                        (node.headers || []).some(
+                          (h) =>
+                            h.enabled &&
+                            h.key.toLowerCase() === 'content-type' &&
+                            /xml/i.test(h.value)
+                        )
+                      ? 'xml'
+                      : 'text'
+                  }
                   dark={dark}
                   wordWrap={wordWrap}
-                  placeholder={bodyType === 'json' ? '{\n  "key": "value"\n}' : 'Plain text payload...'}
+                  placeholder={bodyType === 'json' ? '{\n  "key": "value"\n}' : 'Plain text or XML / SOAP payload...'}
                   onMetaEnter={onSend}
                 />
               </div>
