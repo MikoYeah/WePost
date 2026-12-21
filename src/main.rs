@@ -21,7 +21,9 @@ use gpui::{
 };
 use gpui_platform::application;
 use highlight::{detect_body_lang, render_highlighted_line};
-use http_engine::{build_curl_command, execute_request, format_bytes};
+use http_engine::{
+    build_curl_command, check_latest_release, execute_request, format_bytes, test_proxy_connection,
+};
 use icons::{icon_svg, WePostAssets};
 use json_tree::{flatten_json_tree, JsonNodeKind};
 use markdown::render_markdown;
@@ -81,6 +83,7 @@ enum SettingsTab {
     Network,
     Plugins,
     Migration,
+    About,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +126,11 @@ enum ActiveField {
     EnvVarVal(String),
     NewEnvKey,
     NewEnvVal,
+    ProxyHost,
+    ProxyPort,
+    ProxyUser,
+    ProxyPass,
+    ProxyNoProxy,
 }
 
 struct WePostApp {
@@ -161,6 +169,10 @@ struct WePostApp {
     env_modal_open: bool,
     new_env_key: String,
     new_env_val: String,
+    proxy_pass_visible: bool,
+    proxy_test_status: Option<String>,
+    update_status: Option<String>,
+    update_url: Option<String>,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -286,6 +298,10 @@ impl WePostApp {
             env_modal_open: false,
             new_env_key: String::new(),
             new_env_val: String::new(),
+            proxy_pass_visible: false,
+            proxy_test_status: None,
+            update_status: None,
+            update_url: None,
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -862,6 +878,7 @@ impl WePostApp {
         let req_id = node.id.clone();
         let env = self.active_env().cloned();
         let proxy_mode = self.data.proxy_mode.clone();
+        let proxy_config = self.data.proxy_config.clone();
         let rt = Arc::clone(&self.rt);
         let is_plugin = node.method_str().eq_ignore_ascii_case("PLUGIN");
         let all_nodes = self
@@ -882,7 +899,7 @@ impl WePostApp {
                         let env_vars = env.map(|e| e.vars).unwrap_or_default();
                         rt.block_on(execute_plugin_node(node, all_nodes, env_vars))
                     } else {
-                        rt.block_on(execute_request(node, env, proxy_mode))
+                        rt.block_on(execute_request(node, env, proxy_mode, proxy_config))
                     }
                 })
                 .await;
@@ -922,6 +939,59 @@ impl WePostApp {
                     Err(err) => {
                         app.responses
                             .insert(req_id.clone(), ResponseState::Error(err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_manual_proxy(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.data.proxy_config.clone();
+        let rt = Arc::clone(&self.rt);
+        self.proxy_test_status = Some("正在测试代理连通性...".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(test_proxy_connection(cfg)) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(msg) => app.proxy_test_status = Some(msg),
+                    Err(err) => app.proxy_test_status = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        let rt = Arc::clone(&self.rt);
+        self.update_status = Some("正在检查 GitHub 最新版本...".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(check_latest_release()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+                match res {
+                    Ok((tag, url)) => {
+                        app.update_url = Some(url);
+                        if tag == current {
+                            app.update_status = Some(format!("当前 {current} 已是最新正式版"));
+                        } else {
+                            app.update_status = Some(format!(
+                                "当前 {current} · GitHub 最新正式版 {tag}（当前为纯 Rust gpui 预览版）"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        app.update_status = Some(err);
                     }
                 }
                 cx.notify();
@@ -1024,6 +1094,11 @@ impl WePostApp {
                 }),
             ActiveField::NewEnvKey => Some(self.new_env_key.clone()),
             ActiveField::NewEnvVal => Some(self.new_env_val.clone()),
+            ActiveField::ProxyHost => Some(self.data.proxy_config.host.clone()),
+            ActiveField::ProxyPort => Some(self.data.proxy_config.port.clone()),
+            ActiveField::ProxyUser => Some(self.data.proxy_config.username.clone()),
+            ActiveField::ProxyPass => Some(self.data.proxy_config.password.clone()),
+            ActiveField::ProxyNoProxy => Some(self.data.proxy_config.no_proxy.clone()),
         }
     }
 
@@ -1201,6 +1276,11 @@ impl WePostApp {
             }
             ActiveField::NewEnvKey => f(&mut self.new_env_key),
             ActiveField::NewEnvVal => f(&mut self.new_env_val),
+            ActiveField::ProxyHost => f(&mut self.data.proxy_config.host),
+            ActiveField::ProxyPort => f(&mut self.data.proxy_config.port),
+            ActiveField::ProxyUser => f(&mut self.data.proxy_config.username),
+            ActiveField::ProxyPass => f(&mut self.data.proxy_config.password),
+            ActiveField::ProxyNoProxy => f(&mut self.data.proxy_config.no_proxy),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -1426,6 +1506,10 @@ impl WePostApp {
                     ActiveField::PluginService => self.set_active_field(ActiveField::PluginMethod),
                     ActiveField::PluginMethod => self.set_active_field(ActiveField::PluginParams),
                     ActiveField::NewEnvKey => self.set_active_field(ActiveField::NewEnvVal),
+                    ActiveField::ProxyHost => self.set_active_field(ActiveField::ProxyPort),
+                    ActiveField::ProxyPort => self.set_active_field(ActiveField::ProxyUser),
+                    ActiveField::ProxyUser => self.set_active_field(ActiveField::ProxyPass),
+                    ActiveField::ProxyPass => self.set_active_field(ActiveField::ProxyNoProxy),
                     ActiveField::ParamKey(i) => self.set_active_field(ActiveField::ParamVal(i)),
                     ActiveField::ParamVal(i) => self.set_active_field(ActiveField::ParamKey(i + 1)),
                     ActiveField::HeaderKey(i) => self.set_active_field(ActiveField::HeaderVal(i)),
@@ -5171,11 +5255,22 @@ impl WePostApp {
             .active_env()
             .map(|e| e.name.clone())
             .unwrap_or_else(|| "No Env".to_string());
-        let proxy_label = if self.data.proxy_mode == "direct" {
-            "直连"
-        } else {
-            "系统代理"
+        let proxy_label = match self.data.proxy_mode.as_str() {
+            "direct" => "直连".to_string(),
+            "manual" => {
+                let h = self.data.proxy_config.host.trim();
+                let p = self.data.proxy_config.port.trim();
+                if h.is_empty() {
+                    "手动代理 (未配置)".to_string()
+                } else if p.is_empty() {
+                    format!("代理 {h}")
+                } else {
+                    format!("代理 {h}:{p}")
+                }
+            }
+            _ => "系统代理".to_string(),
         };
+        let is_manual_proxy = self.data.proxy_mode == "manual";
 
         div()
             .h(px(26.0))
@@ -5229,21 +5324,30 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-proxy-mode")
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(if is_manual_proxy {
+                                theme.accent_soft
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.bg_hover))
                             .cursor_pointer()
-                            .text_color(theme.text_secondary)
-                            .hover(|s| s.text_color(theme.text_primary))
+                            .text_color(if is_manual_proxy {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
                             .whitespace_nowrap()
                             .child(format!("网络: {proxy_label}"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.data.proxy_mode = if this.data.proxy_mode == "direct" {
-                                        "auto".to_string()
-                                    } else {
-                                        "direct".to_string()
-                                    };
-                                    this.persist();
+                                    this.settings_tab = SettingsTab::Network;
+                                    this.settings_open = true;
+                                    this.popup_menu = PopupMenu::None;
                                     cx.notify();
                                 }),
                             ),
@@ -5283,10 +5387,26 @@ impl WePostApp {
                     )
                     .child(
                         div()
+                            .id("btn-version-about")
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .cursor_pointer()
                             .font_family("Menlo")
                             .text_color(theme.text_muted)
                             .whitespace_nowrap()
-                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.settings_tab = SettingsTab::About;
+                                    this.settings_open = true;
+                                    this.popup_menu = PopupMenu::None;
+                                    this.check_for_updates(cx);
+                                }),
+                            ),
                     ),
             )
     }
@@ -5896,17 +6016,12 @@ impl WePostApp {
     }
 
     fn render_settings_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let proxy_label = if self.data.proxy_mode == "direct" {
-            "直连（绕过代理）"
-        } else {
-            "自动（使用系统代理）"
-        };
-
-        let nav_items: [(SettingsTab, &'static str, &'static str); 4] = [
+        let nav_items: [(SettingsTab, &'static str, &'static str); 5] = [
             (SettingsTab::General, "外观", "icons/sun.svg"),
             (SettingsTab::Network, "网络", "icons/globe.svg"),
             (SettingsTab::Plugins, "插件", "icons/plug.svg"),
             (SettingsTab::Migration, "数据迁移", "icons/download.svg"),
+            (SettingsTab::About, "关于", "icons/layers.svg"),
         ];
 
         let right_content = match self.settings_tab {
@@ -6117,61 +6232,566 @@ impl WePostApp {
                 )
                 .into_any_element(),
 
-            SettingsTab::Network => div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
+            SettingsTab::Network => {
+                let pcfg = &self.data.proxy_config;
+                let is_manual = self.data.proxy_mode == "manual";
+                let pass_display = if self.proxy_pass_visible {
+                    pcfg.password.clone()
+                } else {
+                    "•".repeat(pcfg.password.chars().count())
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child("网络代理模式"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_muted)
+                                            .child(match self.data.proxy_mode.as_str() {
+                                                "direct" => "直连（绕过所有系统代理）",
+                                                "manual" => "手动代理（所有 HTTP/HTTPS 请求走指定代理机）",
+                                                _ => "自动（跟随操作系统代理设置）",
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .p(px(2.5))
+                                    .rounded(px(8.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .children(
+                                        [
+                                            ("auto", "系统代理"),
+                                            ("direct", "直连"),
+                                            ("manual", "手动代理"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(mid, label)| {
+                                            let sel = self.data.proxy_mode == mid
+                                                || (self.data.proxy_mode.is_empty() && mid == "auto");
+                                            let m_str = mid.to_string();
+                                            div()
+                                                .id(SharedString::from(format!("pmode-{mid}")))
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(if sel {
+                                                    theme.bg_surface
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .font_weight(if sel {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if sel {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(label)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.data.proxy_mode = m_str.clone();
+                                                        this.persist();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .when(is_manual, |d| {
+                        d.child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_primary)
-                                .child("网络代理模式"),
+                                .p(px(12.0))
+                                .rounded(px(10.0))
+                                .bg(theme.bg_window)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("代理协议"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .children(
+                                                    ["http", "https", "socks5"].into_iter().map(|sc| {
+                                                        let sel = pcfg.scheme == sc;
+                                                        let sc_s = sc.to_string();
+                                                        div()
+                                                            .id(SharedString::from(format!("psc-{sc}")))
+                                                            .h(px(24.0))
+                                                            .px(px(9.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(if sel {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                theme.bg_subtle
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if sel {
+                                                                theme.accent
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .font_family("Menlo")
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if sel {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_secondary
+                                                            })
+                                                            .child(sc.to_uppercase())
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.data.proxy_config.scheme =
+                                                                        sc_s.clone();
+                                                                    this.persist();
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("主机与端口"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("proxy-host-input")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(
+                                                    if self.active_field == ActiveField::ProxyHost {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                )
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .text_color(if pcfg.host.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(
+                                                    if pcfg.host.is_empty()
+                                                        && self.active_field != ActiveField::ProxyHost
+                                                    {
+                                                        "例如: 10.216.10.50".to_string()
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &pcfg.host,
+                                                            self.active_field
+                                                                == ActiveField::ProxyHost,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(ActiveField::ProxyHost);
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("proxy-port-input")
+                                                .w(px(80.0))
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(
+                                                    if self.active_field == ActiveField::ProxyPort {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                )
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .text_color(if pcfg.port.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(
+                                                    if pcfg.port.is_empty()
+                                                        && self.active_field != ActiveField::ProxyPort
+                                                    {
+                                                        "8080".to_string()
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &pcfg.port,
+                                                            self.active_field
+                                                                == ActiveField::ProxyPort,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(ActiveField::ProxyPort);
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("用户名"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("proxy-user-input")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(
+                                                    if self.active_field == ActiveField::ProxyUser {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                )
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .text_color(if pcfg.username.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(
+                                                    if pcfg.username.is_empty()
+                                                        && self.active_field != ActiveField::ProxyUser
+                                                    {
+                                                        "可选（无需认证可留空）".to_string()
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &pcfg.username,
+                                                            self.active_field
+                                                                == ActiveField::ProxyUser,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(ActiveField::ProxyUser);
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("密码"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("proxy-pass-input")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(
+                                                    if self.active_field == ActiveField::ProxyPass {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                )
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .text_color(if pcfg.password.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(
+                                                    if pcfg.password.is_empty()
+                                                        && self.active_field != ActiveField::ProxyPass
+                                                    {
+                                                        "可选".to_string()
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &pass_display,
+                                                            self.active_field
+                                                                == ActiveField::ProxyPass,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(ActiveField::ProxyPass);
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-proxy-pass-eye")
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(if self.proxy_pass_visible {
+                                                    "隐藏"
+                                                } else {
+                                                    "显示"
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.proxy_pass_visible =
+                                                            !this.proxy_pass_visible;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("绕过列表"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("proxy-noproxy-input")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(
+                                                    if self.active_field == ActiveField::ProxyNoProxy {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                )
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .text_color(if pcfg.no_proxy.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(
+                                                    if pcfg.no_proxy.is_empty()
+                                                        && self.active_field
+                                                            != ActiveField::ProxyNoProxy
+                                                    {
+                                                        "localhost,127.0.0.1".to_string()
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &pcfg.no_proxy,
+                                                            self.active_field
+                                                                == ActiveField::ProxyNoProxy,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(
+                                                            ActiveField::ProxyNoProxy,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("btn-test-proxy")
+                                                .h(px(28.0))
+                                                .px(px(11.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .hover(|s| s.bg(theme.accent_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_fg)
+                                                .child("测试代理连通性")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.persist();
+                                                        this.test_manual_proxy(cx);
+                                                    }),
+                                                ),
+                                        )
+                                        .when_some(self.proxy_test_status.clone(), |d, msg| {
+                                            let is_ok = msg.contains("正常");
+                                            d.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(11.0))
+                                                    .text_color(if is_ok {
+                                                        theme.status_ok
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(msg),
+                                            )
+                                        }),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_muted)
-                                .child(proxy_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("settings-proxy-toggle")
-                        .h(px(28.0))
-                        .px(px(11.0))
-                        .rounded(px(6.0))
-                        .bg(theme.bg_subtle)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .hover(|s| s.bg(theme.bg_hover))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(theme.text_primary)
-                        .child(icon_svg("icons/globe.svg", px(13.0), theme.text_secondary))
-                        .child("切换")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.data.proxy_mode = if this.data.proxy_mode == "direct" {
-                                    "auto".to_string()
-                                } else {
-                                    "direct".to_string()
-                                };
-                                this.persist();
-                                cx.notify();
-                            }),
-                        ),
-                )
-                .into_any_element(),
+                    })
+                    .into_any_element()
+            }
 
             SettingsTab::Plugins => div()
                 .flex()
@@ -6472,6 +7092,130 @@ impl WePostApp {
                             )
                         }),
                 )
+                .into_any_element(),
+
+            SettingsTab::About => div()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(theme.bg_window)
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(format!("WePost v{}", env!("CARGO_PKG_VERSION"))),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.accent_soft)
+                                        .font_family("Menlo")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child("Pure Rust · GPUI 0.3"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_secondary)
+                                .child("原生 GPU 加速、100% 本地优先、零云端绑架的企业级 API 客户端。"),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("Repository: https://github.com/MikoYeah/WePost"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-check-updates")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(theme.accent)
+                                .hover(|s| s.bg(theme.accent_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent_fg)
+                                .child("检查更新")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.check_for_updates(cx);
+                                    }),
+                                ),
+                        )
+                        .when_some(self.update_url.clone(), |d, url| {
+                            d.child(
+                                div()
+                                    .id("btn-copy-release-url")
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .child("复制发布页链接")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                url.clone(),
+                                            ));
+                                            this.show_toast("已复制 GitHub Releases 链接", cx);
+                                        }),
+                                    ),
+                            )
+                        }),
+                )
+                .when_some(self.update_status.clone(), |d, status| {
+                    d.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child(status),
+                    )
+                })
                 .into_any_element(),
         };
 

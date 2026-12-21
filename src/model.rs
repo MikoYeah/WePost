@@ -150,6 +150,40 @@ pub struct HistoryEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    #[serde(default = "default_proxy_scheme")]
+    pub scheme: String, // "http" | "https" | "socks5"
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub no_proxy: String,
+}
+
+fn default_proxy_scheme() -> String {
+    "http".to_string()
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            scheme: "http".to_string(),
+            host: String::new(),
+            port: "8080".to_string(),
+            username: String::new(),
+            password: String::new(),
+            no_proxy: "localhost,127.0.0.1".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppData {
     pub workspaces: Vec<WorkspaceRecord>,
     pub active_workspace_id: String,
@@ -160,7 +194,9 @@ pub struct AppData {
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String, // "studio" | "nordic" | "warm"
     #[serde(default = "default_proxy_mode")]
-    pub proxy_mode: String, // "auto" | "direct"
+    pub proxy_mode: String, // "auto" | "direct" | "manual"
+    #[serde(default)]
+    pub proxy_config: ProxyConfig,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_split_ratio")]
@@ -302,6 +338,7 @@ impl Default for AppData {
             theme_mode: "system".to_string(),
             theme_preset: "studio".to_string(),
             proxy_mode: "auto".to_string(),
+            proxy_config: ProxyConfig::default(),
             sidebar_width: 276.0,
             split_ratio: 0.50,
             open_tabs: Vec::new(),
