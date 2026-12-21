@@ -1,0 +1,25 @@
+[package]
+name = "wepost"
+version = "0.2.0"
+edition = "2024"
+authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/MikoYeah/WePost"
+description = "WePost — High-performance GPU-accelerated native API client built with Rust + GPUI"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = "0.13.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

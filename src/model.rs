@@ -1,0 +1,244 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KVItem {
+    #[serde(default = "new_id")]
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeNode {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub node_type: String, // "collection" | "folder" | "request"
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<KVItem>,
+    #[serde(default)]
+    pub params: Vec<KVItem>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub body_type: Option<String>,
+    #[serde(default)]
+    pub docs: Option<String>,
+    #[serde(default)]
+    pub is_draft: Option<bool>,
+}
+
+impl TreeNode {
+    pub fn is_request(&self) -> bool {
+        self.node_type == "request"
+    }
+
+    pub fn method_str(&self) -> &str {
+        self.method.as_deref().unwrap_or("GET")
+    }
+
+    pub fn url_str(&self) -> &str {
+        self.url.as_deref().unwrap_or("")
+    }
+
+    pub fn body_str(&self) -> &str {
+        self.body.as_deref().unwrap_or("")
+    }
+
+    pub fn body_type_str(&self) -> &str {
+        if let Some(bt) = self.body_type.as_deref() {
+            bt
+        } else if !self.body_str().trim().is_empty() {
+            "json"
+        } else {
+            "none"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub vars: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub disk_path: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<TreeNode>,
+    #[serde(default)]
+    pub envs: Vec<EnvConfig>,
+    #[serde(default)]
+    pub active_env_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppData {
+    pub workspaces: Vec<WorkspaceRecord>,
+    pub active_workspace_id: String,
+    #[serde(default)]
+    pub dark_mode: bool,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String, // "auto" | "direct"
+}
+
+fn default_proxy_mode() -> String {
+    "auto".to_string()
+}
+
+impl Default for AppData {
+    fn default() -> Self {
+        let col_id = "col_starter".to_string();
+        let req_id = "req_starter_get".to_string();
+        let req_post_id = "req_starter_post".to_string();
+
+        let nodes = vec![
+            TreeNode {
+                id: col_id.clone(),
+                name: "Quick Start".to_string(),
+                node_type: "collection".to_string(),
+                parent_id: None,
+                method: None,
+                url: None,
+                headers: vec![],
+                params: vec![],
+                body: None,
+                body_type: None,
+                docs: None,
+                is_draft: None,
+            },
+            TreeNode {
+                id: req_id,
+                name: "Get Sample Post".to_string(),
+                node_type: "request".to_string(),
+                parent_id: Some(col_id.clone()),
+                method: Some("GET".to_string()),
+                url: Some("{{baseUrl}}/posts/1".to_string()),
+                headers: vec![KVItem {
+                    id: "h_accept".to_string(),
+                    key: "Accept".to_string(),
+                    value: "application/json".to_string(),
+                    enabled: true,
+                    description: None,
+                }],
+                params: vec![],
+                body: None,
+                body_type: Some("none".to_string()),
+                docs: Some("# Get Sample Post\n\nPress Cmd+Enter or click Send to execute via pure Rust reqwest.".to_string()),
+                is_draft: None,
+            },
+            TreeNode {
+                id: req_post_id,
+                name: "Create Post (JSON)".to_string(),
+                node_type: "request".to_string(),
+                parent_id: Some(col_id),
+                method: Some("POST".to_string()),
+                url: Some("{{baseUrl}}/posts".to_string()),
+                headers: vec![KVItem {
+                    id: "h_ct".to_string(),
+                    key: "Content-Type".to_string(),
+                    value: "application/json".to_string(),
+                    enabled: true,
+                    description: None,
+                }],
+                params: vec![],
+                body: Some("{\n  \"title\": \"WePost GPUI\",\n  \"body\": \"Pure Rust GPU-accelerated API Client\",\n  \"userId\": 1\n}".to_string()),
+                body_type: Some("json".to_string()),
+                docs: None,
+                is_draft: None,
+            },
+        ];
+
+        let mut local_vars = HashMap::new();
+        local_vars.insert(
+            "baseUrl".to_string(),
+            "https://jsonplaceholder.typicode.com".to_string(),
+        );
+
+        let envs = vec![
+            EnvConfig {
+                id: "env-none".to_string(),
+                name: "No Environment".to_string(),
+                vars: HashMap::new(),
+            },
+            EnvConfig {
+                id: "env-local".to_string(),
+                name: "Default".to_string(),
+                vars: local_vars,
+            },
+        ];
+
+        let ws = WorkspaceRecord {
+            id: "ws_default".to_string(),
+            name: "默认空间".to_string(),
+            disk_path: None,
+            nodes,
+            envs,
+            active_env_id: "env-local".to_string(),
+        };
+
+        Self {
+            workspaces: vec![ws],
+            active_workspace_id: "ws_default".to_string(),
+            dark_mode: false,
+            proxy_mode: "auto".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponseData {
+    pub status: u16,
+    pub status_text: String,
+    pub duration_ms: u64,
+    pub size_bytes: usize,
+    pub headers: Vec<(String, String)>,
+    #[allow(dead_code)]
+    pub body: String,
+    pub formatted_body: String,
+    #[allow(dead_code)]
+    pub content_type: String,
+    #[allow(dead_code)]
+    pub final_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResponseState {
+    Idle,
+    Loading,
+    Success(HttpResponseData),
+    Error(String),
+}

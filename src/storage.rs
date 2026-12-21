@@ -1,0 +1,211 @@
+use crate::model::{AppData, EnvConfig, TreeNode, WorkspaceRecord};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn app_data_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("com.wepost.gpui")
+}
+
+pub fn data_file_path() -> PathBuf {
+    app_data_dir().join("data.json")
+}
+
+pub fn load_app_data() -> AppData {
+    let path = data_file_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<AppData>(&raw) {
+            if !parsed.workspaces.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    AppData::default()
+}
+
+pub fn save_app_data(data: &AppData) -> Result<(), String> {
+    let dir = app_data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    let json = serde_json::to_string_pretty(data)
+        .map_err(|e| format!("Failed to serialize data: {e}"))?;
+    fs::write(data_file_path(), json).map_err(|e| format!("Failed to write data: {e}"))
+}
+
+fn find_files_named(root: &Path, target_name: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if max_depth == 0 || !root.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                out.push(p);
+            }
+        } else if p.is_dir() {
+            find_files_named(&p, target_name, max_depth - 1, out);
+        }
+    }
+}
+
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean = hex.trim();
+    if clean.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let pair = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
+        out.push(u8::from_str_radix(pair, 16).ok()?);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn decode_webkit_value(hex: &str) -> Option<String> {
+    let bytes = hex_to_bytes(hex)?;
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if bytes.len() % 2 == 0 {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if let Ok(decoded) = String::from_utf16(&u16s) {
+            if !decoded.contains('\0') {
+                return Some(decoded);
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn read_sqlite_kv(db_path: &Path, prefix: &str) -> Result<HashMap<String, String>, String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wepost_gpui_import_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    let tmp_db = tmp_dir.join("localstorage.sqlite3");
+    fs::copy(db_path, &tmp_db).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("Failed to copy sqlite db: {e}")
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let src = PathBuf::from(format!("{}{}", db_path.to_string_lossy(), suffix));
+        if src.is_file() {
+            let dst = tmp_dir.join(format!("localstorage.sqlite3{}", suffix));
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+
+    let query = format!(
+        "SELECT key, hex(value) FROM ItemTable WHERE key LIKE '{prefix}.%';"
+    );
+    let output = std::process::Command::new("sqlite3")
+        .args(["-separator", "\t", &tmp_db.to_string_lossy(), &query])
+        .output();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let out = output.map_err(|e| format!("Failed to run sqlite3: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    let mut map = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((k, hex)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(val) = decode_webkit_value(hex) {
+            map.insert(k.trim().to_string(), val);
+        }
+    }
+    Ok(map)
+}
+
+/// Imports workspaces & environments from existing macOS/Linux WePost v0.1 or Vela WebKit storage.
+pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'static str), String> {
+    let home = dirs::home_dir().ok_or_else(|| "Cannot resolve home directory".to_string())?;
+
+    let sources: [(&'static str, &'static str, PathBuf); 2] = [
+        (
+            "WePost v0.1",
+            "wepost",
+            home.join("Library/WebKit/com.wepost.apiclient"),
+        ),
+        (
+            "Vela",
+            "vela",
+            home.join("Library/WebKit/com.vela.apiclient"),
+        ),
+    ];
+
+    for (label, prefix, root) in sources {
+        let mut dbs = Vec::new();
+        find_files_named(&root, "localstorage.sqlite3", 8, &mut dbs);
+        dbs.sort_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+        let Some(db_path) = dbs.pop() else {
+            continue;
+        };
+
+        let kv = read_sqlite_kv(&db_path, prefix)?;
+        let ws_key = format!("{prefix}.v3.workspaces");
+        let active_ws_key = format!("{prefix}.v3.activeWorkspace");
+        let nodes_key = format!("{prefix}.v2.nodes");
+        let envs_key = format!("{prefix}.v2.envs");
+        let active_env_key = format!("{prefix}.v2.activeEnv");
+
+        if let Some(ws_raw) = kv.get(&ws_key) {
+            if let Ok(workspaces) = serde_json::from_str::<Vec<WorkspaceRecord>>(ws_raw) {
+                if !workspaces.is_empty() {
+                    let active_id = kv
+                        .get(&active_ws_key)
+                        .and_then(|s| serde_json::from_str::<String>(s).ok())
+                        .unwrap_or_else(|| workspaces[0].id.clone());
+                    return Ok((workspaces, active_id, label));
+                }
+            }
+        }
+
+        if let Some(nodes_raw) = kv.get(&nodes_key) {
+            if let Ok(nodes) = serde_json::from_str::<Vec<TreeNode>>(nodes_raw) {
+                let envs = kv
+                    .get(&envs_key)
+                    .and_then(|s| serde_json::from_str::<Vec<EnvConfig>>(s).ok())
+                    .unwrap_or_default();
+                let active_env_id = kv
+                    .get(&active_env_key)
+                    .and_then(|s| serde_json::from_str::<String>(s).ok())
+                    .unwrap_or_else(|| envs.first().map(|e| e.id.clone()).unwrap_or_default());
+                let ws = WorkspaceRecord {
+                    id: "ws_imported".to_string(),
+                    name: format!("Imported from {label}"),
+                    disk_path: None,
+                    nodes,
+                    envs,
+                    active_env_id,
+                };
+                return Ok((vec![ws], "ws_imported".to_string(), label));
+            }
+        }
+    }
+
+    Err("未在本机检测到 WePost v0.1 或原 Vela 的本地数据".to_string())
+}
