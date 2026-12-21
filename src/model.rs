@@ -135,15 +135,48 @@ pub struct WorkspaceRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub duration_ms: u64,
+    pub size_bytes: usize,
+    pub req_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppData {
     pub workspaces: Vec<WorkspaceRecord>,
     pub active_workspace_id: String,
     #[serde(default)]
     pub dark_mode: bool,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String, // "system" | "light" | "dark"
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String, // "studio" | "nordic" | "warm"
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String, // "auto" | "direct"
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f32,
+    #[serde(default)]
+    pub open_tabs: Vec<String>,
+    #[serde(default)]
+    pub active_req_id: Option<String>,
+    #[serde(default)]
+    pub expanded_ids: Vec<String>,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+}
+
+fn default_theme_mode() -> String {
+    "system".to_string()
 }
 
 fn default_theme_preset() -> String {
@@ -152,6 +185,14 @@ fn default_theme_preset() -> String {
 
 fn default_proxy_mode() -> String {
     "auto".to_string()
+}
+
+fn default_sidebar_width() -> f32 {
+    276.0
+}
+
+fn default_split_ratio() -> f32 {
+    0.50
 }
 
 impl Default for AppData {
@@ -258,8 +299,15 @@ impl Default for AppData {
             workspaces: vec![ws],
             active_workspace_id: "ws_default".to_string(),
             dark_mode: false,
+            theme_mode: "system".to_string(),
             theme_preset: "studio".to_string(),
             proxy_mode: "auto".to_string(),
+            sidebar_width: 276.0,
+            split_ratio: 0.50,
+            open_tabs: Vec::new(),
+            active_req_id: None,
+            expanded_ids: Vec::new(),
+            history: Vec::new(),
         }
     }
 }

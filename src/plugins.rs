@@ -217,6 +217,28 @@ pub fn toggle_plugin_enabled(plugin_id: &str, enabled: bool) -> Result<(), Strin
     save_registry(&root, &reg)
 }
 
+pub fn update_plugin_config_field(
+    plugin_id: &str,
+    field_key: &str,
+    value: String,
+) -> Result<(), String> {
+    let root = plugins_root_dir();
+    let mut reg = load_registry(&root);
+    let entry = reg.plugins.entry(plugin_id.to_string()).or_insert(RegistryEntry {
+        enabled: true,
+        config: HashMap::new(),
+        installed_at: 0,
+    });
+    if value.trim().is_empty() {
+        entry.config.remove(field_key);
+    } else {
+        entry
+            .config
+            .insert(field_key.to_string(), serde_json::Value::String(value));
+    }
+    save_registry(&root, &reg)
+}
+
 fn resolve_template(tpl: &str, plugin_dir: &Path, config: &HashMap<String, serde_json::Value>) -> String {
     let mut out = tpl.replace("{{pluginDir}}", &plugin_dir.to_string_lossy());
     for (k, v) in config {
@@ -416,6 +438,10 @@ pub async fn execute_plugin_node(
                 ));
             }
         }
+        resp_headers.push((
+            "x-plugin-command".to_string(),
+            format!("{} {}", cmd_str, args.join(" ")),
+        ));
         if !stderr.is_empty() {
             resp_headers.push(("x-plugin-stderr".to_string(), stderr));
         }
