@@ -1,6 +1,7 @@
 mod bruno_import;
 mod mock_server;
 mod plugins;
+mod vela_migrate;
 mod wepost_fs;
 
 use bruno_import::{import_bruno_folder_from_disk, BrunoImportResult};
@@ -2736,7 +2737,9 @@ pub fn run() {
             mock_server::start_mock_server,
             mock_server::update_mock_routes,
             mock_server::stop_mock_server,
-            mock_server::get_mock_server_status
+            mock_server::get_mock_server_status,
+            vela_migrate::detect_vela_data,
+            vela_migrate::import_vela_data
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

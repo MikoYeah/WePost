@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Check,
@@ -223,8 +223,112 @@ export function SettingsModal({
   const [importingPlugin, setImportingPlugin] = useState(false);
   const [bgError, setBgError] = useState<string | null>(null);
   const [bgDragging, setBgDragging] = useState(false);
+  const [velaDetect, setVelaDetect] = useState<{
+    found: boolean;
+    hasLocalStorage: boolean;
+    pluginCount: number;
+  } | null>(null);
+  const [velaMigrating, setVelaMigrating] = useState(false);
+  const [velaMigrateMsg, setVelaMigrateMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bgImageInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open || tab !== 'workspace') return;
+    invoke<{ found: boolean; hasLocalStorage: boolean; pluginCount: number }>('detect_vela_data')
+      .then((res) => setVelaDetect(res))
+      .catch(() => setVelaDetect({ found: false, hasLocalStorage: false, pluginCount: 0 }));
+  }, [open, tab]);
+
+  const handleImportFromVela = async () => {
+    setVelaMigrating(true);
+    setVelaMigrateMsg(null);
+    try {
+      const res = await invoke<{
+        items: Record<string, string>;
+        importedKeys: string[];
+        importedPlugins: number;
+      }>('import_vela_data', { includePlugins: true });
+
+      const entries = Object.entries(res.items || {});
+      const hasV3Workspaces = Boolean(res.items?.['wepost.v3.workspaces']);
+
+      // Prioritize core workspace/env/cookie/prefs keys first so quota is never wasted on legacy duplicates
+      const priorityOrder = [
+        'wepost.v3.workspaces',
+        'wepost.v3.activeWorkspace',
+        'wepost.v2.envs',
+        'wepost.v2.activeEnv',
+        'wepost.v2.cookies',
+        'wepost.v2.workspacePath',
+        'wepost.v2.prefs',
+        'wepost.v2.history',
+        'wepost_codegen_target_v1',
+        'wepost.v2.nodes',
+      ];
+      entries.sort(([a], [b]) => {
+        const ia = priorityOrder.indexOf(a);
+        const ib = priorityOrder.indexOf(b);
+        return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+      });
+
+      let written = 0;
+      for (const [k, v] of entries) {
+        if (k === 'wepost.v2.nodes' && hasV3Workspaces) {
+          continue;
+        }
+        try {
+          localStorage.setItem(k, v);
+          written++;
+        } catch {
+          // If prefs contains a large custom background image that exceeds quota, retry without imageDataUrl
+          if (k === 'wepost.v2.prefs') {
+            try {
+              const parsed = JSON.parse(v) as Record<string, unknown>;
+              if (parsed.customBackground && typeof parsed.customBackground === 'object') {
+                (parsed.customBackground as Record<string, unknown>).imageDataUrl = '';
+                (parsed.customBackground as Record<string, unknown>).enabled = false;
+              }
+              localStorage.setItem(k, JSON.stringify(parsed));
+              written++;
+            } catch {
+              // skip if still over quota
+            }
+          }
+        }
+      }
+
+      if (written === 0 && res.importedPlugins === 0) {
+        setVelaMigrateMsg({
+          ok: false,
+          text:
+            language === 'zh'
+              ? '未读取到可导入的 Vela 数据'
+              : 'No importable Vela data was found',
+        });
+        setVelaMigrating(false);
+        return;
+      }
+
+      setVelaMigrateMsg({
+        ok: true,
+        text:
+          language === 'zh'
+            ? `已成功导入 ${written} 项本地数据${res.importedPlugins > 0 ? `及 ${res.importedPlugins} 个插件` : ''}，正在刷新应用...`
+            : `Imported ${written} data item(s)${res.importedPlugins > 0 ? ` and ${res.importedPlugins} plugin(s)` : ''}. Reloading...`,
+      });
+      setTimeout(() => {
+        window.location.reload();
+      }, 650);
+    } catch (e) {
+      setVelaMigrateMsg({
+        ok: false,
+        text:
+          language === 'zh' ? `导入失败：${String(e)}` : `Import failed: ${String(e)}`,
+      });
+      setVelaMigrating(false);
+    }
+  };
 
   const handleBackgroundFile = (file: File) => {
     setBgError(null);
@@ -1959,6 +2063,73 @@ export function SettingsModal({
                       backgroundColor: 'var(--shell-bg)',
                     }}
                   >{`node cli/wepost-mcp.mjs --workspace "${workspacePath || './my-workspace'}"`}</pre>
+                </div>
+
+                <div className="h-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
+                {/* One-Click Migrate from Vela */}
+                <div className="space-y-2.5">
+                  <div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {language === 'zh' ? '从原 Vela 一键导入数据' : 'One-Click Import from Vela'}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
+                      {velaDetect?.found
+                        ? language === 'zh'
+                          ? `已检测到本机原 Vela 数据（${[
+                              velaDetect.hasLocalStorage ? '工作区 / 接口 / 环境 / 历史 / 设置' : '',
+                              velaDetect.pluginCount > 0 ? `${velaDetect.pluginCount} 个插件` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' + ')}），点击即可完整迁移到 WePost（不会修改或删除原 Vela）。`
+                          : `Detected local Vela data (${[
+                              velaDetect.hasLocalStorage ? 'workspaces, requests, envs, history & prefs' : '',
+                              velaDetect.pluginCount > 0 ? `${velaDetect.pluginCount} plugin(s)` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' + ')}). Original Vela data will remain untouched.`
+                        : language === 'zh'
+                        ? '自动读取本机原 Vela 的工作区、接口、环境变量、Cookie、偏好设置及插件。未检测到本机 Vela 数据时，也可使用下方 JSON 备份导入。'
+                        : 'Automatically migrate workspaces, requests, environments, cookies, preferences, and plugins from a local Vela installation.'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={velaMigrating || (velaDetect !== null && !velaDetect.found)}
+                      onClick={() => void handleImportFromVela()}
+                      className="h-8 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-opacity disabled:opacity-45 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--accent-solid)',
+                        color: 'var(--accent-solid-fg)',
+                      }}
+                    >
+                      <Download size={12.5} />
+                      <span>
+                        {velaMigrating
+                          ? language === 'zh'
+                            ? '正在迁移...'
+                            : 'Importing...'
+                          : language === 'zh'
+                          ? '一键导入原 Vela 数据'
+                          : 'Import from Vela'}
+                      </span>
+                    </button>
+                    {velaDetect && !velaDetect.found && (
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        {language === 'zh' ? '未检测到本机 Vela 数据' : 'No local Vela data detected'}
+                      </span>
+                    )}
+                  </div>
+                  {velaMigrateMsg && (
+                    <div
+                      className={`text-[11.5px] ${
+                        velaMigrateMsg.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
+                      }`}
+                    >
+                      {velaMigrateMsg.text}
+                    </div>
+                  )}
                 </div>
 
                 <div className="h-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
