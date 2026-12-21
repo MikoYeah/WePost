@@ -16,7 +16,7 @@ use model::{new_id, AppData, EnvConfig, KVItem, ResponseState, TreeNode, Workspa
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use storage::{import_from_legacy_webview, load_app_data, save_app_data};
-use theme::{method_color, theme_for, AppTheme};
+use theme::{method_color, method_short_label, method_tint_bg, theme_for, AppTheme};
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "DELETE", "PATCH"];
 
@@ -152,6 +152,32 @@ impl WePostApp {
             .find(|n| n.id == id && n.is_request())
     }
 
+    fn active_breadcrumb(&self) -> String {
+        let Some(ws) = self.active_workspace() else {
+            return String::new();
+        };
+        let Some(req) = self.active_request() else {
+            return String::new();
+        };
+        let mut parts = vec![req.name.clone()];
+        let mut cur_parent = req.parent_id.clone();
+        let mut guard = 0;
+        while let Some(pid) = cur_parent {
+            guard += 1;
+            if guard > 12 {
+                break;
+            }
+            if let Some(p) = ws.nodes.iter().find(|n| n.id == pid) {
+                parts.push(p.name.clone());
+                cur_parent = p.parent_id.clone();
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        parts.join("  /  ")
+    }
+
     fn persist(&mut self) {
         if let Err(err) = save_app_data(&self.data) {
             self.status_toast = Some(err);
@@ -272,9 +298,7 @@ impl WePostApp {
                     }
                 }
                 self.persist();
-                self.status_toast = Some(format!(
-                    "已从 {source} 一键导入 {total_reqs} 个接口"
-                ));
+                self.status_toast = Some(format!("已从 {source} 导入 {total_reqs} 个接口"));
             }
             Err(err) => {
                 self.status_toast = Some(err);
@@ -469,7 +493,6 @@ impl WePostApp {
         }
     }
 
-    /// Flatten visible sidebar tree rows according to expanded folders & search filter.
     fn visible_tree_rows(&self) -> Vec<(TreeNode, usize)> {
         let Some(ws) = self.active_workspace() else {
             return vec![];
@@ -521,10 +544,7 @@ impl WePostApp {
             .active_workspace()
             .map(|w| w.name.clone())
             .unwrap_or_else(|| "WePost".to_string());
-        let active_title = self
-            .active_request()
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| "WePost GPUI".to_string());
+        let breadcrumb = self.active_breadcrumb();
 
         #[cfg(target_os = "macos")]
         let left_pad = px(78.0);
@@ -534,9 +554,11 @@ impl WePostApp {
         div()
             .h(px(38.0))
             .w_full()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .pl(left_pad)
             .pr(px(12.0))
             .bg(theme.bg_window)
@@ -544,44 +566,60 @@ impl WePostApp {
             .border_color(theme.border_hairline)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(6.0))
-                            .bg(theme.bg_subtle)
-                            .text_xs()
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
+                            .whitespace_nowrap()
                             .child(ws_name),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
-                            .child(active_title),
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(breadcrumb),
                     ),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .child(
                         div()
                             .id("btn-import-vela")
+                            .h(px(24.0))
                             .px(px(9.0))
-                            .py(px(4.0))
                             .rounded(px(6.0))
-                            .bg(theme.bg_subtle)
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_subtle)
                             .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
                             .cursor_pointer()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(theme.text_primary)
-                            .child("一键导入 Vela / WePost 数据")
+                            .whitespace_nowrap()
+                            .child("导入 Vela 数据")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.import_legacy_data(cx)),
@@ -590,15 +628,17 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-toggle-sidebar")
+                            .h(px(24.0))
                             .px(px(8.0))
-                            .py(px(4.0))
                             .rounded(px(6.0))
-                            .bg(theme.bg_subtle)
                             .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
                             .cursor_pointer()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(theme.text_secondary)
-                            .child(if self.sidebar_open { "隐藏侧栏" } else { "显示侧栏" })
+                            .whitespace_nowrap()
+                            .child(if self.sidebar_open { "侧栏" } else { "展开侧栏" })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -610,14 +650,16 @@ impl WePostApp {
                     .child(
                         div()
                             .id("btn-toggle-theme")
+                            .h(px(24.0))
                             .px(px(8.0))
-                            .py(px(4.0))
                             .rounded(px(6.0))
-                            .bg(theme.bg_subtle)
                             .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
                             .cursor_pointer()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(theme.text_secondary)
+                            .whitespace_nowrap()
                             .child(if theme.is_dark { "浅色" } else { "深色" })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -640,7 +682,7 @@ impl WePostApp {
         let search_focused = self.active_field == ActiveField::Search;
 
         div()
-            .w(px(264.0))
+            .w(px(276.0))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -650,8 +692,9 @@ impl WePostApp {
             .border_color(theme.border_hairline)
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .h(px(36.0))
+                    .px(px(12.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -664,29 +707,41 @@ impl WePostApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
+                                    .whitespace_nowrap()
                                     .child("接口集合"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_subtle)
+                                    .text_size(px(10.5))
+                                    .font_family("Menlo")
                                     .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
                                     .child(format!("{req_count}")),
                             ),
                     )
                     .child(
                         div()
                             .id("btn-new-req")
+                            .h(px(22.0))
                             .px(px(7.0))
-                            .py(px(2.0))
                             .rounded(px(5.0))
-                            .bg(theme.bg_subtle)
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_subtle)
                             .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
                             .cursor_pointer()
-                            .text_xs()
+                            .text_size(px(11.0))
                             .text_color(theme.text_primary)
+                            .whitespace_nowrap()
                             .child("+ 新建")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -697,15 +752,16 @@ impl WePostApp {
             .child(
                 div()
                     .px(px(8.0))
-                    .py(px(6.0))
+                    .py(px(7.0))
+                    .flex_shrink_0()
                     .border_b_1()
                     .border_color(theme.border_hairline)
                     .child(
                         div()
                             .id("sidebar-search")
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(7.0))
                             .bg(theme.bg_input)
                             .border_1()
                             .border_color(if search_focused {
@@ -716,12 +772,16 @@ impl WePostApp {
                             .flex()
                             .items_center()
                             .cursor_text()
-                            .text_xs()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.0))
                             .text_color(if self.search_query.is_empty() {
                                 theme.text_muted
                             } else {
                                 theme.text_primary
                             })
+                            .whitespace_nowrap()
+                            .truncate()
                             .child(if self.search_query.is_empty() {
                                 if search_focused {
                                     "输入关键词筛选...".to_string()
@@ -729,7 +789,11 @@ impl WePostApp {
                                     "搜索接口名或 URL...".to_string()
                                 }
                             } else {
-                                format!("{}{}", self.search_query, if search_focused { "|" } else { "" })
+                                format!(
+                                    "{}{}",
+                                    self.search_query,
+                                    if search_focused { "|" } else { "" }
+                                )
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -744,22 +808,24 @@ impl WePostApp {
                 div()
                     .id("sidebar-tree-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .p(px(6.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(1.5))
                     .children(rows.into_iter().map(|(node, depth)| {
                         let is_req = node.is_request();
                         let is_active = self.active_req_id.as_deref() == Some(&node.id);
                         let is_expanded = self.expanded.contains(&node.id);
                         let node_id = node.id.clone();
-                        let indent = px(8.0 + (depth as f32) * 14.0);
+                        let indent = px(8.0 + (depth.min(5) as f32) * 13.0);
 
                         let row = div()
                             .id(SharedString::from(format!("tree-{}", node.id)))
                             .h(px(28.0))
                             .w_full()
+                            .flex_shrink_0()
                             .pl(indent)
                             .pr(px(8.0))
                             .rounded(px(6.0))
@@ -790,44 +856,69 @@ impl WePostApp {
                             );
 
                         if is_req {
-                            let m = node.method_str().to_string();
-                            let m_col = method_color(theme, &m);
+                            let raw_m = node.method_str();
+                            let short_m = method_short_label(raw_m);
+                            let m_col = method_color(theme, raw_m);
+                            let m_bg = method_tint_bg(theme, raw_m);
                             row.child(
                                 div()
-                                    .w(px(38.0))
+                                    .w(px(36.0))
+                                    .h(px(18.0))
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .rounded(px(4.0))
+                                    .bg(m_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.5))
+                                    .font_family("Menlo")
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(m_col)
-                                    .child(m),
+                                    .whitespace_nowrap()
+                                    .child(short_m),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .overflow_hidden()
-                                    .text_xs()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(if is_active {
                                         theme.text_primary
                                     } else {
                                         theme.text_secondary
                                     })
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .child(node.name),
                             )
                         } else {
                             row.child(
                                 div()
-                                    .w(px(14.0))
-                                    .text_xs()
+                                    .w(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
                                     .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
                                     .child(if is_expanded { "▾" } else { "▸" }),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .overflow_hidden()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(if depth == 0 {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
                                     .text_color(theme.text_primary)
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .child(node.name),
                             )
                         }
@@ -838,8 +929,9 @@ impl WePostApp {
     fn render_tabbar(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.active_workspace();
         div()
-            .h(px(34.0))
+            .h(px(36.0))
             .w_full()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -853,12 +945,15 @@ impl WePostApp {
                 let is_active = self.active_req_id.as_deref() == Some(tab_id.as_str());
                 let id_select = tab_id.clone();
                 let id_close = tab_id.clone();
-                let m = node.method_str().to_string();
-                let m_col = method_color(theme, &m);
+                let raw_m = node.method_str();
+                let short_m = method_short_label(raw_m);
+                let m_col = method_color(theme, raw_m);
                 Some(
                     div()
                         .id(SharedString::from(format!("tab-{tab_id}")))
                         .h(px(26.0))
+                        .max_w(px(210.0))
+                        .flex_shrink_0()
                         .px(px(9.0))
                         .rounded(px(6.0))
                         .flex()
@@ -885,30 +980,42 @@ impl WePostApp {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .font_family("Menlo")
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(m_col)
-                                .child(m),
+                                .whitespace_nowrap()
+                                .child(short_m),
                         )
                         .child(
                             div()
-                                .max_w(px(140.0))
-                                .overflow_hidden()
-                                .text_xs()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
                                 .text_color(if is_active {
                                     theme.text_primary
                                 } else {
                                     theme.text_secondary
                                 })
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(node.name.clone()),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("tab-x-{tab_id}")))
-                                .pl(px(4.0))
-                                .text_xs()
+                                .flex_shrink_0()
+                                .pl(px(2.0))
+                                .text_size(px(12.0))
                                 .text_color(theme.text_muted)
                                 .hover(|s| s.text_color(theme.text_primary))
+                                .whitespace_nowrap()
                                 .child("×")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -922,6 +1029,149 @@ impl WePostApp {
             }))
     }
 
+    /// Full-width URL bar sitting cleanly above the aligned Request / Response split.
+    fn render_url_bar(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(req) = self.active_request() else {
+            return div().into_any_element();
+        };
+
+        let raw_m = req.method_str();
+        let short_m = method_short_label(raw_m);
+        let m_col = method_color(theme, raw_m);
+        let m_bg = method_tint_bg(theme, raw_m);
+        let url_focused = self.active_field == ActiveField::Url;
+        let raw_url = req.url_str().to_string();
+        let resolved_url = self
+            .active_env()
+            .map(|e| resolve_template(&raw_url, &e.vars))
+            .unwrap_or_else(|| raw_url.clone());
+        let show_resolved = resolved_url != raw_url && !raw_url.is_empty();
+        let is_loading = matches!(self.responses.get(&req.id), Some(ResponseState::Loading));
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(theme.bg_surface)
+            .border_b_1()
+            .border_color(theme.border_hairline)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("btn-method")
+                            .h(px(34.0))
+                            .w(px(64.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(m_bg)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_family("Menlo")
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(m_col)
+                            .whitespace_nowrap()
+                            .child(short_m)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.cycle_method(cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("input-url")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.0))
+                            .px(px(11.0))
+                            .rounded(px(7.0))
+                            .bg(theme.bg_input)
+                            .border_1()
+                            .border_color(if url_focused {
+                                theme.border_focus
+                            } else {
+                                theme.border_subtle
+                            })
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .cursor_text()
+                            .text_size(px(12.5))
+                            .font_family("Menlo")
+                            .text_color(if raw_url.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(if raw_url.is_empty() {
+                                "https://api.example.com/v1/...".to_string()
+                            } else {
+                                format!("{raw_url}{}", if url_focused { "|" } else { "" })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_field = ActiveField::Url;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-send")
+                            .h(px(34.0))
+                            .px(px(18.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(theme.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_fg)
+                            .whitespace_nowrap()
+                            .child(if is_loading { "发送中..." } else { "发送  ↵" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.send_active_request(cx)),
+                            ),
+                    ),
+            )
+            .when(show_resolved, |d| {
+                d.child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(theme.bg_subtle)
+                        .text_size(px(11.0))
+                        .font_family("Menlo")
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(format!("→ {resolved_url}")),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_request_pane(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(req) = self.active_request() else {
             return div()
@@ -930,33 +1180,22 @@ impl WePostApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child("从左侧选择一个接口，或点击「+ 新建」开始调试")
                 .into_any_element();
         };
 
-        let method = req.method_str().to_string();
-        let m_col = method_color(theme, &method);
-        let url_focused = self.active_field == ActiveField::Url;
         let body_focused = self.active_field == ActiveField::Body;
-        let raw_url = req.url_str().to_string();
-        let resolved_url = self
-            .active_env()
-            .map(|e| resolve_template(&raw_url, &e.vars))
-            .unwrap_or_else(|| raw_url.clone());
-        let show_resolved = resolved_url != raw_url && !raw_url.is_empty();
-        let is_loading = matches!(
-            self.responses.get(&req.id),
-            Some(ResponseState::Loading)
-        );
-
         let params_len = req.params.len();
         let headers_len = req.headers.len();
 
         let body_section = match self.req_tab {
             ReqTab::Params => div()
+                .id("req-params-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -972,6 +1211,7 @@ impl WePostApp {
                             div()
                                 .id(SharedString::from(format!("pk-{idx}")))
                                 .flex_1()
+                                .min_w_0()
                                 .h(px(28.0))
                                 .px(px(8.0))
                                 .rounded(px(5.0))
@@ -984,8 +1224,11 @@ impl WePostApp {
                                 })
                                 .flex()
                                 .items_center()
-                                .text_xs()
+                                .text_size(px(12.0))
+                                .font_family("Menlo")
                                 .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(format!("{}{}", p.key, if k_focus { "|" } else { "" }))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -999,6 +1242,7 @@ impl WePostApp {
                             div()
                                 .id(SharedString::from(format!("pv-{idx}")))
                                 .flex_1()
+                                .min_w_0()
                                 .h(px(28.0))
                                 .px(px(8.0))
                                 .rounded(px(5.0))
@@ -1011,8 +1255,11 @@ impl WePostApp {
                                 })
                                 .flex()
                                 .items_center()
-                                .text_xs()
+                                .text_size(px(12.0))
+                                .font_family("Menlo")
                                 .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(format!("{}{}", p.value, if v_focus { "|" } else { "" }))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1026,7 +1273,7 @@ impl WePostApp {
                 .child(
                     div()
                         .id("btn-add-param")
-                        .w(px(96.0))
+                        .w(px(92.0))
                         .h(px(26.0))
                         .rounded(px(6.0))
                         .bg(theme.bg_subtle)
@@ -1035,8 +1282,9 @@ impl WePostApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_xs()
+                        .text_size(px(11.5))
                         .text_color(theme.text_secondary)
+                        .whitespace_nowrap()
                         .child("+ 添加参数")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1059,7 +1307,10 @@ impl WePostApp {
                 .into_any_element(),
 
             ReqTab::Headers => div()
+                .id("req-headers-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -1075,6 +1326,7 @@ impl WePostApp {
                             div()
                                 .id(SharedString::from(format!("hk-{idx}")))
                                 .flex_1()
+                                .min_w_0()
                                 .h(px(28.0))
                                 .px(px(8.0))
                                 .rounded(px(5.0))
@@ -1087,8 +1339,11 @@ impl WePostApp {
                                 })
                                 .flex()
                                 .items_center()
-                                .text_xs()
+                                .text_size(px(12.0))
+                                .font_family("Menlo")
                                 .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(format!("{}{}", h.key, if k_focus { "|" } else { "" }))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1102,6 +1357,7 @@ impl WePostApp {
                             div()
                                 .id(SharedString::from(format!("hv-{idx}")))
                                 .flex_1()
+                                .min_w_0()
                                 .h(px(28.0))
                                 .px(px(8.0))
                                 .rounded(px(5.0))
@@ -1114,8 +1370,11 @@ impl WePostApp {
                                 })
                                 .flex()
                                 .items_center()
-                                .text_xs()
+                                .text_size(px(12.0))
+                                .font_family("Menlo")
                                 .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .truncate()
                                 .child(format!("{}{}", h.value, if v_focus { "|" } else { "" }))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1129,7 +1388,7 @@ impl WePostApp {
                 .child(
                     div()
                         .id("btn-add-header")
-                        .w(px(108.0))
+                        .w(px(102.0))
                         .h(px(26.0))
                         .rounded(px(6.0))
                         .bg(theme.bg_subtle)
@@ -1138,8 +1397,9 @@ impl WePostApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_xs()
+                        .text_size(px(11.5))
                         .text_color(theme.text_secondary)
+                        .whitespace_nowrap()
                         .child("+ 添加请求头")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1166,6 +1426,7 @@ impl WePostApp {
                 div()
                     .id("req-body-editor")
                     .flex_1()
+                    .min_h_0()
                     .m(px(12.0))
                     .p(px(10.0))
                     .rounded(px(8.0))
@@ -1178,7 +1439,9 @@ impl WePostApp {
                     })
                     .overflow_y_scroll()
                     .cursor_text()
-                    .text_xs()
+                    .text_size(px(12.0))
+                    .font_family("Menlo")
+                    .line_height(px(19.0))
                     .text_color(if body_text.is_empty() {
                         theme.text_muted
                     } else {
@@ -1202,9 +1465,11 @@ impl WePostApp {
             ReqTab::Docs => div()
                 .id("req-docs-scroll")
                 .flex_1()
+                .min_h_0()
                 .p(px(14.0))
                 .overflow_y_scroll()
-                .text_xs()
+                .text_size(px(12.5))
+                .line_height(px(20.0))
                 .text_color(theme.text_secondary)
                 .child(
                     req.docs
@@ -1217,6 +1482,7 @@ impl WePostApp {
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
@@ -1224,118 +1490,13 @@ impl WePostApp {
             .border_r_1()
             .border_color(theme.border_hairline)
             .child(
-                // URL Bar Row
                 div()
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .border_b_1()
-                    .border_color(theme.border_hairline)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("btn-method")
-                                    .h(px(34.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.bg_subtle)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(m_col)
-                                    .child(method)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.cycle_method(cx)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("input-url")
-                                    .flex_1()
-                                    .h(px(34.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.bg_input)
-                                    .border_1()
-                                    .border_color(if url_focused {
-                                        theme.border_focus
-                                    } else {
-                                        theme.border_subtle
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .cursor_text()
-                                    .text_xs()
-                                    .text_color(if raw_url.is_empty() {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .child(if raw_url.is_empty() {
-                                        "https://api.example.com/v1/...".to_string()
-                                    } else {
-                                        format!("{raw_url}{}", if url_focused { "|" } else { "" })
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.active_field = ActiveField::Url;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-send")
-                                    .h(px(34.0))
-                                    .px(px(16.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.accent)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent_fg)
-                                    .child(if is_loading { "发送中..." } else { "发送 ↵" })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.send_active_request(cx)),
-                                    ),
-                            ),
-                    )
-                    .when(show_resolved, |d| {
-                        d.child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(theme.bg_subtle)
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(format!("解析地址 → {resolved_url}")),
-                        )
-                    }),
-            )
-            .child(
-                // Sub-tabs
-                div()
-                    .h(px(34.0))
-                    .px(px(12.0))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .px(px(14.0))
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(16.0))
                     .border_b_1()
                     .border_color(theme.border_hairline)
                     .children(
@@ -1354,7 +1515,7 @@ impl WePostApp {
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
-                                .text_xs()
+                                .text_size(px(12.0))
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -1371,6 +1532,7 @@ impl WePostApp {
                                 } else {
                                     gpui::transparent_black()
                                 })
+                                .whitespace_nowrap()
                                 .child(label)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1396,14 +1558,16 @@ impl WePostApp {
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .bg(theme.bg_surface)
             .child(
                 div()
-                    .h(px(38.0))
-                    .px(px(12.0))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .px(px(14.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1411,9 +1575,10 @@ impl WePostApp {
                     .border_color(theme.border_hairline)
                     .child(
                         div()
+                            .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(14.0))
+                            .gap(px(16.0))
                             .children(
                                 [(RespTab::Body, "响应体"), (RespTab::Headers, "响应头")]
                                     .into_iter()
@@ -1421,8 +1586,11 @@ impl WePostApp {
                                         let active = self.resp_tab == tab;
                                         div()
                                             .id(SharedString::from(format!("resp-tab-{tab:?}")))
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(px(12.0))
                                             .font_weight(if active {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -1433,6 +1601,13 @@ impl WePostApp {
                                             } else {
                                                 theme.text_muted
                                             })
+                                            .border_b_2()
+                                            .border_color(if active {
+                                                theme.accent
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .whitespace_nowrap()
                                             .child(label)
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -1453,26 +1628,38 @@ impl WePostApp {
                             } else {
                                 theme.status_err
                             };
+                            let mut st_bg = st_col;
+                            st_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
                             let copy_body = res.formatted_body.clone();
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(10.0))
-                                .text_xs()
+                                .gap(px(8.0))
+                                .text_size(px(11.5))
                                 .child(
                                     div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(st_bg)
+                                        .font_family("Menlo")
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(st_col)
+                                        .whitespace_nowrap()
                                         .child(format!("{} {}", res.status, res.status_text)),
                                 )
                                 .child(
                                     div()
+                                        .font_family("Menlo")
                                         .text_color(theme.text_muted)
+                                        .whitespace_nowrap()
                                         .child(format!("{} ms", res.duration_ms)),
                                 )
                                 .child(
                                     div()
+                                        .font_family("Menlo")
                                         .text_color(theme.text_muted)
+                                        .whitespace_nowrap()
                                         .child(format_bytes(res.size_bytes)),
                                 )
                                 .child(
@@ -1485,6 +1672,7 @@ impl WePostApp {
                                         .hover(|s| s.bg(theme.bg_hover))
                                         .cursor_pointer()
                                         .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
                                         .child("复制")
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1513,16 +1701,16 @@ impl WePostApp {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child("准备就绪"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(theme.text_muted)
-                            .child("按 ⌘↵ 发送请求 · ⌘S 保存 · ⌘B 切换侧栏"),
+                            .child("⌘↵ 发送请求 · ⌘S 保存 · ⌘B 切换侧栏"),
                     )
                     .into_any_element(),
                 ResponseState::Loading => div()
@@ -1530,14 +1718,15 @@ impl WePostApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child("正在通过 Rust reqwest 发送请求...")
                     .into_any_element(),
                 ResponseState::Error(err) => div()
                     .flex_1()
                     .p(px(16.0))
-                    .text_xs()
+                    .text_size(px(12.0))
+                    .font_family("Menlo")
                     .text_color(theme.status_err)
                     .child(err)
                     .into_any_element(),
@@ -1545,34 +1734,41 @@ impl WePostApp {
                     RespTab::Body => div()
                         .id("resp-body-scroll")
                         .flex_1()
-                        .p(px(12.0))
+                        .min_h_0()
+                        .p(px(14.0))
                         .overflow_y_scroll()
-                        .text_xs()
+                        .text_size(px(12.0))
+                        .font_family("Menlo")
+                        .line_height(px(19.0))
                         .text_color(theme.text_primary)
                         .child(res.formatted_body)
                         .into_any_element(),
                     RespTab::Headers => div()
                         .id("resp-hdr-scroll")
                         .flex_1()
-                        .p(px(12.0))
+                        .min_h_0()
+                        .p(px(14.0))
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .children(res.headers.into_iter().map(|(k, v)| {
                             div()
                                 .flex()
-                                .gap(px(8.0))
-                                .text_xs()
+                                .gap(px(10.0))
+                                .text_size(px(12.0))
+                                .font_family("Menlo")
                                 .child(
                                     div()
                                         .w(px(180.0))
                                         .flex_shrink_0()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .child(k),
                                 )
-                                .child(div().flex_1().text_color(theme.text_primary).child(v))
+                                .child(div().flex_1().min_w_0().text_color(theme.text_primary).child(v))
                         }))
                         .into_any_element(),
                 },
@@ -1593,6 +1789,7 @@ impl WePostApp {
         div()
             .h(px(26.0))
             .w_full()
+            .flex_shrink_0()
             .px(px(12.0))
             .flex()
             .items_center()
@@ -1600,7 +1797,7 @@ impl WePostApp {
             .bg(theme.bg_window)
             .border_t_1()
             .border_color(theme.border_hairline)
-            .text_xs()
+            .text_size(px(11.0))
             .child(
                 div()
                     .flex()
@@ -1610,23 +1807,30 @@ impl WePostApp {
                         div()
                             .text_color(theme.status_ok)
                             .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
                             .child("● Pure Rust · GPUI 0.3"),
                     )
                     .when_some(self.status_toast.clone(), |d, msg| {
-                        d.child(div().text_color(theme.text_secondary).child(msg))
+                        d.child(
+                            div()
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .child(msg),
+                        )
                     }),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .id("btn-proxy-mode")
                             .cursor_pointer()
                             .text_color(theme.text_secondary)
                             .hover(|s| s.text_color(theme.text_primary))
+                            .whitespace_nowrap()
                             .child(format!("网络: {proxy_label}"))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1647,6 +1851,7 @@ impl WePostApp {
                             .cursor_pointer()
                             .text_color(theme.text_primary)
                             .hover(|s| s.text_color(theme.badge_post))
+                            .whitespace_nowrap()
                             .child(format!("环境: {env_name}"))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1655,7 +1860,9 @@ impl WePostApp {
                     )
                     .child(
                         div()
+                            .font_family("Menlo")
                             .text_color(theme.text_muted)
+                            .whitespace_nowrap()
                             .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
@@ -1690,6 +1897,7 @@ impl Render for WePostApp {
                             .flex()
                             .flex_col()
                             .child(self.render_tabbar(&theme, cx))
+                            .child(self.render_url_bar(&theme, cx))
                             .child(
                                 div()
                                     .flex_1()
