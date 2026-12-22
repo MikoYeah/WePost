@@ -26,11 +26,10 @@ pub fn eval_jsonpath(root: &Value, expr: &str) -> Vec<Value> {
             }
             PathTok::Index(idx) => {
                 for v in current {
-                    if let Some(arr) = v.as_array() {
-                        if let Some(item) = arr.get(idx) {
+                    if let Some(arr) = v.as_array()
+                        && let Some(item) = arr.get(idx) {
                             next.push(item);
                         }
-                    }
                 }
             }
             PathTok::Wildcard => {

@@ -6,13 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn app_data_dir() -> PathBuf {
     // Portable mode: if `wepost-portable` marker exists next to executable, store data locally
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if parent.join("wepost-portable").exists() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+            && parent.join("wepost-portable").exists() {
                 return parent.join("wepost-data");
             }
-        }
-    }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("com.wepost.gpui")
@@ -24,16 +22,14 @@ pub fn data_file_path() -> PathBuf {
 
 pub fn load_app_data() -> AppData {
     let path = data_file_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut parsed) = serde_json::from_str::<AppData>(&raw) {
-            if !parsed.workspaces.is_empty() {
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(mut parsed) = serde_json::from_str::<AppData>(&raw)
+            && !parsed.workspaces.is_empty() {
                 if backfill_missing_plugin_fields(&mut parsed) {
                     let _ = save_app_data(&parsed);
                 }
                 return parsed;
             }
-        }
-    }
     AppData::default()
 }
 
@@ -265,13 +261,12 @@ pub fn import_workspace_git_dir(root_dir: &Path) -> Result<Vec<TreeNode>, String
         is_draft: None,
     }];
     for f in files {
-        if let Ok(raw) = fs::read_to_string(&f) {
-            if let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&f)
+            && let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw) {
                 node.id = crate::model::new_id();
                 node.parent_id = Some(col_id.clone());
                 nodes.push(node);
             }
-        }
     }
     Ok(nodes)
 }
@@ -316,7 +311,7 @@ fn find_files_named(root: &Path, target_name: &str, max_depth: usize, out: &mut 
 
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     let clean = hex.trim();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -337,14 +332,13 @@ fn decode_webkit_value(hex: &str) -> Option<String> {
     }
     if bytes.len() % 2 == 0 {
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        if let Ok(decoded) = String::from_utf16(&u16s) {
-            if !decoded.contains('\0') {
+        if let Ok(decoded) = String::from_utf16(&u16s)
+            && !decoded.contains('\0') {
                 return Some(decoded);
             }
-        }
     }
     String::from_utf8(bytes).ok()
 }
@@ -430,20 +424,18 @@ pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'s
         let envs_key = format!("{prefix}.v2.envs");
         let active_env_key = format!("{prefix}.v2.activeEnv");
 
-        if let Some(ws_raw) = kv.get(&ws_key) {
-            if let Ok(workspaces) = serde_json::from_str::<Vec<WorkspaceRecord>>(ws_raw) {
-                if !workspaces.is_empty() {
+        if let Some(ws_raw) = kv.get(&ws_key)
+            && let Ok(workspaces) = serde_json::from_str::<Vec<WorkspaceRecord>>(ws_raw)
+                && !workspaces.is_empty() {
                     let active_id = kv
                         .get(&active_ws_key)
                         .and_then(|s| serde_json::from_str::<String>(s).ok())
                         .unwrap_or_else(|| workspaces[0].id.clone());
                     return Ok((workspaces, active_id, label));
                 }
-            }
-        }
 
-        if let Some(nodes_raw) = kv.get(&nodes_key) {
-            if let Ok(nodes) = serde_json::from_str::<Vec<TreeNode>>(nodes_raw) {
+        if let Some(nodes_raw) = kv.get(&nodes_key)
+            && let Ok(nodes) = serde_json::from_str::<Vec<TreeNode>>(nodes_raw) {
                 let envs = kv
                     .get(&envs_key)
                     .and_then(|s| serde_json::from_str::<Vec<EnvConfig>>(s).ok())
@@ -463,7 +455,6 @@ pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'s
                 };
                 return Ok((vec![ws], "ws_imported".to_string(), label));
             }
-        }
     }
 
     Err("未在本机检测到 WePost v0.1 或原 Vela 的本地数据".to_string())

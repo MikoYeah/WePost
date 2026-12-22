@@ -38,19 +38,17 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
                     break;
                 }
                 raw_bytes.extend_from_slice(&tmp[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                if header_end.is_none()
+                    && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                         header_end = Some(pos + 4);
                         let hdr_str = String::from_utf8_lossy(&raw_bytes[..pos]);
                         for line in hdr_str.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length") {
                                     content_length = v.trim().parse::<usize>().ok();
                                 }
-                            }
                         }
                     }
-                }
                 if let Some(he) = header_end {
                     let target = content_length.unwrap_or(0);
                     if raw_bytes.len() >= he + target {

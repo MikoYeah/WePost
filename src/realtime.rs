@@ -250,11 +250,10 @@ pub fn connect_sse(
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        if let Some(b) = body {
-            if !b.is_empty() {
+        if let Some(b) = body
+            && !b.is_empty() {
                 req = req.body(b);
             }
-        }
 
         let resp = match req.send().await {
             Ok(r) => r,

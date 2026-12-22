@@ -8,8 +8,8 @@ pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = input[i + 2..].find("}}") {
+        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{'
+            && let Some(end_rel) = input[i + 2..].find("}}") {
                 let key = input[i + 2..i + 2 + end_rel].trim();
                 if let Some(val) = vars.get(key) {
                     out.push_str(val);
@@ -21,7 +21,6 @@ pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
                 i += 2 + end_rel + 2;
                 continue;
             }
-        }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -49,7 +48,7 @@ fn resolve_dynamic_var(key: &str) -> Option<String> {
         "$randomInt" => {
             let n = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| (d.subsec_nanos() % 10000) as u32)
+                .map(|d| d.subsec_nanos() % 10000)
                 .unwrap_or(42);
             Some(n.to_string())
         }
@@ -65,13 +64,11 @@ pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
     if content_type.contains("event-stream") || trimmed.starts_with("data:") {
         return format_sse_stream(trimmed);
     }
-    if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+    if (content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Ok(pretty) = serde_json::to_string_pretty(&val) {
                 return pretty;
             }
-        }
-    }
     raw.to_string()
 }
 
@@ -180,15 +177,14 @@ pub fn build_final_url(node: &TreeNode, vars: &HashMap<String, String>) -> Resul
         }
     }
 
-    if let Some(auth) = &node.auth {
-        if auth.auth_type == "apikey" && auth.api_key_in.as_deref() == Some("query") {
+    if let Some(auth) = &node.auth
+        && auth.auth_type == "apikey" && auth.api_key_in.as_deref() == Some("query") {
             let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("api_key"), vars);
             let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), vars);
             if !k.trim().is_empty() {
                 req_url.query_pairs_mut().append_pair(&k, &v);
             }
         }
-    }
 
     Ok(req_url.to_string())
 }
@@ -337,9 +333,9 @@ pub async fn execute_request_with_options(
         .headers
         .iter()
         .any(|h| h.enabled && h.key.eq_ignore_ascii_case("cookie"));
-    if !has_cookie_hdr && !cookies.is_empty() {
-        if let Ok(parsed_url) = reqwest::Url::parse(&url_with_params) {
-            if let Some(host) = parsed_url.host_str() {
+    if !has_cookie_hdr && !cookies.is_empty()
+        && let Ok(parsed_url) = reqwest::Url::parse(&url_with_params)
+            && let Some(host) = parsed_url.host_str() {
                 let req_path = parsed_url.path();
                 let matched: Vec<String> = cookies
                     .iter()
@@ -353,8 +349,6 @@ pub async fn execute_request_with_options(
                     req_builder = req_builder.header("Cookie", matched.join("; "));
                 }
             }
-        }
-    }
 
     let body_type = node.body_type_str();
     let mut request_body_bytes = 0usize;
@@ -463,10 +457,10 @@ pub async fn execute_request_with_options(
 
     let prepare_ms = total_start.elapsed().as_millis() as u64;
     let mut dns_ms: Option<u64> = None;
-    if proxy_mode != "manual" {
-        if let Ok(parsed) = reqwest::Url::parse(&url_with_params) {
-            if let Some(host) = parsed.host_str() {
-                if host.parse::<std::net::IpAddr>().is_err() {
+    if proxy_mode != "manual"
+        && let Ok(parsed) = reqwest::Url::parse(&url_with_params)
+            && let Some(host) = parsed.host_str()
+                && host.parse::<std::net::IpAddr>().is_err() {
                     let port = parsed.port_or_known_default().unwrap_or(80);
                     let dns_start = Instant::now();
                     if let Ok(Ok(_)) = tokio::time::timeout(
@@ -478,9 +472,6 @@ pub async fn execute_request_with_options(
                         dns_ms = Some(dns_start.elapsed().as_millis() as u64);
                     }
                 }
-            }
-        }
-    }
 
     let send_start = Instant::now();
     let mut resp = req_builder
@@ -602,12 +593,11 @@ pub fn decode_response_bytes(bytes: &[u8], content_type: &str) -> String {
             .next()
             .unwrap_or("")
             .trim();
-        if !charset.is_empty() && charset != "utf-8" && charset != "utf8" {
-            if let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) {
+        if !charset.is_empty() && charset != "utf-8" && charset != "utf8"
+            && let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) {
                 let (decoded, _, _) = enc.decode(bytes);
                 return decoded.into_owned();
             }
-        }
     }
     String::from_utf8_lossy(bytes).to_string()
 }

@@ -61,16 +61,14 @@ pub fn parse_wsdl_xml(xml: &str, source_url: &str) -> Result<ParsedWsdl, String>
                 service_name = n;
             }
         } else if tag.contains("address ") && tag.contains("location=") {
-            if let Some(loc) = extract_attr(tag, "location") {
-                if loc.starts_with("http://") || loc.starts_with("https://") {
+            if let Some(loc) = extract_attr(tag, "location")
+                && (loc.starts_with("http://") || loc.starts_with("https://")) {
                     endpoint_url = loc;
                 }
-            }
         } else if (tag.contains("<operation ") || tag.contains(":operation "))
             && !tag.contains("</")
-        {
-            if let Some(name) = extract_attr(tag, "name") {
-                if !name.is_empty() && !seen_ops.contains(&name) {
+            && let Some(name) = extract_attr(tag, "name")
+                && !name.is_empty() && !seen_ops.contains(&name) {
                     seen_ops.push(name.clone());
                     let soap_action = extract_attr(tag, "soapAction").unwrap_or_else(|| {
                         if target_ns.is_empty() {
@@ -81,8 +79,6 @@ pub fn parse_wsdl_xml(xml: &str, source_url: &str) -> Result<ParsedWsdl, String>
                     });
                     operations.push(WsdlOperation { name, soap_action });
                 }
-            }
-        }
     }
 
     if operations.is_empty() {

@@ -424,11 +424,10 @@ pub fn render_highlighted_line_with_cursor(
                 pts.push(s_hi - col);
             }
         }
-        if let Some(c) = cursor_col {
-            if c >= col && c <= tok_end {
+        if let Some(c) = cursor_col
+            && c >= col && c <= tok_end {
                 pts.push(c - col);
             }
-        }
         pts.sort_unstable();
         pts.dedup();
 
@@ -455,11 +454,10 @@ pub fn render_highlighted_line_with_cursor(
         col = tok_end;
     }
 
-    if let Some(c) = cursor_col {
-        if !caret_placed && c >= col {
+    if let Some(c) = cursor_col
+        && !caret_placed && c >= col {
             children.push(render_caret(theme.accent));
         }
-    }
 
     div()
         .min_w_0()
@@ -520,18 +518,16 @@ pub fn compute_json_fold_ranges(lines: &[String]) -> std::collections::HashMap<u
                 '"' => in_str = true,
                 '{' | '[' => stack.push((line_idx, ch)),
                 '}' => {
-                    if let Some((start, '{')) = stack.pop() {
-                        if line_idx > start {
+                    if let Some((start, '{')) = stack.pop()
+                        && line_idx > start {
                             ranges.insert(start, line_idx);
                         }
-                    }
                 }
                 ']' => {
-                    if let Some((start, '[')) = stack.pop() {
-                        if line_idx > start {
+                    if let Some((start, '[')) = stack.pop()
+                        && line_idx > start {
                             ranges.insert(start, line_idx);
                         }
-                    }
                 }
                 _ => {}
             }

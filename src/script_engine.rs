@@ -368,11 +368,10 @@ pub fn run_script(
     scope.push("duration", resp_time);
 
     let normalized = normalize_script_for_rhai(script);
-    if let Err(err) = engine.eval_with_scope::<Dynamic>(&mut scope, &normalized) {
-        if let Ok(mut st) = state.lock() {
+    if let Err(err) = engine.eval_with_scope::<Dynamic>(&mut scope, &normalized)
+        && let Ok(mut st) = state.lock() {
             st.logs.push(format!("❌ 脚本执行错误: {err}"));
         }
-    }
 
     if let Ok(st) = state.lock() {
         result = st.clone();

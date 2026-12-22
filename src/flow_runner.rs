@@ -130,8 +130,8 @@ pub async fn execute_flow(
             let mut extracted: Vec<(String, String)> = Vec::new();
 
             // Pre-request script
-            if let Some(pre) = node.pre_script.as_deref() {
-                if !pre.trim().is_empty() {
+            if let Some(pre) = node.pre_script.as_deref()
+                && !pre.trim().is_empty() {
                     let pre_res = run_script(pre, &live_env.vars, None);
                     for (k, v) in pre_res.env_updates {
                         match v {
@@ -146,7 +146,6 @@ pub async fn execute_flow(
                     }
                     apply_added_headers(&mut node.headers, &pre_res.added_headers);
                 }
-            }
 
             let exec = if node.method_str().eq_ignore_ascii_case("PLUGIN") {
                 execute_plugin_node(
@@ -175,8 +174,8 @@ pub async fn execute_flow(
                 Ok(resp) => {
                     let mut assertions_passed = 0usize;
                     let mut assertions_total = 0usize;
-                    if let Some(post) = node.post_script.as_deref() {
-                        if !post.trim().is_empty() {
+                    if let Some(post) = node.post_script.as_deref()
+                        && !post.trim().is_empty() {
                             let post_res = run_script(post, &live_env.vars, Some(&resp));
                             assertions_total = post_res.assertions.len();
                             assertions_passed =
@@ -193,7 +192,6 @@ pub async fn execute_flow(
                                 }
                             }
                         }
-                    }
                     let http_ok = (200..400).contains(&resp.status);
                     let passed = http_ok && assertions_passed == assertions_total;
                     results.push(FlowStepResult {

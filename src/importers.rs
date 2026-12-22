@@ -295,8 +295,8 @@ fn import_openapi(root: &Value) -> Result<Vec<TreeNode>, String> {
             let mut params = Vec::new();
             if let Some(parr) = op_val.get("parameters").and_then(|v| v.as_array()) {
                 for p in parr {
-                    if p.get("in").and_then(|v| v.as_str()) == Some("query") {
-                        if let Some(pname) = p.get("name").and_then(|v| v.as_str()) {
+                    if p.get("in").and_then(|v| v.as_str()) == Some("query")
+                        && let Some(pname) = p.get("name").and_then(|v| v.as_str()) {
                             params.push(KVItem {
                                 id: new_id(),
                                 key: pname.to_string(),
@@ -308,7 +308,6 @@ fn import_openapi(root: &Value) -> Result<Vec<TreeNode>, String> {
                                     .map(str::to_string),
                             });
                         }
-                    }
                 }
             }
 

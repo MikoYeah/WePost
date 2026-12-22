@@ -47,12 +47,11 @@ pub fn extract_route_path(raw_url: &str) -> String {
     }
 
     // Template prefix like `{{baseUrl}}/api/v1/users`
-    if no_q.starts_with("{{") {
-        if let Some(end) = no_q.find("}}") {
+    if no_q.starts_with("{{")
+        && let Some(end) = no_q.find("}}") {
             let rest = &no_q[end + 2..];
             return normalize_path(rest);
         }
-    }
 
     normalize_path(no_q)
 }

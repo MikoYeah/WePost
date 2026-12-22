@@ -3,7 +3,7 @@
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -52,7 +52,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     };
 
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0]).ok_or_else(|| "无效 Base64 字符".to_string())?;
         let b = val(chunk[1]).ok_or_else(|| "无效 Base64 字符".to_string())?;
         let c = if chunk[2] == b'=' {
@@ -157,19 +157,17 @@ pub fn strip_json_comments(input: &str) -> String {
 pub fn unescape_json_string(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if let Ok(serde_json::Value::String(inner)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner) {
-            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner)
+            && let Ok(pretty) = serde_json::to_string_pretty(&val) {
                 return Ok(pretty);
             }
-        }
         return Ok(inner);
     }
     let replaced = trimmed.replace("\\\"", "\"").replace("\\\\", "\\");
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&replaced) {
-        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&replaced)
+        && let Ok(pretty) = serde_json::to_string_pretty(&val) {
             return Ok(pretty);
         }
-    }
     Err("未检测到可反转义的 JSON 字符串".to_string())
 }
 

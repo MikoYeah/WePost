@@ -76,8 +76,8 @@ pub fn parse_proto_content(content: &str) -> Vec<GrpcMethodDef> {
                     }
                 }
             }
-        } else if let Some(msg) = &cur_message {
-            if !line.starts_with('}') && line.contains('=') && line.ends_with(';') {
+        } else if let Some(msg) = &cur_message
+            && !line.starts_with('}') && line.contains('=') && line.ends_with(';') {
                 let left = line.split('=').next().unwrap_or("").trim();
                 let tokens: Vec<&str> = left
                     .split_whitespace()
@@ -89,7 +89,6 @@ pub fn parse_proto_content(content: &str) -> Vec<GrpcMethodDef> {
                     messages.entry(msg.clone()).or_default().push((fname, ftype));
                 }
             }
-        }
 
         for ch in line.chars() {
             if ch == '{' {
@@ -196,8 +195,8 @@ pub fn reflect_grpc_services(raw_url: &str, plaintext: bool) -> Result<Vec<Strin
         if !use_tls {
             mcmd.arg("-plaintext");
         }
-        if let Ok(mout) = mcmd.arg(&target).arg("list").arg(svc).output() {
-            if mout.status.success() {
+        if let Ok(mout) = mcmd.arg(&target).arg("list").arg(svc).output()
+            && mout.status.success() {
                 for line in String::from_utf8_lossy(&mout.stdout).lines() {
                     let t = line.trim();
                     if !t.is_empty() {
@@ -210,7 +209,6 @@ pub fn reflect_grpc_services(raw_url: &str, plaintext: bool) -> Result<Vec<Strin
                     }
                 }
             }
-        }
     }
     if full_methods.is_empty() {
         Ok(services)

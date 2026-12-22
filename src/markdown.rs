@@ -32,8 +32,8 @@ fn parse_inline(line: &str) -> Vec<InlineSpan> {
 
     while i < bytes.len() {
         // Inline `code`
-        if bytes[i] == b'`' {
-            if let Some(end_rel) = line[i + 1..].find('`') {
+        if bytes[i] == b'`'
+            && let Some(end_rel) = line[i + 1..].find('`') {
                 if i > start {
                     spans.push(InlineSpan::Text(line[start..i].to_string()));
                 }
@@ -42,10 +42,9 @@ fn parse_inline(line: &str) -> Vec<InlineSpan> {
                 start = i;
                 continue;
             }
-        }
         // Inline **bold**
-        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            if let Some(end_rel) = line[i + 2..].find("**") {
+        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*'
+            && let Some(end_rel) = line[i + 2..].find("**") {
                 if i > start {
                     spans.push(InlineSpan::Text(line[start..i].to_string()));
                 }
@@ -54,7 +53,6 @@ fn parse_inline(line: &str) -> Vec<InlineSpan> {
                 start = i;
                 continue;
             }
-        }
         let ch = line[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
@@ -66,8 +64,8 @@ fn parse_inline(line: &str) -> Vec<InlineSpan> {
 
 fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement {
     let spans = parse_inline(line);
-    if spans.len() == 1 {
-        if let InlineSpan::Text(ref t) = spans[0] {
+    if spans.len() == 1
+        && let InlineSpan::Text(ref t) = spans[0] {
             return div()
                 .w_full()
                 .min_w_0()
@@ -77,7 +75,6 @@ fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement
                 .child(soft_break_long_code(t))
                 .into_any_element();
         }
-    }
 
     div()
         .w_full()

@@ -227,12 +227,11 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
             if n.is_request() {
                 out.push_str(&format!("{hashes} `[{}]` {}\n\n", n.method_str(), n.name));
                 out.push_str(&format!("- **URL**: `{}`\n\n", n.url_str()));
-                if let Some(docs) = &n.docs {
-                    if !docs.trim().is_empty() {
+                if let Some(docs) = &n.docs
+                    && !docs.trim().is_empty() {
                         out.push_str(docs.trim());
                         out.push_str("\n\n");
                     }
-                }
                 let active_params: Vec<_> = n
                     .params
                     .iter()
@@ -274,11 +273,10 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                         n.body_str().trim()
                     ));
                 }
-                if let Some(ex) = &n.saved_example {
-                    if !ex.trim().is_empty() {
+                if let Some(ex) = &n.saved_example
+                    && !ex.trim().is_empty() {
                         out.push_str(&format!("**响应示例**\n\n```json\n{}\n```\n\n", ex.trim()));
                     }
-                }
                 if !n.response_notes.is_empty() {
                     out.push_str("**响应字段说明**\n\n| 字段路径 | 说明 |\n| --- | --- |\n");
                     let mut keys: Vec<_> = n.response_notes.keys().collect();
@@ -358,16 +356,14 @@ pub fn import_workspace_git_dir(dir: &Path) -> Result<(String, Vec<TreeNode>), S
                     is_draft: None,
                 });
                 walk_dir(&path, Some(fid), false, nodes)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw) {
+            } else if path.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Ok(raw) = std::fs::read_to_string(&path)
+                    && let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw) {
                         node.id = new_id();
                         node.parent_id = parent_id.clone();
                         node.is_draft = None;
                         nodes.push(node);
                     }
-                }
-            }
         }
         Ok(())
     }

@@ -413,8 +413,8 @@ fn dir_has_jar(p: &Path) -> bool {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
     }
-    if p.is_dir() {
-        if let Ok(rd) = fs::read_dir(p) {
+    if p.is_dir()
+        && let Ok(rd) = fs::read_dir(p) {
             return rd.flatten().any(|e| {
                 e.path()
                     .extension()
@@ -422,7 +422,6 @@ fn dir_has_jar(p: &Path) -> bool {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
             });
         }
-    }
     false
 }
 
@@ -445,8 +444,8 @@ pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> V
     }
     // Walk from outermost ancestor down to request
     for item in chain.into_iter().rev() {
-        if let Some(payload) = &item.plugin_payload {
-            if let Some(arr) = payload.get("jarPaths").and_then(|v| v.as_array()) {
+        if let Some(payload) = &item.plugin_payload
+            && let Some(arr) = payload.get("jarPaths").and_then(|v| v.as_array()) {
                 for v in arr {
                     if let Some(s) = v.as_str() {
                         let t = s.trim().to_string();
@@ -467,7 +466,6 @@ pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> V
                     }
                 }
             }
-        }
     }
     jars
 }

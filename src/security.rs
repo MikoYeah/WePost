@@ -41,7 +41,7 @@ pub fn check_jwt_expiry(raw: &str) -> Option<JwtExpiryStatus> {
 
 fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     let mut s = input.replace('-', "+").replace('_', "/");
-    while s.len() % 4 != 0 {
+    while !s.len().is_multiple_of(4) {
         s.push('=');
     }
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
