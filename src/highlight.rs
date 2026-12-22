@@ -497,9 +497,68 @@ pub fn extract_json_key(line: &str) -> Option<&str> {
     }
 }
 
+/// Compute foldable `{ ... }` / `[ ... ]` line ranges for pretty-printed JSON.
+/// Returns a map `start_line_idx -> end_line_idx` for every multi-line block.
+pub fn compute_json_fold_ranges(lines: &[String]) -> std::collections::HashMap<usize, usize> {
+    let mut ranges = std::collections::HashMap::new();
+    let mut stack: Vec<(usize, char)> = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        let mut in_str = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' | '[' => stack.push((line_idx, ch)),
+                '}' => {
+                    if let Some((start, '{')) = stack.pop() {
+                        if line_idx > start {
+                            ranges.insert(start, line_idx);
+                        }
+                    }
+                }
+                ']' => {
+                    if let Some((start, '[')) = stack.pop() {
+                        if line_idx > start {
+                            ranges.insert(start, line_idx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_fold_ranges_match_multiline_blocks() {
+        let lines: Vec<String> = vec![
+            "{".into(),
+            "  \"a\": {".into(),
+            "    \"x\": 1".into(),
+            "  },".into(),
+            "  \"b\": [1, 2]".into(),
+            "}".into(),
+        ];
+        let ranges = compute_json_fold_ranges(&lines);
+        assert_eq!(ranges.get(&0), Some(&5));
+        assert_eq!(ranges.get(&1), Some(&3));
+        assert!(!ranges.contains_key(&4)); // single-line array not folded
+    }
 
     #[test]
     fn json_tokenizer_handles_utf8_and_types() {

@@ -4,6 +4,7 @@ mod codegen;
 mod curl_import;
 mod exporters;
 mod flow_runner;
+mod grpc_engine;
 mod highlight;
 mod http_engine;
 mod i18n;
@@ -37,8 +38,9 @@ use gpui::{
 };
 use gpui_platform::application;
 use highlight::{
-    detect_body_lang, extract_json_fields, extract_json_key, render_highlighted_line,
-    render_highlighted_line_with_cursor, word_bounds_at, x_to_char_col_sized,
+    compute_json_fold_ranges, detect_body_lang, extract_json_fields, extract_json_key,
+    render_highlighted_line, render_highlighted_line_with_cursor, word_bounds_at,
+    x_to_char_col_sized,
 };
 use http_engine::{
     build_curl_command, check_latest_release, execute_request, execute_request_with_options,
@@ -220,6 +222,7 @@ enum ActiveField {
     CookieDomain,
     CookieName,
     CookieValue,
+    GrpcMethod,
 }
 
 struct WePostApp {
@@ -332,6 +335,11 @@ struct WePostApp {
     realtime_sessions: HashMap<String, realtime::RealtimeSession>,
     ws_draft_msg: String,
     body_code_left_x: Arc<std::sync::Mutex<f32>>,
+    body_sel_anchor: Option<usize>,
+    body_sel_end: Option<usize>,
+    body_selecting: bool,
+    resp_folded_lines: HashSet<usize>,
+    grpc_discovered_methods: Vec<grpc_engine::GrpcMethodDef>,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -542,6 +550,11 @@ impl WePostApp {
             realtime_sessions: HashMap::new(),
             ws_draft_msg: String::new(),
             body_code_left_x: Arc::new(std::sync::Mutex::new(0.0)),
+            body_sel_anchor: None,
+            body_sel_end: None,
+            body_selecting: false,
+            resp_folded_lines: HashSet::new(),
+            grpc_discovered_methods: Vec::new(),
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -709,7 +722,48 @@ impl WePostApp {
         }
     }
 
+    fn body_selection_range(&self) -> Option<(usize, usize)> {
+        if self.active_field != ActiveField::Body {
+            return None;
+        }
+        let (a, b) = self.body_sel_anchor.zip(self.body_sel_end)?;
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    fn delete_body_selection_if_any(&mut self) -> bool {
+        let Some((s_char, e_char)) = self.body_selection_range() else {
+            return false;
+        };
+        self.push_undo_snapshot();
+        self.mutate_active_field(|s| {
+            let start_b = s
+                .char_indices()
+                .nth(s_char)
+                .map(|(i, _)| i)
+                .unwrap_or(s.len());
+            let end_b = s
+                .char_indices()
+                .nth(e_char)
+                .map(|(i, _)| i)
+                .unwrap_or(s.len());
+            if start_b < end_b {
+                s.drain(start_b..end_b);
+            }
+        });
+        self.cursor_pos = s_char;
+        self.body_sel_anchor = None;
+        self.body_sel_end = None;
+        true
+    }
+
     fn insert_at_cursor(&mut self, insert: &str) {
+        self.delete_body_selection_if_any();
         self.push_undo_snapshot();
         let pos = self.cursor_pos;
         let is_code_field = matches!(self.active_field, ActiveField::Body | ActiveField::GqlVars);
@@ -741,6 +795,9 @@ impl WePostApp {
     }
 
     fn backspace_at_cursor(&mut self) {
+        if self.delete_body_selection_if_any() {
+            return;
+        }
         if self.cursor_pos == 0 {
             return;
         }
@@ -2103,6 +2160,10 @@ impl WePostApp {
             self.start_realtime_session(node, cx);
             return;
         }
+        if raw_method == "GRPC" {
+            self.execute_grpc_node(node, cx);
+            return;
+        }
 
         // 1. Execute Pre-request script if present
         let mut pre_logs: Vec<String> = Vec::new();
@@ -2477,6 +2538,201 @@ impl WePostApp {
                     self.select_request(rid, cx);
                 }
                 self.show_toast(format!("已从 {kind} 导入 {req_count} 个接口"), cx);
+            }
+            Err(e) => self.show_toast(e, cx),
+        }
+    }
+
+    fn execute_grpc_node(&mut self, node: TreeNode, cx: &mut Context<Self>) {
+        let req_id = node.id.clone();
+        let vars = self
+            .active_env()
+            .map(|e| e.vars.clone())
+            .unwrap_or_default();
+        let raw_url = http_engine::resolve_template(node.url_str(), &vars);
+        let service_method = node
+            .plugin_payload
+            .as_ref()
+            .and_then(|m| m.get("grpc_method"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let proto_path = node
+            .plugin_payload
+            .as_ref()
+            .and_then(|m| m.get("grpc_proto_path"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let plaintext = node
+            .plugin_payload
+            .as_ref()
+            .and_then(|m| m.get("grpc_plaintext"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let headers: Vec<(String, String)> = node
+            .headers
+            .iter()
+            .filter(|h| h.enabled && !h.key.trim().is_empty())
+            .map(|h| {
+                (
+                    http_engine::resolve_template(&h.key, &vars),
+                    http_engine::resolve_template(&h.value, &vars),
+                )
+            })
+            .collect();
+        let body_json = http_engine::resolve_template(node.body_str(), &vars);
+        let rt = Arc::clone(&self.rt);
+        let req_name = node.name.clone();
+
+        self.responses.insert(req_id.clone(), ResponseState::Loading);
+        self.resp_folded_lines.clear();
+        cx.notify();
+
+        let req_id_bg = req_id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(grpc_engine::execute_grpc_request(
+                    raw_url.clone(),
+                    service_method,
+                    proto_path,
+                    plaintext,
+                    headers,
+                    body_json,
+                ))
+                .await
+                .unwrap_or_else(|e| Err(format!("gRPC 任务异常: {e}")));
+            let _ = this.update(cx, |app, cx| {
+                app.in_flight_tasks.remove(&req_id_bg);
+                match result {
+                    Ok(data) => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        app.data.history.insert(
+                            0,
+                            HistoryEntry {
+                                id: new_id(),
+                                timestamp_ms: ts,
+                                name: req_name.clone(),
+                                method: "GRPC".to_string(),
+                                url: data.final_url.clone(),
+                                status: data.status,
+                                status_text: data.status_text.clone(),
+                                duration_ms: data.duration_ms,
+                                size_bytes: data.size_bytes,
+                                req_id: Some(req_id_bg.clone()),
+                            },
+                        );
+                        app.data.history.truncate(200);
+                        app.responses
+                            .insert(req_id_bg.clone(), ResponseState::Success(data));
+                    }
+                    Err(err) => {
+                        app.responses
+                            .insert(req_id_bg.clone(), ResponseState::Error(err));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.in_flight_tasks.insert(req_id, task);
+    }
+
+    fn load_proto_file_for_active(&mut self, cx: &mut Context<Self>) {
+        let output = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"选择 .proto 接口定义文件\" of type {\"proto\", \"public.plain-text\"})",
+            ])
+            .output();
+        let path = match output {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            _ => return,
+        };
+        if path.is_empty() {
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let methods = grpc_engine::parse_proto_content(&content);
+                let count = methods.len();
+                if let Some(req) = self.active_request_mut() {
+                    let map = req.plugin_payload.get_or_insert_with(HashMap::new);
+                    map.insert(
+                        "grpc_proto_path".to_string(),
+                        serde_json::Value::String(path.clone()),
+                    );
+                    if let Some(first) = methods.first() {
+                        if map
+                            .get("grpc_method")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .is_empty()
+                        {
+                            map.insert(
+                                "grpc_method".to_string(),
+                                serde_json::Value::String(first.full_name.clone()),
+                            );
+                        }
+                        if req.body_str().trim().is_empty() {
+                            req.body = Some(first.sample_json.clone());
+                            req.body_type = Some("json".to_string());
+                        }
+                    }
+                }
+                self.grpc_discovered_methods = methods;
+                self.mark_active_dirty();
+                self.show_toast(format!("已解析 .proto，发现 {count} 个 RPC 方法"), cx);
+            }
+            Err(e) => self.show_toast(format!("读取 .proto 失败: {e}"), cx),
+        }
+    }
+
+    fn reflect_grpc_for_active(&mut self, cx: &mut Context<Self>) {
+        let Some(req) = self.active_request() else {
+            return;
+        };
+        let vars = self
+            .active_env()
+            .map(|e| e.vars.clone())
+            .unwrap_or_default();
+        let url = http_engine::resolve_template(req.url_str(), &vars);
+        let plaintext = req
+            .plugin_payload
+            .as_ref()
+            .and_then(|m| m.get("grpc_plaintext"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        match grpc_engine::reflect_grpc_services(&url, plaintext) {
+            Ok(list) => {
+                let count = list.len();
+                self.grpc_discovered_methods = list
+                    .into_iter()
+                    .map(|full| {
+                        let (svc, m) = full.split_once('/').unwrap_or((&full, ""));
+                        grpc_engine::GrpcMethodDef {
+                            service: svc.to_string(),
+                            method: m.to_string(),
+                            full_name: full,
+                            request_type: String::new(),
+                            response_type: String::new(),
+                            sample_json: "{\n  \n}".to_string(),
+                        }
+                    })
+                    .collect();
+                if let Some(first) = self.grpc_discovered_methods.first().cloned() {
+                    if let Some(req_mut) = self.active_request_mut() {
+                        let map = req_mut.plugin_payload.get_or_insert_with(HashMap::new);
+                        map.insert(
+                            "grpc_method".to_string(),
+                            serde_json::Value::String(first.full_name),
+                        );
+                    }
+                }
+                self.show_toast(format!("gRPC 反射成功，发现 {count} 个方法"), cx);
             }
             Err(e) => self.show_toast(e, cx),
         }
@@ -2931,6 +3187,14 @@ impl WePostApp {
             ActiveField::CookieDomain => Some(self.new_cookie_domain.clone()),
             ActiveField::CookieName => Some(self.new_cookie_name.clone()),
             ActiveField::CookieValue => Some(self.new_cookie_value.clone()),
+            ActiveField::GrpcMethod => Some(
+                self.active_request()
+                    .and_then(|r| r.plugin_payload.as_ref())
+                    .and_then(|m| m.get("grpc_method"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
         }
     }
 
@@ -3237,6 +3501,19 @@ impl WePostApp {
             ActiveField::CookieDomain => f(&mut self.new_cookie_domain),
             ActiveField::CookieName => f(&mut self.new_cookie_name),
             ActiveField::CookieValue => f(&mut self.new_cookie_value),
+            ActiveField::GrpcMethod => {
+                if let Some(req) = self.active_request_mut() {
+                    let map = req.plugin_payload.get_or_insert_with(HashMap::new);
+                    let mut cur = map
+                        .get("grpc_method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    f(&mut cur);
+                    map.insert("grpc_method".to_string(), serde_json::Value::String(cur));
+                    modified_req = true;
+                }
+            }
         }
         if modified_req {
             self.mark_active_dirty();
@@ -3501,7 +3778,25 @@ impl WePostApp {
             }
             return;
         }
+        if cmd && ks.key.eq_ignore_ascii_case("a") && self.active_field == ActiveField::Body {
+            if let Some(text) = self.current_field_text() {
+                let len = text.chars().count();
+                self.body_sel_anchor = Some(0);
+                self.body_sel_end = Some(len);
+                self.cursor_pos = len;
+                cx.notify();
+            }
+            return;
+        }
         if cmd && ks.key.eq_ignore_ascii_case("c") {
+            if let Some((s, e)) = self.body_selection_range() {
+                if let Some(text) = self.current_field_text() {
+                    let sub: String = text.chars().skip(s).take(e - s).collect();
+                    cx.write_to_clipboard(ClipboardItem::new_string(sub));
+                    self.show_toast("已复制选中内容", cx);
+                    return;
+                }
+            }
             if let Some(text) = self.current_field_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             } else {
@@ -3510,6 +3805,15 @@ impl WePostApp {
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("x") {
+            if let Some((s, e)) = self.body_selection_range() {
+                if let Some(text) = self.current_field_text() {
+                    let sub: String = text.chars().skip(s).take(e - s).collect();
+                    cx.write_to_clipboard(ClipboardItem::new_string(sub));
+                    self.delete_body_selection_if_any();
+                    cx.notify();
+                    return;
+                }
+            }
             if let Some(text) = self.current_field_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.push_undo_snapshot();
@@ -7652,6 +7956,22 @@ impl WePostApp {
                             } else {
                                 None
                             };
+                        let is_grpc = req.method_str().eq_ignore_ascii_case("GRPC");
+                        let grpc_method_val = req
+                            .plugin_payload
+                            .as_ref()
+                            .and_then(|m| m.get("grpc_method"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let grpc_plaintext = req
+                            .plugin_payload
+                            .as_ref()
+                            .and_then(|m| m.get("grpc_plaintext"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let grpc_m_focused = self.active_field == ActiveField::GrpcMethod;
+                        let body_sel = self.body_selection_range();
                         let probe_arc = Arc::clone(&self.body_code_left_x);
                         div()
                             .flex_1()
@@ -7659,6 +7979,233 @@ impl WePostApp {
                             .min_h_0()
                             .flex()
                             .flex_col()
+                            .when(is_grpc, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .bg(theme.bg_window)
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("grpc-method-input")
+                                                        .flex_1()
+                                                        .h(px(28.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.bg_input)
+                                                        .border_1()
+                                                        .border_color(if grpc_m_focused {
+                                                            theme.border_focus
+                                                        } else {
+                                                            theme.border_subtle
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_text()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(11.5))
+                                                        .text_color(
+                                                            if grpc_method_val.is_empty()
+                                                                && !grpc_m_focused
+                                                            {
+                                                                theme.text_muted
+                                                            } else {
+                                                                theme.text_primary
+                                                            },
+                                                        )
+                                                        .child(
+                                                            if grpc_method_val.is_empty()
+                                                                && !grpc_m_focused
+                                                            {
+                                                                "服务/方法 (如 pkg.UserService/GetUser)"
+                                                                    .to_string()
+                                                            } else {
+                                                                self.render_with_caret(
+                                                                    &grpc_method_val,
+                                                                    grpc_m_focused,
+                                                                )
+                                                            },
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.set_active_field(
+                                                                    ActiveField::GrpcMethod,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-grpc-proto")
+                                                        .h(px(28.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.bg_subtle)
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_primary)
+                                                        .child("加载 .proto")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.load_proto_file_for_active(cx);
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-grpc-reflect")
+                                                        .h(px(28.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.accent_soft)
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .child("反射探测")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.reflect_grpc_for_active(cx);
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-grpc-tls")
+                                                        .h(px(28.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.bg_subtle)
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.0))
+                                                        .text_color(if grpc_plaintext {
+                                                            theme.text_secondary
+                                                        } else {
+                                                            theme.status_ok
+                                                        })
+                                                        .child(if grpc_plaintext {
+                                                            "明文 h2c"
+                                                        } else {
+                                                            "TLS"
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(r) =
+                                                                    this.active_request_mut()
+                                                                {
+                                                                    let map = r
+                                                                        .plugin_payload
+                                                                        .get_or_insert_with(
+                                                                            HashMap::new,
+                                                                        );
+                                                                    let cur = map
+                                                                        .get("grpc_plaintext")
+                                                                        .and_then(|v| v.as_bool())
+                                                                        .unwrap_or(true);
+                                                                    map.insert(
+                                                                        "grpc_plaintext"
+                                                                            .to_string(),
+                                                                        serde_json::Value::Bool(
+                                                                            !cur,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                this.mark_active_dirty();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                ),
+                                        )
+                                        .when(!self.grpc_discovered_methods.is_empty(), |d2| {
+                                            d2.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap(px(5.0))
+                                                    .children(
+                                                        self.grpc_discovered_methods
+                                                            .iter()
+                                                            .take(12)
+                                                            .enumerate()
+                                                            .map(|(mi, mdef)| {
+                                                                let fn_c = mdef.full_name.clone();
+                                                                let samp_c =
+                                                                    mdef.sample_json.clone();
+                                                                let is_cur =
+                                                                    grpc_method_val == fn_c;
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "grpc-m-{mi}"
+                                                                    )))
+                                                                    .px(px(7.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(if is_cur {
+                                                                        theme.accent_soft
+                                                                    } else {
+                                                                        theme.bg_subtle
+                                                                    })
+                                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                                    .cursor_pointer()
+                                                                    .font_family("Menlo")
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(if is_cur {
+                                                                        theme.accent
+                                                                    } else {
+                                                                        theme.text_secondary
+                                                                    })
+                                                                    .child(mdef.full_name.clone())
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if let Some(r) = this.active_request_mut() {
+                                                                                let map = r.plugin_payload.get_or_insert_with(HashMap::new);
+                                                                                map.insert("grpc_method".to_string(), serde_json::Value::String(fn_c.clone()));
+                                                                                if r.body_str().trim().is_empty() {
+                                                                                    r.body = Some(samp_c.clone());
+                                                                                    r.body_type = Some("json".to_string());
+                                                                                }
+                                                                            }
+                                                                            this.mark_active_dirty();
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                            }),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("req-body-editor")
@@ -7760,6 +8307,20 @@ impl WePostApp {
                                                     None
                                                 };
                                                 let line_for_click = line.clone();
+                                                let line_for_move = line.clone();
+                                                let sel_cols = body_sel.and_then(|(s, e)| {
+                                                    if e <= start_c || s > end_c {
+                                                        None
+                                                    } else {
+                                                        let sc = s.saturating_sub(start_c).min(line_len);
+                                                        let ec = e.saturating_sub(start_c).min(line_len);
+                                                        if sc < ec {
+                                                            Some((sc, ec))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                });
                                                 div()
                                                     .id(SharedString::from(format!("bline-{i}")))
                                                     .w_full()
@@ -7790,11 +8351,46 @@ impl WePostApp {
                                                                     rel_x,
                                                                     code_fs,
                                                                 );
-                                                                this.cursor_pos = start_c + col;
+                                                                let pos = start_c + col;
+                                                                this.cursor_pos = pos;
+                                                                this.body_sel_anchor = Some(pos);
+                                                                this.body_sel_end = Some(pos);
+                                                                this.body_selecting = true;
                                                                 cx.notify();
                                                             },
                                                         ),
                                                     )
+                                                    .on_mouse_move(cx.listener(
+                                                        move |this,
+                                                              ev: &MouseMoveEvent,
+                                                              _,
+                                                              cx| {
+                                                            if !this.body_selecting
+                                                                || ev.pressed_button
+                                                                    != Some(MouseButton::Left)
+                                                            {
+                                                                return;
+                                                            }
+                                                            let mx: f32 = ev.position.x.into();
+                                                            let left_x = this
+                                                                .body_code_left_x
+                                                                .lock()
+                                                                .map(|g| *g)
+                                                                .unwrap_or(0.0);
+                                                            let rel_x = (mx - left_x).max(0.0);
+                                                            let col = x_to_char_col_sized(
+                                                                &line_for_move,
+                                                                rel_x,
+                                                                code_fs,
+                                                            );
+                                                            let pos = start_c + col;
+                                                            if this.body_sel_end != Some(pos) {
+                                                                this.body_sel_end = Some(pos);
+                                                                this.cursor_pos = pos;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
                                                     .child(
                                                         div()
                                                             .w(px(gutter_w))
@@ -7817,7 +8413,7 @@ impl WePostApp {
                                                                     theme,
                                                                     "",
                                                                     caret_col,
-                                                                    None,
+                                                                    sel_cols,
                                                                     true,
                                                                 ),
                                                             ),
@@ -9460,7 +10056,29 @@ impl WePostApp {
                                             .inset_0(),
                                         )
                                         .child(if wrap_on && line_count <= 2000 {
-                                            // Adaptive-height scrollable view when word-wrap is enabled (prevents wrapped lines from overlapping adjacent rows)
+                                            // Adaptive-height scrollable view when word-wrap is enabled + JSON code folding
+                                            let fold_ranges = if lang_copy == "json" {
+                                                compute_json_fold_ranges(&lines_for_vlist)
+                                            } else {
+                                                HashMap::new()
+                                            };
+                                            let folded_set = self.resp_folded_lines.clone();
+                                            let mut visible_rows: Vec<usize> = Vec::with_capacity(line_count.max(1));
+                                            let mut skip_until: Option<usize> = None;
+                                            for idx in 0..line_count.max(1) {
+                                                if let Some(end_idx) = skip_until {
+                                                    if idx <= end_idx {
+                                                        continue;
+                                                    }
+                                                    skip_until = None;
+                                                }
+                                                visible_rows.push(idx);
+                                                if folded_set.contains(&idx) {
+                                                    if let Some(&end_idx) = fold_ranges.get(&idx) {
+                                                        skip_until = Some(end_idx);
+                                                    }
+                                                }
+                                            }
                                             div()
                                                 .id("resp-body-wrap-scroll")
                                                 .flex_1()
@@ -9469,7 +10087,11 @@ impl WePostApp {
                                                 .overflow_y_scroll()
                                                 .flex()
                                                 .flex_col()
-                                                .children((0..line_count.max(1)).map(move |i| {
+                                                .children(visible_rows.into_iter().map(move |i| {
+                                                    let fold_end = fold_ranges.get(&i).copied();
+                                                    let is_folded = fold_end.is_some() && folded_set.contains(&i);
+                                                    let ent_fold = view_entity.clone();
+                                                    let ent_fold2 = view_entity.clone();
                                                     let line = lines_for_vlist
                                                         .get(i)
                                                         .map(String::as_str)
@@ -9634,16 +10256,52 @@ impl WePostApp {
                                                         })
                                                         .child(
                                                             div()
-                                                                .w(px(gutter_w))
+                                                                .w(px(gutter_w + 12.0))
                                                                 .flex_shrink_0()
-                                                                .text_right()
-                                                                .text_size(px((code_fs * 0.85).max(10.0)))
-                                                                .text_color(if is_caret_line {
-                                                                    theme_copy.accent
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_end()
+                                                                .gap(px(2.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_right()
+                                                                        .text_size(px((code_fs * 0.85).max(10.0)))
+                                                                        .text_color(if is_caret_line {
+                                                                            theme_copy.accent
+                                                                        } else {
+                                                                            theme_copy.text_muted
+                                                                        })
+                                                                        .child(format!("{}", i + 1)),
+                                                                )
+                                                                .child(if fold_end.is_some() {
+                                                                    div()
+                                                                        .id(SharedString::from(format!("rfold-{i}")))
+                                                                        .w(px(12.0))
+                                                                        .flex_shrink_0()
+                                                                        .cursor_pointer()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(if is_folded {
+                                                                            theme_copy.accent
+                                                                        } else {
+                                                                            theme_copy.text_muted
+                                                                        })
+                                                                        .child(if is_folded { "▸" } else { "▾" })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            move |_, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                ent_fold.update(cx, |app, cx| {
+                                                                                    if !app.resp_folded_lines.remove(&i) {
+                                                                                        app.resp_folded_lines.insert(i);
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                });
+                                                                            },
+                                                                        )
+                                                                        .into_any_element()
                                                                 } else {
-                                                                    theme_copy.text_muted
-                                                                })
-                                                                .child(format!("{}", i + 1)),
+                                                                    div().w(px(12.0)).flex_shrink_0().into_any_element()
+                                                                }),
                                                         )
                                                         .child(
                                                             div()
@@ -9662,6 +10320,33 @@ impl WePostApp {
                                                                         sel_cols,
                                                                         true,
                                                                     ),
+                                                                )
+                                                                .when_some(
+                                                                    if is_folded { fold_end.map(|e| e.saturating_sub(i)) } else { None },
+                                                                    |d, hidden_n| {
+                                                                        d.child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!("rfold-pill-{i}")))
+                                                                                .ml(px(6.0))
+                                                                                .px(px(6.0))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(theme_copy.bg_subtle)
+                                                                                .cursor_pointer()
+                                                                                .text_size(px((code_fs * 0.85).max(10.0)))
+                                                                                .text_color(theme_copy.accent)
+                                                                                .child(format!("… {hidden_n} 行"))
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    move |_, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        ent_fold2.update(cx, |app, cx| {
+                                                                                            app.resp_folded_lines.remove(&i);
+                                                                                            cx.notify();
+                                                                                        });
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                    },
                                                                 )
                                                                 .when_some(note_text, |d, note| {
                                                                     d.child(
@@ -19109,6 +19794,9 @@ impl Render for WePostApp {
                     }
                     if this.resp_selecting {
                         this.resp_selecting = false;
+                    }
+                    if this.body_selecting {
+                        this.body_selecting = false;
                     }
                 }),
             )
