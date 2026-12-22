@@ -88,6 +88,7 @@ pub fn eval_jsonpath_pretty(root: &Value, expr: &str) -> String {
 }
 
 /// Extract a scalar string representation for variable extraction / assertions.
+#[allow(dead_code)]
 pub fn eval_jsonpath_scalar(root: &Value, expr: &str) -> Option<String> {
     let hits = eval_jsonpath(root, expr);
     let first = hits.first()?;

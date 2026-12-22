@@ -22,6 +22,7 @@ mod motion;
 mod plugins;
 mod realtime;
 mod script_engine;
+mod security;
 mod storage;
 mod theme;
 mod toolbox;
@@ -228,6 +229,7 @@ enum ActiveField {
     CookieValue,
     GrpcMethod,
     RespJsonPath,
+    SaveRenameFolder,
 }
 
 struct WePostApp {
@@ -314,6 +316,9 @@ struct WePostApp {
     save_folder_search: String,
     save_new_folder_open: bool,
     save_new_folder_name: String,
+    save_rename_folder_id: Option<String>,
+    save_rename_folder_name: String,
+    closed_tabs: Vec<String>,
     pending_delete_id: Option<String>,
     power_modal_open: bool,
     power_tab: PowerTab,
@@ -533,6 +538,9 @@ impl WePostApp {
             save_folder_search: String::new(),
             save_new_folder_open: false,
             save_new_folder_name: String::new(),
+            save_rename_folder_id: None,
+            save_rename_folder_name: String::new(),
+            closed_tabs: Vec::new(),
             pending_delete_id: None,
             power_modal_open: false,
             power_tab: PowerTab::Bench,
@@ -1784,7 +1792,45 @@ impl WePostApp {
                 ws.nodes.retain(|n| n.id != id);
             }
             self.dirty_ids.remove(id);
+        } else {
+            self.closed_tabs.retain(|t| t != id);
+            self.closed_tabs.push(id.to_string());
+            if self.closed_tabs.len() > 30 {
+                self.closed_tabs.remove(0);
+            }
         }
+        cx.notify();
+    }
+
+    fn reopen_last_closed_tab(&mut self, cx: &mut Context<Self>) {
+        while let Some(id) = self.closed_tabs.pop() {
+            let exists = self
+                .active_workspace()
+                .is_some_and(|ws| ws.nodes.iter().any(|n| n.id == id && n.is_request()));
+            if exists {
+                self.select_request(id, cx);
+                self.show_toast("已恢复刚关闭的标签页", cx);
+                return;
+            }
+        }
+        self.show_toast("没有可恢复的已关闭标签页", cx);
+    }
+
+    fn commit_save_folder_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(fid) = self.save_rename_folder_id.take() else {
+            return;
+        };
+        let new_name = self.save_rename_folder_name.trim().to_string();
+        if !new_name.is_empty() {
+            if let Some(ws) = self.active_workspace_mut() {
+                if let Some(node) = ws.nodes.iter_mut().find(|n| n.id == fid) {
+                    node.name = new_name;
+                }
+            }
+            self.persist();
+        }
+        self.save_rename_folder_name.clear();
+        self.set_active_field(ActiveField::SaveReqName);
         cx.notify();
     }
 
@@ -3202,6 +3248,7 @@ impl WePostApp {
                     .to_string(),
             ),
             ActiveField::RespJsonPath => Some(self.resp_jsonpath.clone()),
+            ActiveField::SaveRenameFolder => Some(self.save_rename_folder_name.clone()),
         }
     }
 
@@ -3522,6 +3569,7 @@ impl WePostApp {
                 }
             }
             ActiveField::RespJsonPath => f(&mut self.resp_jsonpath),
+            ActiveField::SaveRenameFolder => f(&mut self.save_rename_folder_name),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -3591,6 +3639,10 @@ impl WePostApp {
                 self.active_field = ActiveField::None;
             }
             cx.notify();
+            return;
+        }
+        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
+            self.reopen_last_closed_tab(cx);
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("t") {
@@ -4179,6 +4231,8 @@ impl WePostApp {
                     self.confirm_save_modal(cx);
                 } else if self.active_field == ActiveField::SaveNewFolderName {
                     self.create_folder_in_save_modal(cx);
+                } else if self.active_field == ActiveField::SaveRenameFolder {
+                    self.commit_save_folder_rename(cx);
                 } else if self.active_field == ActiveField::CmdPalette {
                     self.execute_top_palette_match(cx);
                 } else if self.active_field == ActiveField::Url {
@@ -6624,15 +6678,44 @@ impl WePostApp {
                     })),
             )
             .child(match cur_type {
-                "bearer" => render_input(
-                    "auth-token",
-                    "Bearer Token（支持 {{token}} 变量）",
-                    auth.token.unwrap_or_default(),
-                    "{{token}}",
-                    ActiveField::AuthToken,
-                    cx,
-                )
-                .into_any_element(),
+                "bearer" => {
+                    let tok_val = auth.token.unwrap_or_default();
+                    let jwt_status = security::check_jwt_expiry(&tok_val);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(render_input(
+                            "auth-token",
+                            "Bearer Token（支持 {{token}} 变量）",
+                            tok_val,
+                            "{{token}}",
+                            ActiveField::AuthToken,
+                            cx,
+                        ))
+                        .when_some(jwt_status, |d, st| {
+                            let (txt, col) = match st {
+                                security::JwtExpiryStatus::ValidMinutes(m) => {
+                                    (format!("JWT 有效 · 剩余约 {m} 分钟"), theme.status_ok)
+                                }
+                                security::JwtExpiryStatus::ExpiredMinutes(m) => {
+                                    (format!("⚠️ JWT 已过期 {m} 分钟，请刷新 Token"), theme.status_err)
+                                }
+                            };
+                            d.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_subtle)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(col)
+                                    .child(txt),
+                            )
+                        })
+                        .into_any_element()
+                }
                 "basic" => div()
                     .flex()
                     .flex_col()
@@ -15373,6 +15456,50 @@ impl WePostApp {
                         )
                         .child(
                             div()
+                                .id("btn-secret-scan")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent)
+                                .child("敏感信息安全体检")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(ws) = this.active_workspace() {
+                                            let hits = security::scan_workspace_secrets(ws);
+                                            if hits.is_empty() {
+                                                this.show_toast(
+                                                    "安全体检通过：未发现硬编码 Token / 密码 / API Key",
+                                                    cx,
+                                                );
+                                            } else {
+                                                let first = &hits[0];
+                                                this.show_toast(
+                                                    format!(
+                                                        "⚠️ 发现 {} 处敏感信息（如「{}」的 {}），建议改用 {{{{变量}}}}",
+                                                        hits.len(),
+                                                        first.req_name,
+                                                        first.kind
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
                                 .id("btn-open-trash")
                                 .h(px(30.0))
                                 .px(px(12.0))
@@ -17077,50 +17204,136 @@ impl WePostApp {
                                             .children(visible_dirs.into_iter().map(
                                                 |(fid, fname)| {
                                                     let fid_c = fid.clone();
+                                                    let fid_ren = fid.clone();
+                                                    let fid_rc = fid.clone();
+                                                    let fname_ren = fname.clone();
+                                                    let fname_rc = fname.clone();
+                                                    let is_renaming =
+                                                        self.save_rename_folder_id.as_deref()
+                                                            == Some(fid.as_str());
+                                                    let ren_focused = self.active_field
+                                                        == ActiveField::SaveRenameFolder;
                                                     div()
                                                         .id(SharedString::from(format!(
                                                             "sdir-{fid}"
                                                         )))
-                                                        .h(px(32.0))
+                                                        .h(px(36.0))
                                                         .px(px(10.0))
-                                                        .rounded(px(6.0))
+                                                        .rounded(px(7.0))
                                                         .hover(|s| s.bg(theme.bg_hover))
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
+                                                        .gap(px(6.0))
                                                         .cursor_pointer()
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap(px(8.0))
+                                                                .flex_1()
                                                                 .min_w_0()
                                                                 .child(icon_svg(
                                                                     "icons/folder.svg",
-                                                                    px(13.5),
+                                                                    px(14.5),
                                                                     theme.text_muted,
                                                                 ))
-                                                                .child(
+                                                                .child(if is_renaming {
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .h(px(26.0))
+                                                                        .px(px(6.0))
+                                                                        .rounded(px(5.0))
+                                                                        .bg(theme.bg_input)
+                                                                        .border_1()
+                                                                        .border_color(theme.border_focus)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_size(px(13.0))
+                                                                        .text_color(theme.text_primary)
+                                                                        .child(self.render_with_caret(
+                                                                            &self.save_rename_folder_name,
+                                                                            ren_focused,
+                                                                        ))
+                                                                        .into_any_element()
+                                                                } else {
                                                                     div()
                                                                         .min_w_0()
-                                                                        .text_size(px(12.5))
+                                                                        .text_size(px(13.0))
                                                                         .text_color(
                                                                             theme.text_primary,
                                                                         )
                                                                         .whitespace_nowrap()
                                                                         .truncate()
-                                                                        .child(fname),
-                                                                ),
+                                                                        .child(fname)
+                                                                        .into_any_element()
+                                                                }),
                                                         )
-                                                        .child(icon_svg(
-                                                            "icons/chevron-right.svg",
-                                                            px(12.0),
-                                                            theme.text_muted,
-                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!("sdir-ren-{fid}"),
+                                                                        ))
+                                                                        .w(px(22.0))
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(4.0))
+                                                                        .hover(|s| {
+                                                                            s.bg(theme.bg_subtle)
+                                                                        })
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .child(icon_svg(
+                                                                            "icons/edit.svg",
+                                                                            px(11.5),
+                                                                            theme.text_muted,
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.save_rename_folder_id = Some(fid_ren.clone());
+                                                                                    this.save_rename_folder_name = fname_ren.clone();
+                                                                                    this.set_active_field(ActiveField::SaveRenameFolder);
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                .child(icon_svg(
+                                                                    "icons/chevron-right.svg",
+                                                                    px(12.5),
+                                                                    theme.text_muted,
+                                                                )),
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.save_rename_folder_id =
+                                                                    Some(fid_rc.clone());
+                                                                this.save_rename_folder_name =
+                                                                    fname_rc.clone();
+                                                                this.set_active_field(
+                                                                    ActiveField::SaveRenameFolder,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        )
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(move |this, _, _, cx| {
                                                                 cx.stop_propagation();
+                                                                if this.save_rename_folder_id.is_some()
+                                                                {
+                                                                    return;
+                                                                }
                                                                 this.save_target_parent =
                                                                     Some(fid_c.clone());
                                                                 this.save_folder_search.clear();
@@ -21711,7 +21924,14 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
-        cx.set_menus(vec![Menu::new("WePost").items(vec![MenuItem::separator()])]);
+        cx.set_menus(vec![
+            Menu::new("WePost").items(vec![
+                MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+                MenuItem::separator(),
+            ]),
+            Menu::new("Edit").items(vec![MenuItem::separator()]),
+            Menu::new("Window").items(vec![MenuItem::separator()]),
+        ]);
         open_main_window(cx);
     });
 }

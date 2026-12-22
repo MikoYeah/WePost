@@ -5,10 +5,14 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct GrpcMethodDef {
+    #[allow(dead_code)]
     pub service: String,
+    #[allow(dead_code)]
     pub method: String,
     pub full_name: String, // e.g. "pkg.UserService/GetUser"
+    #[allow(dead_code)]
     pub request_type: String,
+    #[allow(dead_code)]
     pub response_type: String,
     pub sample_json: String,
 }
