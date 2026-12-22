@@ -178,6 +178,7 @@ enum ActiveField {
     FindQuery,
     ReplaceQuery,
     FieldNoteText,
+    FieldNoteInline(String),
 }
 
 struct WePostApp {
@@ -219,6 +220,7 @@ struct WePostApp {
     tab_ctx_menu: Option<(String, Pixels, Pixels)>,
     tabbar_scroll: ScrollHandle,
     field_note_modal: Option<(String, String, bool)>,
+    field_note_share_ws: bool,
     cmd_palette_open: bool,
     cmd_query: String,
     cmd_selected_idx: usize,
@@ -397,6 +399,7 @@ impl WePostApp {
             tab_ctx_menu: None,
             tabbar_scroll: ScrollHandle::new(),
             field_note_modal: None,
+            field_note_share_ws: false,
             cmd_palette_open: false,
             cmd_query: String::new(),
             cmd_selected_idx: 0,
@@ -1915,6 +1918,15 @@ impl WePostApp {
                 .field_note_modal
                 .as_ref()
                 .map(|(_, text, _)| text.clone()),
+            ActiveField::FieldNoteInline(k) => Some(
+                self.active_request()
+                    .and_then(|r| r.response_notes.get(k).cloned())
+                    .or_else(|| {
+                        self.active_workspace()
+                            .and_then(|w| w.shared_field_notes.get(k).cloned())
+                    })
+                    .unwrap_or_default(),
+            ),
         }
     }
 
@@ -2135,6 +2147,35 @@ impl WePostApp {
                 if let Some((_, text, _)) = &mut self.field_note_modal {
                     f(text);
                 }
+            }
+            ActiveField::FieldNoteInline(k) => {
+                let mut cur = self
+                    .active_request()
+                    .and_then(|r| r.response_notes.get(&k).cloned())
+                    .or_else(|| {
+                        self.active_workspace()
+                            .and_then(|w| w.shared_field_notes.get(&k).cloned())
+                    })
+                    .unwrap_or_default();
+                f(&mut cur);
+                let share = self.field_note_share_ws;
+                if let Some(req) = self.active_request_mut() {
+                    if cur.is_empty() {
+                        req.response_notes.remove(&k);
+                    } else {
+                        req.response_notes.insert(k.clone(), cur.clone());
+                    }
+                }
+                if share {
+                    if let Some(ws) = self.active_workspace_mut() {
+                        if cur.is_empty() {
+                            ws.shared_field_notes.remove(&k);
+                        } else {
+                            ws.shared_field_notes.insert(k, cur);
+                        }
+                    }
+                }
+                modified_req = true;
             }
         }
         if modified_req {
@@ -2558,6 +2599,9 @@ impl WePostApp {
             "enter" => {
                 if self.active_field == ActiveField::FieldNoteText {
                     self.commit_field_note_modal(cx);
+                } else if matches!(self.active_field, ActiveField::FieldNoteInline(_)) {
+                    self.active_field = ActiveField::None;
+                    self.persist();
                 } else if self.active_field == ActiveField::WsdlUrl {
                     self.start_wsdl_import(cx);
                 } else if self.active_field == ActiveField::SaveReqName {
@@ -7687,10 +7731,67 @@ impl WePostApp {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_secondary)
-                            .child(format!("字段注释表 ({} 个字段)", fields.len())),
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("字段注释表 ({} 个字段)", fields.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-toggle-share-ws-notes")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.field_note_share_ws = !this.field_note_share_ws;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(13.0))
+                                            .h(px(13.0))
+                                            .rounded(px(3.5))
+                                            .border_1()
+                                            .border_color(if self.field_note_share_ws {
+                                                theme.accent
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .bg(if self.field_note_share_ws {
+                                                theme.accent
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(self.field_note_share_ws, |d| {
+                                                d.child(icon_svg(
+                                                    "icons/check.svg",
+                                                    px(9.0),
+                                                    theme.accent_fg,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child("同步到工作区共享字典"),
+                                    ),
+                            ),
                     )
                     .child(if fields.is_empty() {
                         div()
@@ -7735,8 +7836,9 @@ impl WePostApp {
                                     let shared_note = ws_notes.get(&fname).cloned();
                                     let is_shared_only =
                                         req_note.is_none() && shared_note.is_some();
-                                    let display_note = req_note.or(shared_note);
-                                    let key_click = fname.clone();
+                                    let display_note = req_note.or(shared_note).unwrap_or_default();
+                                    let field_id = ActiveField::FieldNoteInline(fname.clone());
+                                    let focused = self.active_field == field_id;
                                     let row_bg = if idx % 2 == 1 {
                                         theme.bg_window
                                     } else {
@@ -7744,25 +7846,16 @@ impl WePostApp {
                                     };
                                     div()
                                         .id(SharedString::from(format!("fn-row-{idx}")))
-                                        .min_h(px(30.0))
+                                        .min_h(px(32.0))
                                         .px(px(10.0))
-                                        .py(px(4.0))
+                                        .py(px(3.0))
                                         .bg(row_bg)
                                         .border_b_1()
                                         .border_color(theme.border_hairline)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(10.0))
                                         .text_size(px(11.5))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_field_note_modal(key_click.clone(), cx);
-                                            }),
-                                        )
                                         .child(
                                             div()
                                                 .w(px(118.0))
@@ -7796,29 +7889,70 @@ impl WePostApp {
                                         )
                                         .child(
                                             div()
+                                                .id(SharedString::from(format!("fn-cell-{idx}")))
                                                 .flex_1()
                                                 .min_w_0()
+                                                .h(px(24.0))
+                                                .px(px(6.0))
+                                                .rounded(px(4.5))
+                                                .bg(if focused {
+                                                    theme.bg_input
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .border_1()
+                                                .border_color(if focused {
+                                                    theme.border_focus
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| {
+                                                    if focused {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme.bg_hover)
+                                                    }
+                                                })
+                                                .cursor_text()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(5.0))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(field_id.clone());
+                                                        cx.notify();
+                                                    }),
+                                                )
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_color(if display_note.is_some() {
-                                                            theme.text_primary
-                                                        } else {
-                                                            theme.text_muted
-                                                        })
+                                                        .text_color(
+                                                            if !display_note.is_empty() || focused {
+                                                                theme.text_primary
+                                                            } else {
+                                                                theme.text_muted
+                                                            },
+                                                        )
                                                         .whitespace_nowrap()
                                                         .truncate()
-                                                        .child(display_note.unwrap_or_else(|| {
-                                                            "点击填写字段说明...".to_string()
-                                                        })),
+                                                        .child(
+                                                            if display_note.is_empty() && !focused {
+                                                                "点击直接填写备注...".to_string()
+                                                            } else {
+                                                                format!(
+                                                                    "{display_note}{}",
+                                                                    if focused { "|" } else { "" }
+                                                                )
+                                                            },
+                                                        ),
                                                 )
-                                                .when(is_shared_only, |d| {
+                                                .when(is_shared_only && !focused, |d| {
                                                     d.child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .px(px(4.0))
                                                             .py(px(0.5))
                                                             .rounded(px(3.0))
@@ -13896,7 +14030,12 @@ impl Render for WePostApp {
                 cx.listener(|this, _, _, cx| {
                     let mut changed = false;
                     if this.active_field != ActiveField::None {
+                        let was_inline_note =
+                            matches!(this.active_field, ActiveField::FieldNoteInline(_));
                         this.active_field = ActiveField::None;
+                        if was_inline_note {
+                            this.persist();
+                        }
                         changed = true;
                     }
                     if this.popup_menu != PopupMenu::None {
