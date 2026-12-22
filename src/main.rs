@@ -197,6 +197,8 @@ enum ActiveField {
     PostScript,
     ToolboxInput,
     SaveReqName,
+    SaveFolderSearch,
+    SaveNewFolderName,
     FormKey(usize),
     FormVal(usize),
     WsdlUrl,
@@ -289,6 +291,9 @@ struct WePostApp {
     save_modal_open: bool,
     save_req_name: String,
     save_target_parent: Option<String>,
+    save_folder_search: String,
+    save_new_folder_open: bool,
+    save_new_folder_name: String,
     pending_delete_id: Option<String>,
     power_modal_open: bool,
     power_tab: PowerTab,
@@ -487,6 +492,9 @@ impl WePostApp {
             save_modal_open: false,
             save_req_name: String::new(),
             save_target_parent: None,
+            save_folder_search: String::new(),
+            save_new_folder_open: false,
+            save_new_folder_name: String::new(),
             pending_delete_id: None,
             power_modal_open: false,
             power_tab: PowerTab::Bench,
@@ -592,6 +600,9 @@ impl WePostApp {
         let Some(req) = self.active_request() else {
             return String::new();
         };
+        if req.is_draft == Some(true) {
+            return format!("临时请求  /  {}", req.name);
+        }
         let mut parts = vec![req.name.clone()];
         let mut cur_parent = req.parent_id.clone();
         let mut guard = 0;
@@ -767,19 +778,31 @@ impl WePostApp {
         }
     }
 
+    fn next_untitled_name(&self) -> String {
+        let mut n = 1usize;
+        if let Some(ws) = self.active_workspace() {
+            loop {
+                let candidate = format!("未命名 {n}");
+                if !ws.nodes.iter().any(|node| node.name == candidate) {
+                    return candidate;
+                }
+                n += 1;
+            }
+        }
+        "未命名 1".to_string()
+    }
+
     fn create_request_in_parent(&mut self, parent_id: Option<String>, cx: &mut Context<Self>) {
         let id = new_id();
-        if let Some(pid) = &parent_id {
-            self.expanded.insert(pid.clone());
-        }
+        let draft_name = self.next_untitled_name();
         if let Some(ws) = self.active_workspace_mut() {
             ws.nodes.push(TreeNode {
                 id: id.clone(),
-                name: "New Request".to_string(),
+                name: draft_name,
                 node_type: "request".to_string(),
                 parent_id,
                 method: Some("GET".to_string()),
-                url: Some("https://httpbin.org/get".to_string()),
+                url: Some(String::new()),
                 headers: vec![],
                 params: vec![],
                 body: None,
@@ -1634,15 +1657,23 @@ impl WePostApp {
                 };
             }
         }
+        // Clean up unsaved temporary draft when its tab is closed
+        let is_draft = self
+            .active_workspace()
+            .and_then(|ws| ws.nodes.iter().find(|n| n.id == id))
+            .map(|n| n.is_draft == Some(true))
+            .unwrap_or(false);
+        if is_draft {
+            if let Some(ws) = self.active_workspace_mut() {
+                ws.nodes.retain(|n| n.id != id);
+            }
+            self.dirty_ids.remove(id);
+        }
         cx.notify();
     }
 
     fn create_new_request(&mut self, cx: &mut Context<Self>) {
-        let parent_id = self
-            .active_workspace()
-            .and_then(|w| w.nodes.iter().find(|n| n.node_type == "collection"))
-            .map(|n| n.id.clone());
-        self.create_request_in_parent(parent_id, cx);
+        self.create_request_in_parent(None, cx);
     }
 
     fn handle_save_request(&mut self, cx: &mut Context<Self>) {
@@ -1654,8 +1685,16 @@ impl WePostApp {
             }
         });
         if let Some((name, parent_id)) = draft_info {
+            let default_parent = parent_id.or_else(|| {
+                self.active_workspace()
+                    .and_then(|w| w.nodes.iter().find(|n| n.node_type == "collection"))
+                    .map(|n| n.id.clone())
+            });
             self.save_req_name = name;
-            self.save_target_parent = parent_id;
+            self.save_target_parent = default_parent;
+            self.save_folder_search.clear();
+            self.save_new_folder_open = false;
+            self.save_new_folder_name.clear();
             self.save_modal_open = true;
             self.popup_menu = PopupMenu::None;
             self.ctx_menu = None;
@@ -1663,8 +1702,59 @@ impl WePostApp {
             cx.notify();
             return;
         }
+        if let Some(id) = self.active_req_id.clone() {
+            self.dirty_ids.remove(&id);
+        }
         self.persist();
-        self.show_toast("已保存到本地", cx);
+        self.show_toast("已保存", cx);
+    }
+
+    fn create_folder_in_save_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self.save_new_folder_name.trim().to_string();
+        if name.is_empty() {
+            self.save_new_folder_open = false;
+            self.set_active_field(ActiveField::SaveReqName);
+            cx.notify();
+            return;
+        }
+        let parent_id = self.save_target_parent.clone();
+        let node_type = if parent_id.is_none() {
+            "collection"
+        } else {
+            "folder"
+        };
+        let fid = new_id();
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.nodes.push(TreeNode {
+                id: fid.clone(),
+                name,
+                node_type: node_type.to_string(),
+                parent_id,
+                method: None,
+                url: None,
+                headers: vec![],
+                params: vec![],
+                body: None,
+                body_type: None,
+                form_params: vec![],
+                auth: None,
+                plugin_protocol: None,
+                plugin_payload: None,
+                pre_script: None,
+                post_script: None,
+                docs: None,
+                saved_example: None,
+                response_notes: HashMap::new(),
+                is_draft: None,
+            });
+        }
+        self.save_target_parent = Some(fid);
+        self.save_new_folder_name.clear();
+        self.save_new_folder_open = false;
+        self.save_folder_search.clear();
+        self.set_active_field(ActiveField::SaveReqName);
+        self.persist();
+        cx.notify();
     }
 
     fn confirm_save_modal(&mut self, cx: &mut Context<Self>) {
@@ -1674,16 +1764,42 @@ impl WePostApp {
         } else {
             name
         };
-        let target_parent = self.save_target_parent.clone();
-        if let Some(pid) = &target_parent {
-            self.expanded.insert(pid.clone());
+        let target_parent = self.save_target_parent.clone().or_else(|| {
+            self.active_workspace()
+                .and_then(|w| w.nodes.iter().find(|n| n.node_type == "collection"))
+                .map(|n| n.id.clone())
+        });
+        // Expand full ancestor chain so the newly saved request is visible in sidebar
+        let mut ancestors = Vec::new();
+        if let Some(ws) = self.active_workspace() {
+            let mut cur = target_parent.clone();
+            let mut guard = 0;
+            while let Some(pid) = cur {
+                guard += 1;
+                if guard > 16 {
+                    break;
+                }
+                ancestors.push(pid.clone());
+                cur = ws
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == pid)
+                    .and_then(|n| n.parent_id.clone());
+            }
+        }
+        for pid in ancestors {
+            self.expanded.insert(pid);
         }
         if let Some(req) = self.active_request_mut() {
             req.name = final_name.clone();
             req.parent_id = target_parent;
             req.is_draft = Some(false);
         }
+        if let Some(id) = self.active_req_id.clone() {
+            self.dirty_ids.remove(&id);
+        }
         self.save_modal_open = false;
+        self.save_new_folder_open = false;
         self.active_field = ActiveField::None;
         self.persist();
         self.show_toast(format!("已保存请求: {final_name}"), cx);
@@ -2589,6 +2705,8 @@ impl WePostApp {
                 .map(|r| r.post_script.clone().unwrap_or_default()),
             ActiveField::ToolboxInput => Some(self.toolbox_input.clone()),
             ActiveField::SaveReqName => Some(self.save_req_name.clone()),
+            ActiveField::SaveFolderSearch => Some(self.save_folder_search.clone()),
+            ActiveField::SaveNewFolderName => Some(self.save_new_folder_name.clone()),
             ActiveField::FormKey(i) => self
                 .active_request()
                 .and_then(|r| r.form_params.get(*i))
@@ -2844,6 +2962,8 @@ impl WePostApp {
             }
             ActiveField::ToolboxInput => f(&mut self.toolbox_input),
             ActiveField::SaveReqName => f(&mut self.save_req_name),
+            ActiveField::SaveFolderSearch => f(&mut self.save_folder_search),
+            ActiveField::SaveNewFolderName => f(&mut self.save_new_folder_name),
             ActiveField::FormKey(i) => {
                 if let Some(req) = self.active_request_mut() {
                     Self::ensure_kv_row(&mut req.form_params, i);
@@ -3390,6 +3510,8 @@ impl WePostApp {
                     self.start_wsdl_import(cx);
                 } else if self.active_field == ActiveField::SaveReqName {
                     self.confirm_save_modal(cx);
+                } else if self.active_field == ActiveField::SaveNewFolderName {
+                    self.create_folder_in_save_modal(cx);
                 } else if self.active_field == ActiveField::CmdPalette {
                     self.execute_top_palette_match(cx);
                 } else if self.active_field == ActiveField::Url {
@@ -3475,6 +3597,7 @@ impl WePostApp {
                 .iter()
                 .filter(|n| {
                     n.is_request()
+                        && n.is_draft != Some(true)
                         && (n.name.to_lowercase().contains(&query)
                             || n.url_str().to_lowercase().contains(&query))
                 })
@@ -3486,6 +3609,9 @@ impl WePostApp {
 
         let mut children_map: HashMap<Option<String>, Vec<&TreeNode>> = HashMap::new();
         for n in &ws.nodes {
+            if n.is_draft == Some(true) {
+                continue;
+            }
             children_map.entry(n.parent_id.clone()).or_default().push(n);
         }
 
@@ -3887,7 +4013,12 @@ impl WePostApp {
         let rows = self.visible_tree_rows();
         let req_count = self
             .active_workspace()
-            .map(|w| w.nodes.iter().filter(|n| n.is_request()).count())
+            .map(|w| {
+                w.nodes
+                    .iter()
+                    .filter(|n| n.is_request() && n.is_draft != Some(true))
+                    .count()
+            })
             .unwrap_or(0);
         let search_focused = self.active_field == ActiveField::Search;
 
@@ -4672,7 +4803,8 @@ impl WePostApp {
                     .children(self.open_tabs.iter().filter_map(|tab_id| {
                         let node = ws?.nodes.iter().find(|n| &n.id == tab_id)?;
                         let is_active = self.active_req_id.as_deref() == Some(tab_id.as_str());
-                        let is_dirty = self.dirty_ids.contains(tab_id);
+                        let is_dirty =
+                            self.dirty_ids.contains(tab_id) || node.is_draft == Some(true);
                         let id_select = tab_id.clone();
                         let id_close = tab_id.clone();
                         let id_mid_close = tab_id.clone();
@@ -14954,30 +15086,52 @@ impl WePostApp {
             ))
     }
     fn render_save_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.active_field == ActiveField::SaveReqName;
-        // Collect all folders & collections in hierarchical order
-        let mut folders: Vec<(String, String, usize)> = Vec::new();
-        if let Some(ws) = self.active_workspace() {
-            let mut children_map: HashMap<Option<String>, Vec<&TreeNode>> = HashMap::new();
-            for n in &ws.nodes {
-                if !n.is_request() {
-                    children_map.entry(n.parent_id.clone()).or_default().push(n);
+        let name_focused = self.active_field == ActiveField::SaveReqName;
+        let search_focused = self.active_field == ActiveField::SaveFolderSearch;
+        let new_folder_focused = self.active_field == ActiveField::SaveNewFolderName;
+
+        // Build breadcrumb path from root -> save_target_parent
+        let mut breadcrumb: Vec<(Option<String>, String)> =
+            vec![(None, "全部集合".to_string())];
+        if let (Some(ws), Some(mut cur_id)) = (self.active_workspace(), self.save_target_parent.clone())
+        {
+            let mut chain: Vec<(Option<String>, String)> = Vec::new();
+            let mut guard = 0;
+            while guard < 16 {
+                guard += 1;
+                if let Some(node) = ws.nodes.iter().find(|n| n.id == cur_id) {
+                    chain.push((Some(node.id.clone()), node.name.clone()));
+                    if let Some(pid) = node.parent_id.clone() {
+                        cur_id = pid;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
                 }
             }
-            fn walk_dirs(
-                parent: Option<String>,
-                depth: usize,
-                map: &HashMap<Option<String>, Vec<&TreeNode>>,
-                out: &mut Vec<(String, String, usize)>,
-            ) {
-                if let Some(list) = map.get(&parent) {
-                    for n in list {
-                        out.push((n.id.clone(), n.name.clone(), depth));
-                        walk_dirs(Some(n.id.clone()), depth + 1, map, out);
+            chain.reverse();
+            breadcrumb.extend(chain);
+        }
+        let bc_total = breadcrumb.len();
+
+        // Collect folders to display: either search matches across workspace or direct children of current dir
+        let q = self.save_folder_search.trim().to_lowercase();
+        let mut visible_dirs: Vec<(String, String)> = Vec::new();
+        if let Some(ws) = self.active_workspace() {
+            if !q.is_empty() {
+                for n in &ws.nodes {
+                    if !n.is_request() && n.name.to_lowercase().contains(&q) {
+                        visible_dirs.push((n.id.clone(), n.name.clone()));
+                    }
+                }
+            } else {
+                for n in &ws.nodes {
+                    if !n.is_request() && n.parent_id == self.save_target_parent {
+                        visible_dirs.push((n.id.clone(), n.name.clone()));
                     }
                 }
             }
-            walk_dirs(None, 0, &children_map, &mut folders);
         }
 
         div()
@@ -14993,6 +15147,7 @@ impl WePostApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.save_modal_open = false;
+                    this.save_new_folder_open = false;
                     this.active_field = ActiveField::None;
                     cx.notify();
                 }),
@@ -15001,7 +15156,7 @@ impl WePostApp {
                 "anim-save-modal",
                 div()
                     .w(px(460.0))
-                    .max_h(px(460.0))
+                    .max_h(px(520.0))
                     .rounded(px(14.0))
                     .bg(theme.bg_elevated)
                     .border_1()
@@ -15013,26 +15168,17 @@ impl WePostApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(42.0))
-                            .px(px(16.0))
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
+                            .h(px(44.0))
+                            .px(px(18.0))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon_svg("icons/save.svg", px(14.5), theme.accent))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child("保存新请求"),
-                                    ),
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("保存请求"),
                             )
                             .child(
                                 div()
@@ -15050,6 +15196,7 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.save_modal_open = false;
+                                            this.save_new_folder_open = false;
                                             this.active_field = ActiveField::None;
                                             cx.notify();
                                         }),
@@ -15058,7 +15205,9 @@ impl WePostApp {
                     )
                     .child(
                         div()
-                            .p(px(16.0))
+                            .px(px(18.0))
+                            .pb(px(16.0))
+                            .pt(px(2.0))
                             .flex()
                             .flex_col()
                             .gap(px(12.0))
@@ -15066,10 +15215,10 @@ impl WePostApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
+                                    .gap(px(6.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_secondary)
                                             .child("请求名称"),
@@ -15077,12 +15226,12 @@ impl WePostApp {
                                     .child(
                                         div()
                                             .id("save-req-name-input")
-                                            .h(px(32.0))
+                                            .h(px(34.0))
                                             .px(px(10.0))
                                             .rounded(px(7.0))
                                             .bg(theme.bg_input)
                                             .border_1()
-                                            .border_color(if focused {
+                                            .border_color(if name_focused {
                                                 theme.border_focus
                                             } else {
                                                 theme.border_subtle
@@ -15094,7 +15243,7 @@ impl WePostApp {
                                             .text_color(theme.text_primary)
                                             .child(self.render_with_caret(
                                                 &self.save_req_name,
-                                                focused,
+                                                name_focused,
                                             ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -15110,147 +15259,401 @@ impl WePostApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
+                                    .gap(px(7.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_secondary)
-                                            .child("保存到集合 / 文件夹"),
+                                            .child("保存到集合目录"),
                                     )
                                     .child(
+                                        // Clickable breadcrumb bar
                                         div()
-                                            .id("save-folder-list")
-                                            .max_h(px(190.0))
-                                            .overflow_y_scroll()
-                                            .p(px(4.0))
-                                            .rounded(px(8.0))
-                                            .bg(theme.bg_window)
-                                            .border_1()
-                                            .border_color(theme.border_hairline)
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .children(folders.into_iter().map(|(fid, fname, depth)| {
-                                                let sel = self.save_target_parent.as_deref()
-                                                    == Some(fid.as_str());
-                                                let fid_c = fid.clone();
-                                                div()
-                                                    .id(SharedString::from(format!("sdir-{fid}")))
-                                                    .h(px(26.0))
-                                                    .pl(px(8.0 + (depth.min(5) as f32) * 14.0))
-                                                    .pr(px(8.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(if sel {
-                                                        theme.accent_soft
-                                                    } else {
-                                                        gpui::transparent_black()
-                                                    })
-                                                    .hover(|s| s.bg(theme.bg_hover))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .cursor_pointer()
-                                                    .child(
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(
+                                                breadcrumb
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(i, (target_id, label))| {
+                                                        let is_last = i + 1 == bc_total;
                                                         div()
                                                             .flex()
                                                             .items_center()
-                                                            .gap(px(6.0))
-                                                            .min_w_0()
-                                                            .child(icon_svg(
-                                                                "icons/folder.svg",
-                                                                px(12.5),
-                                                                if sel {
-                                                                    theme.accent
-                                                                } else {
-                                                                    theme.text_muted
-                                                                },
-                                                            ))
+                                                            .gap(px(4.0))
+                                                            .when(i > 0, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(theme.text_muted)
+                                                                        .child(">"),
+                                                                )
+                                                            })
                                                             .child(
                                                                 div()
-                                                                    .min_w_0()
-                                                                    .text_size(px(12.0))
-                                                                    .text_color(if sel {
-                                                                        theme.accent
+                                                                    .id(SharedString::from(format!(
+                                                                        "save-bc-{i}"
+                                                                    )))
+                                                                    .px(px(3.0))
+                                                                    .rounded(px(4.0))
+                                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(if is_last {
+                                                                        FontWeight::SEMIBOLD
                                                                     } else {
-                                                                        theme.text_primary
+                                                                        FontWeight::NORMAL
                                                                     })
-                                                                    .whitespace_nowrap()
-                                                                    .truncate()
-                                                                    .child(fname),
-                                                            ),
-                                                    )
-                                                    .when(sel, |d| {
-                                                        d.child(icon_svg(
-                                                            "icons/check.svg",
-                                                            px(12.0),
-                                                            theme.accent,
-                                                        ))
+                                                                    .text_color(if is_last {
+                                                                        theme.text_primary
+                                                                    } else {
+                                                                        theme.text_muted
+                                                                    })
+                                                                    .child(label)
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.save_target_parent =
+                                                                                target_id.clone();
+                                                                            this.save_folder_search.clear();
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ),
+                                                            )
                                                     })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.save_target_parent =
-                                                                Some(fid_c.clone());
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(8.0))
+                                                    .collect::<Vec<_>>(),
+                                            ),
+                                    )
                                     .child(
+                                        // Search folders input
                                         div()
-                                            .id("btn-save-modal-cancel")
+                                            .id("save-folder-search")
                                             .h(px(30.0))
-                                            .px(px(12.0))
+                                            .px(px(9.0))
                                             .rounded(px(7.0))
                                             .bg(theme.bg_subtle)
-                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .border_1()
+                                            .border_color(if search_focused {
+                                                theme.border_focus
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
                                             .flex()
                                             .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_primary)
-                                            .child("取消")
+                                            .gap(px(6.0))
+                                            .cursor_text()
+                                            .child(icon_svg(
+                                                "icons/search.svg",
+                                                px(12.0),
+                                                theme.text_muted,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.0))
+                                                    .text_color(if self.save_folder_search.is_empty()
+                                                        && !search_focused
+                                                    {
+                                                        theme.text_muted
+                                                    } else {
+                                                        theme.text_primary
+                                                    })
+                                                    .child(
+                                                        if self.save_folder_search.is_empty()
+                                                            && !search_focused
+                                                        {
+                                                            "搜索集合或文件夹...".to_string()
+                                                        } else {
+                                                            self.render_with_caret(
+                                                                &self.save_folder_search,
+                                                                search_focused,
+                                                            )
+                                                        },
+                                                    ),
+                                            )
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.save_modal_open = false;
-                                                    this.active_field = ActiveField::None;
+                                                    this.set_active_field(
+                                                        ActiveField::SaveFolderSearch,
+                                                    );
                                                     cx.notify();
                                                 }),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .id("btn-save-modal-ok")
-                                            .h(px(30.0))
-                                            .px(px(14.0))
-                                            .rounded(px(7.0))
-                                            .bg(theme.accent)
-                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .id("save-folder-list")
+                                            .h(px(195.0))
+                                            .overflow_y_scroll()
+                                            .p(px(4.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.bg_surface)
+                                            .border_1()
+                                            .border_color(theme.border_hairline)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .when(visible_dirs.is_empty(), |d| {
+                                                d.items_center().justify_center().child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child(if !q.is_empty() {
+                                                            "未找到匹配的集合或文件夹"
+                                                        } else {
+                                                            "当前目录下暂无子文件夹，可直接点击「保存」"
+                                                        }),
+                                                )
+                                            })
+                                            .children(visible_dirs.into_iter().map(
+                                                |(fid, fname)| {
+                                                    let fid_c = fid.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "sdir-{fid}"
+                                                        )))
+                                                        .h(px(32.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(6.0))
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .cursor_pointer()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(8.0))
+                                                                .min_w_0()
+                                                                .child(icon_svg(
+                                                                    "icons/folder.svg",
+                                                                    px(13.5),
+                                                                    theme.text_muted,
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .text_size(px(12.5))
+                                                                        .text_color(
+                                                                            theme.text_primary,
+                                                                        )
+                                                                        .whitespace_nowrap()
+                                                                        .truncate()
+                                                                        .child(fname),
+                                                                ),
+                                                        )
+                                                        .child(icon_svg(
+                                                            "icons/chevron-right.svg",
+                                                            px(12.0),
+                                                            theme.text_muted,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.save_target_parent =
+                                                                    Some(fid_c.clone());
+                                                                this.save_folder_search.clear();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .when(self.save_new_folder_open, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("save-new-folder-input")
+                                                .flex_1()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(if new_folder_focused {
+                                                    theme.border_focus
+                                                } else {
+                                                    theme.border_subtle
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .text_size(px(12.0))
+                                                .text_color(
+                                                    if self.save_new_folder_name.is_empty()
+                                                        && !new_folder_focused
+                                                    {
+                                                        theme.text_muted
+                                                    } else {
+                                                        theme.text_primary
+                                                    },
+                                                )
+                                                .child(
+                                                    if self.save_new_folder_name.is_empty()
+                                                        && !new_folder_focused
+                                                    {
+                                                        if self.save_target_parent.is_none() {
+                                                            "输入新集合名称，回车创建...".to_string()
+                                                        } else {
+                                                            "输入新文件夹名称，回车创建..."
+                                                                .to_string()
+                                                        }
+                                                    } else {
+                                                        self.render_with_caret(
+                                                            &self.save_new_folder_name,
+                                                            new_folder_focused,
+                                                        )
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(
+                                                            ActiveField::SaveNewFolderName,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-save-new-folder-ok")
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_primary)
+                                                .child("创建")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.create_folder_in_save_modal(cx);
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .pt(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .id("btn-save-new-folder")
+                                            .h(px(28.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(theme.bg_hover))
                                             .flex()
                                             .items_center()
+                                            .gap(px(5.0))
                                             .cursor_pointer()
                                             .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_fg)
-                                            .child("保存")
+                                            .text_color(theme.text_secondary)
+                                            .child(icon_svg(
+                                                "icons/folder.svg",
+                                                px(12.5),
+                                                theme.text_muted,
+                                            ))
+                                            .child(if self.save_target_parent.is_none() {
+                                                "新建集合"
+                                            } else {
+                                                "新建文件夹"
+                                            })
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.confirm_save_modal(cx);
+                                                    this.save_new_folder_open =
+                                                        !this.save_new_folder_open;
+                                                    if this.save_new_folder_open {
+                                                        this.save_new_folder_name.clear();
+                                                        this.set_active_field(
+                                                            ActiveField::SaveNewFolderName,
+                                                        );
+                                                    } else {
+                                                        this.set_active_field(
+                                                            ActiveField::SaveReqName,
+                                                        );
+                                                    }
+                                                    cx.notify();
                                                 }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("btn-save-modal-cancel")
+                                                    .h(px(30.0))
+                                                    .px(px(12.0))
+                                                    .rounded(px(7.0))
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("取消")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.save_modal_open = false;
+                                                            this.save_new_folder_open = false;
+                                                            this.active_field = ActiveField::None;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-save-modal-ok")
+                                                    .h(px(30.0))
+                                                    .px(px(16.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.accent)
+                                                    .hover(|s| s.bg(theme.accent_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent_fg)
+                                                    .child("保存")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.confirm_save_modal(cx);
+                                                        }),
+                                                    ),
                                             ),
                                     ),
                             ),
