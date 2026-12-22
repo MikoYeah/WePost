@@ -127,6 +127,7 @@ fn split_table_cells(line: &str) -> Vec<String> {
     t.split('|').map(|s| s.trim().to_string()).collect()
 }
 
+#[allow(dead_code)]
 pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
     let mut blocks: Vec<AnyElement> = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
