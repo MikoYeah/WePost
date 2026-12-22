@@ -44,6 +44,8 @@ fn import_postman_v21(root: &Value) -> Result<Vec<TreeNode>, String> {
         pre_script: None,
         post_script: None,
         docs: None,
+        saved_example: None,
+        response_notes: std::collections::HashMap::new(),
         is_draft: None,
     }];
 
@@ -75,6 +77,8 @@ fn import_postman_v21(root: &Value) -> Result<Vec<TreeNode>, String> {
                     post_script: None,
                     docs: None,
                     is_draft: None,
+                    saved_example: None,
+                    response_notes: std::collections::HashMap::new(),
                 });
                 walk_items(children, &fid, out);
             } else if let Some(req) = item.get("request") {
@@ -165,6 +169,8 @@ fn import_postman_v21(root: &Value) -> Result<Vec<TreeNode>, String> {
                         .get("description")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
+                    saved_example: None,
+                    response_notes: std::collections::HashMap::new(),
                     is_draft: Some(false),
                 });
             }
@@ -213,6 +219,8 @@ fn import_openapi(root: &Value) -> Result<Vec<TreeNode>, String> {
         pre_script: None,
         post_script: None,
         docs: None,
+        saved_example: None,
+        response_notes: std::collections::HashMap::new(),
         is_draft: None,
     }];
 
@@ -275,6 +283,8 @@ fn import_openapi(root: &Value) -> Result<Vec<TreeNode>, String> {
                         post_script: None,
                         docs: None,
                         is_draft: None,
+                        saved_example: None,
+                        response_notes: std::collections::HashMap::new(),
                     });
                     fid
                 }
@@ -335,6 +345,8 @@ fn import_openapi(root: &Value) -> Result<Vec<TreeNode>, String> {
                 pre_script: None,
                 post_script: None,
                 docs: desc,
+                saved_example: None,
+                response_notes: std::collections::HashMap::new(),
                 is_draft: Some(false),
             });
         }

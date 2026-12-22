@@ -305,6 +305,8 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
         pre_script: None,
         post_script: None,
         docs: None,
+        saved_example: None,
+        response_notes: HashMap::new(),
         is_draft: None,
     })
 }

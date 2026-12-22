@@ -758,6 +758,8 @@ mod tests {
             pre_script: None,
             post_script: None,
             docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
             is_draft: None,
         };
         let url = build_final_url(&node, &HashMap::new()).unwrap();

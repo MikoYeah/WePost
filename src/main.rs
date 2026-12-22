@@ -23,12 +23,12 @@ use curl_import::{parse_curl_to_node, rebuild_url_with_params, split_url_query};
 use gpui::{
     div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds, BoxShadow,
     ClipboardItem, Context, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, Menu,
-    MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString,
-    SpringAnimation, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds,
-    WindowOptions,
+    MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle,
+    SharedString, SpringAnimation, TitlebarOptions, UTF16Selection, Window, WindowAppearance,
+    WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use highlight::{detect_body_lang, render_highlighted_line};
+use highlight::{detect_body_lang, extract_json_key, render_highlighted_line};
 use http_engine::{
     build_curl_command, check_latest_release, execute_request, execute_request_with_options,
     extract_set_cookies, format_bytes, run_load_benchmark, test_proxy_connection, BenchReport,
@@ -116,6 +116,7 @@ enum PopupMenu {
     Method,
     Env,
     Workspace,
+    TabList,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +173,7 @@ enum ActiveField {
     WsdlUrl,
     FindQuery,
     ReplaceQuery,
+    FieldNoteText,
 }
 
 struct WePostApp {
@@ -208,6 +210,9 @@ struct WePostApp {
     redo_stack: Vec<(ActiveField, String)>,
     popup_menu: PopupMenu,
     ctx_menu: Option<(String, Pixels, Pixels)>,
+    tab_ctx_menu: Option<(String, Pixels, Pixels)>,
+    tabbar_scroll: ScrollHandle,
+    field_note_modal: Option<(String, String, bool)>,
     cmd_palette_open: bool,
     cmd_query: String,
     cmd_selected_idx: usize,
@@ -381,6 +386,9 @@ impl WePostApp {
             redo_stack: Vec::new(),
             popup_menu: PopupMenu::None,
             ctx_menu: None,
+            tab_ctx_menu: None,
+            tabbar_scroll: ScrollHandle::new(),
+            field_note_modal: None,
             cmd_palette_open: false,
             cmd_query: String::new(),
             cmd_selected_idx: 0,
@@ -707,6 +715,8 @@ impl WePostApp {
                 pre_script: None,
                 post_script: None,
                 docs: None,
+                saved_example: None,
+                response_notes: HashMap::new(),
                 is_draft: Some(true),
             });
         }
@@ -740,6 +750,8 @@ impl WePostApp {
                 pre_script: None,
                 post_script: None,
                 docs: None,
+                saved_example: None,
+                response_notes: HashMap::new(),
                 is_draft: None,
             });
         }
@@ -765,6 +777,9 @@ impl WePostApp {
     fn select_request(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.open_tabs.contains(&id) {
             self.open_tabs.push(id.clone());
+        }
+        if let Some(tab_idx) = self.open_tabs.iter().position(|t| t == &id) {
+            self.tabbar_scroll.scroll_to_item(tab_idx);
         }
         // Auto-expand all ancestor folders so the active request is always visible in the tree (#105)
         if let Some(ws) = self.active_workspace() {
@@ -809,10 +824,114 @@ impl WePostApp {
         cx.notify();
     }
 
-    fn close_other_tabs(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = self.active_req_id.clone() {
-            self.open_tabs.retain(|t| t == &active);
-            self.show_toast("已关闭其他标签页", cx);
+    fn close_other_tabs_except(&mut self, keep_id: &str, cx: &mut Context<Self>) {
+        self.open_tabs.retain(|t| t == keep_id);
+        self.active_req_id = Some(keep_id.to_string());
+        self.show_toast("已关闭其他标签页", cx);
+    }
+
+    fn close_tabs_to_right(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.open_tabs.iter().position(|t| t == id) {
+            self.open_tabs.truncate(pos + 1);
+            if let Some(act) = &self.active_req_id {
+                if !self.open_tabs.contains(act) {
+                    self.active_req_id = Some(id.to_string());
+                }
+            }
+            self.show_toast("已关闭右侧标签页", cx);
+        }
+    }
+
+    fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.open_tabs.clear();
+        self.active_req_id = None;
+        self.show_toast("已关闭全部标签页", cx);
+    }
+
+    fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
+        let Some(req_id) = self.active_req_id.clone() else {
+            return;
+        };
+        let Some(ResponseState::Success(res)) = self.responses.get(&req_id) else {
+            return;
+        };
+        let sample = res.formatted_body.clone();
+        if let Some(req) = self.active_request_mut() {
+            req.saved_example = Some(sample);
+        }
+        self.persist();
+        self.show_toast("已保存为响应示例（下次离线也可查看并带字段备注）", cx);
+    }
+
+    fn load_saved_example(&mut self, cx: &mut Context<Self>) {
+        let Some(req) = self.active_request() else {
+            return;
+        };
+        let Some(sample) = req.saved_example.clone() else {
+            return;
+        };
+        let req_id = req.id.clone();
+        let size_bytes = sample.len();
+        let data = model::HttpResponseData {
+            status: 200,
+            status_text: "Saved Example".to_string(),
+            duration_ms: 0,
+            size_bytes,
+            headers: vec![],
+            body: sample.clone(),
+            formatted_body: sample,
+            content_type: "application/json".to_string(),
+            final_url: req.url_str().to_string(),
+            cached_pretty_lines: Arc::new(Vec::new()),
+            cached_raw_lines: Arc::new(Vec::new()),
+            cached_json: None,
+        }
+        .with_caches();
+        self.responses.insert(req_id, ResponseState::Success(data));
+        cx.notify();
+    }
+
+    fn open_field_note_modal(&mut self, field_key: String, cx: &mut Context<Self>) {
+        let existing = self
+            .active_request()
+            .and_then(|r| r.response_notes.get(&field_key).cloned())
+            .or_else(|| {
+                self.active_workspace()
+                    .and_then(|w| w.shared_field_notes.get(&field_key).cloned())
+            })
+            .unwrap_or_default();
+        self.field_note_modal = Some((field_key, existing, true));
+        self.set_active_field(ActiveField::FieldNoteText);
+        cx.notify();
+    }
+
+    fn commit_field_note_modal(&mut self, cx: &mut Context<Self>) {
+        let Some((key, note, share_ws)) = self.field_note_modal.take() else {
+            return;
+        };
+        let trimmed = note.trim().to_string();
+        if let Some(req) = self.active_request_mut() {
+            if trimmed.is_empty() {
+                req.response_notes.remove(&key);
+            } else {
+                req.response_notes.insert(key.clone(), trimmed.clone());
+            }
+        }
+        if share_ws {
+            if let Some(ws) = self.active_workspace_mut() {
+                if trimmed.is_empty() {
+                    ws.shared_field_notes.remove(&key);
+                } else {
+                    ws.shared_field_notes.insert(key.clone(), trimmed.clone());
+                }
+            }
+        }
+        self.active_field = ActiveField::None;
+        self.persist();
+        if trimmed.is_empty() {
+            self.show_toast(format!("已清除字段 `{key}` 的备注"), cx);
+        } else {
+            self.show_toast(format!("已保存 `{key}` 备注: {trimmed}"), cx);
         }
     }
 
@@ -1781,6 +1900,10 @@ impl WePostApp {
             ActiveField::WsdlUrl => Some(self.wsdl_url_input.clone()),
             ActiveField::FindQuery => Some(self.find_query.clone()),
             ActiveField::ReplaceQuery => Some(self.replace_query.clone()),
+            ActiveField::FieldNoteText => self
+                .field_note_modal
+                .as_ref()
+                .map(|(_, text, _)| text.clone()),
         }
     }
 
@@ -1997,6 +2120,11 @@ impl WePostApp {
             ActiveField::WsdlUrl => f(&mut self.wsdl_url_input),
             ActiveField::FindQuery => f(&mut self.find_query),
             ActiveField::ReplaceQuery => f(&mut self.replace_query),
+            ActiveField::FieldNoteText => {
+                if let Some((_, text, _)) = &mut self.field_note_modal {
+                    f(text);
+                }
+            }
         }
         if modified_req {
             self.mark_active_dirty();
@@ -2127,6 +2255,17 @@ impl WePostApp {
             self.env_modal_open = false;
             self.active_field = ActiveField::None;
             self.popup_menu = PopupMenu::None;
+            cx.notify();
+            return;
+        }
+        if self.field_note_modal.is_some() && ks.key == "escape" {
+            self.field_note_modal = None;
+            self.active_field = ActiveField::None;
+            cx.notify();
+            return;
+        }
+        if self.tab_ctx_menu.is_some() && ks.key == "escape" {
+            self.tab_ctx_menu = None;
             cx.notify();
             return;
         }
@@ -2261,6 +2400,32 @@ impl WePostApp {
         }
 
         if self.active_field == ActiveField::None {
+            if ks.key == "up" {
+                if let Some(cur) = self.resp_sel_end.or(self.resp_sel_anchor) {
+                    let next = cur.saturating_sub(1);
+                    if ks.modifiers.shift {
+                        self.resp_sel_end = Some(next);
+                    } else {
+                        self.resp_sel_anchor = Some(next);
+                        self.resp_sel_end = Some(next);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if ks.key == "down" {
+                if let Some(cur) = self.resp_sel_end.or(self.resp_sel_anchor) {
+                    let next = cur + 1;
+                    if ks.modifiers.shift {
+                        self.resp_sel_end = Some(next);
+                    } else {
+                        self.resp_sel_anchor = Some(next);
+                        self.resp_sel_end = Some(next);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
             if ks.key == "escape" && self.resp_sel_anchor.is_some() {
                 self.resp_sel_anchor = None;
                 self.resp_sel_end = None;
@@ -2339,7 +2504,9 @@ impl WePostApp {
                 cx.notify();
             }
             "enter" => {
-                if self.active_field == ActiveField::WsdlUrl {
+                if self.active_field == ActiveField::FieldNoteText {
+                    self.commit_field_note_modal(cx);
+                } else if self.active_field == ActiveField::WsdlUrl {
                     self.start_wsdl_import(cx);
                 } else if self.active_field == ActiveField::SaveReqName {
                     self.confirm_save_modal(cx);
@@ -3251,7 +3418,15 @@ impl WePostApp {
                                             .font_family("Menlo")
                                             .text_size(px(10.0))
                                             .text_color(st_col)
-                                            .child(format!("{} · {}ms", h.status, h.duration_ms)),
+                                            .child(format!(
+                                                "{} · {}ms",
+                                                if h.status == 0 {
+                                                    "ERR".to_string()
+                                                } else {
+                                                    h.status.to_string()
+                                                },
+                                                h.duration_ms
+                                            )),
                                     ),
                             )
                             .child(
@@ -3303,6 +3478,8 @@ impl WePostApp {
                                             pre_script: None,
                                             post_script: None,
                                             docs: None,
+                                            saved_example: None,
+                                            response_notes: HashMap::new(),
                                             is_draft: None,
                                         });
                                     }
@@ -3534,6 +3711,7 @@ impl WePostApp {
             .child(
                 div()
                     .id("tabbar-scroll")
+                    .track_scroll(&self.tabbar_scroll)
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -3548,6 +3726,7 @@ impl WePostApp {
                         let id_select = tab_id.clone();
                         let id_close = tab_id.clone();
                         let id_mid_close = tab_id.clone();
+                        let id_ctx = tab_id.clone();
                         let raw_m = node.method_str();
                         let short_m = method_short_label(raw_m);
                         let m_col = method_color(theme, raw_m);
@@ -3579,7 +3758,19 @@ impl WePostApp {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.tab_ctx_menu = None;
                                         this.select_request(id_select.clone(), cx);
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.popup_menu = PopupMenu::None;
+                                        this.ctx_menu = None;
+                                        this.tab_ctx_menu =
+                                            Some((id_ctx.clone(), ev.position.x, ev.position.y));
+                                        cx.notify();
                                     }),
                                 )
                                 .on_mouse_down(
@@ -3680,26 +3871,39 @@ impl WePostApp {
                                 }),
                             ),
                     )
-                    .when(tab_count >= 2, |d| {
+                    .when(tab_count >= 1, |d| {
                         d.child(
                             div()
-                                .id("tab-close-others")
-                                .h(px(22.0))
+                                .id("tab-dropdown-btn")
+                                .h(px(24.0))
                                 .px(px(6.0))
                                 .rounded(px(5.0))
+                                .bg(if self.popup_menu == PopupMenu::TabList {
+                                    theme.bg_active
+                                } else {
+                                    gpui::transparent_black()
+                                })
                                 .hover(|s| s.bg(theme.bg_hover))
                                 .flex()
                                 .items_center()
+                                .gap(px(3.0))
                                 .cursor_pointer()
+                                .font_family("Menlo")
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted)
-                                .whitespace_nowrap()
-                                .child("关闭其他")
+                                .when(tab_count > 1, |el| el.child(format!("{tab_count}")))
+                                .child(icon_svg("icons/chevron-down.svg", px(11.5), theme.text_muted))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.close_other_tabs(cx);
+                                        this.tab_ctx_menu = None;
+                                        this.popup_menu = if this.popup_menu == PopupMenu::TabList {
+                                            PopupMenu::None
+                                        } else {
+                                            PopupMenu::TabList
+                                        };
+                                        cx.notify();
                                     }),
                                 ),
                         )
@@ -4635,7 +4839,7 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.active_field = ActiveField::PluginService;
+                                            this.set_active_field(ActiveField::PluginService);
                                             cx.notify();
                                         }),
                                     ),
@@ -4691,7 +4895,7 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.active_field = ActiveField::PluginMethod;
+                                            this.set_active_field(ActiveField::PluginMethod);
                                             cx.notify();
                                         }),
                                     ),
@@ -4845,7 +5049,7 @@ impl WePostApp {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.active_field = ActiveField::PluginParams;
+                                    this.set_active_field(ActiveField::PluginParams);
                                     cx.notify();
                                 }),
                             )
@@ -5667,9 +5871,6 @@ impl WePostApp {
         };
 
         let mut tabs: Vec<(ReqTab, String, bool)> = Vec::new();
-        if is_plugin {
-            tabs.push((ReqTab::Plugin, "插件参数".to_string(), false));
-        }
         tabs.push((
             ReqTab::Params,
             if active_params > 0 {
@@ -5679,7 +5880,11 @@ impl WePostApp {
             },
             false,
         ));
-        tabs.push((ReqTab::Auth, "认证".to_string(), has_auth));
+        if is_plugin {
+            tabs.push((ReqTab::Plugin, "插件参数".to_string(), false));
+        } else {
+            tabs.push((ReqTab::Body, "请求体".to_string(), false));
+        }
         tabs.push((
             ReqTab::Headers,
             if active_headers > 0 {
@@ -5689,9 +5894,7 @@ impl WePostApp {
             },
             false,
         ));
-        if !is_plugin {
-            tabs.push((ReqTab::Body, "请求体".to_string(), false));
-        }
+        tabs.push((ReqTab::Auth, "认证".to_string(), has_auth));
         tabs.push((ReqTab::Scripts, "脚本".to_string(), has_scripts));
         tabs.push((ReqTab::Docs, "文档".to_string(), has_docs));
 
@@ -5984,6 +6187,26 @@ impl WePostApp {
                                 )
                                 .child(
                                     div()
+                                        .id("btn-save-resp-example")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
+                                        .child("存为示例")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.save_active_response_example(cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
                                         .id("btn-copy-resp")
                                         .px(px(6.0))
                                         .py(px(2.0))
@@ -6019,56 +6242,86 @@ impl WePostApp {
                     }),
             )
             .child(match state {
-                ResponseState::Idle => div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .child("准备就绪"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .children(
-                                [
-                                    ("⌘↵", "发送"),
-                                    ("⌘L", "地址"),
-                                    ("⌘S", "保存"),
-                                    ("⌘,", "设置"),
-                                ]
-                                .into_iter()
-                                .map(|(k, label)| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.5))
-                                                .rounded(px(4.0))
-                                                .bg(theme.bg_subtle)
-                                                .font_family("Menlo")
-                                                .text_size(px(10.5))
-                                                .text_color(theme.text_secondary)
-                                                .child(k),
-                                        )
-                                        .child(label)
-                                }),
-                            ),
-                    )
-                    .into_any_element(),
+                ResponseState::Idle => {
+                    let has_example = self
+                        .active_request()
+                        .and_then(|r| r.saved_example.as_ref())
+                        .is_some();
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child("准备就绪"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .children(
+                                    [
+                                        ("⌘↵", "发送"),
+                                        ("⌘L", "地址"),
+                                        ("⌘S", "保存"),
+                                        ("⌘,", "设置"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(k, label)| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.bg_subtle)
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(k),
+                                            )
+                                            .child(label)
+                                    }),
+                                ),
+                        )
+                        .when(has_example, |d| {
+                            d.child(
+                                div()
+                                    .id("btn-load-saved-example")
+                                    .mt(px(4.0))
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.accent_soft)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent)
+                                    .child("查看已保存的响应示例（含字段注释）")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.load_saved_example(cx);
+                                        }),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                }
                 ResponseState::Loading => div()
                     .flex_1()
                     .flex()
@@ -6361,7 +6614,17 @@ impl WePostApp {
                                             ),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let mut merged_notes: HashMap<String, String> = self
+                                    .active_workspace()
+                                    .map(|w| w.shared_field_notes.clone())
+                                    .unwrap_or_default();
+                                if let Some(req) = self.active_request() {
+                                    for (k, v) in &req.response_notes {
+                                        merged_notes.insert(k.clone(), v.clone());
+                                    }
+                                }
+                                let field_notes = Arc::new(merged_notes);
                                 if self.resp_tree_mode && lang == "json" {
                                     let parsed_json_opt = res
                                         .cached_json
@@ -6395,6 +6658,12 @@ impl WePostApp {
                                                 let val_copy = row.raw_scalar.clone();
                                                 let ext_key = row.key.clone().unwrap_or_else(|| "value".to_string());
                                                 let ext_val = row.raw_scalar.clone();
+                                                let note_key_opt = row.key.clone();
+                                                let inline_note = row
+                                                    .key
+                                                    .as_deref()
+                                                    .and_then(|k| field_notes.get(k))
+                                                    .cloned();
                                                 let val_color = match row.kind {
                                                     JsonNodeKind::String => theme.badge_get,
                                                     JsonNodeKind::Number => theme.status_warn,
@@ -6456,6 +6725,17 @@ impl WePostApp {
                                                                     .truncate()
                                                                     .child(row.value_preview),
                                                             )
+                                                            .when_some(inline_note, |d, note| {
+                                                                d.child(
+                                                                    div()
+                                                                        .ml(px(6.0))
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(theme.text_muted)
+                                                                        .whitespace_nowrap()
+                                                                        .truncate()
+                                                                        .child(format!("// {note}")),
+                                                                )
+                                                            })
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 cx.listener(move |this, _, _, cx| {
@@ -6479,6 +6759,31 @@ impl WePostApp {
                                                             .gap(px(4.0))
                                                             .opacity(0.0)
                                                             .group_hover("jt-row", |s| s.opacity(1.0))
+                                                            .when_some(note_key_opt, |d, nk| {
+                                                                d.child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!(
+                                                                            "jtn-{}",
+                                                                            row.path
+                                                                        )))
+                                                                        .px(px(5.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(3.5))
+                                                                        .bg(theme.bg_subtle)
+                                                                        .hover(|s| s.bg(theme.bg_active))
+                                                                        .cursor_pointer()
+                                                                        .text_size(px(9.5))
+                                                                        .text_color(theme.text_secondary)
+                                                                        .child("备注")
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.open_field_note_modal(nk.clone(), cx);
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .id(SharedString::from(format!(
@@ -6567,6 +6872,7 @@ impl WePostApp {
                                     }
                                 } else {
                                     let lines_for_vlist = Arc::clone(&lines);
+                                    let notes_for_vlist = Arc::clone(&field_notes);
                                     let theme_copy = *theme;
                                     let needle_copy = self.resp_search.clone();
                                     let lang_copy = lang;
@@ -6598,8 +6904,19 @@ impl WePostApp {
                                                             let is_sel = sel_range
                                                                 .as_ref()
                                                                 .is_some_and(|r| r.contains(&i));
+                                                            let json_key = if lang_copy == "json" {
+                                                                extract_json_key(line).map(str::to_string)
+                                                            } else {
+                                                                None
+                                                            };
+                                                            let note_text = json_key
+                                                                .as_deref()
+                                                                .and_then(|k| notes_for_vlist.get(k))
+                                                                .cloned();
+                                                            let has_note = note_text.is_some();
                                                             let ent_down = view_entity.clone();
                                                             let ent_move = view_entity.clone();
+                                                            let ent_note = view_entity.clone();
                                                             div()
                                                                 .id(SharedString::from(format!(
                                                                     "rline-{i}"
@@ -6688,6 +7005,54 @@ impl WePostApp {
                                                                     &theme_copy,
                                                                     &needle_copy,
                                                                 ))
+                                                                .when_some(note_text, |d, note| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .ml(px(6.0))
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(theme_copy.text_muted)
+                                                                            .whitespace_nowrap()
+                                                                            .child(format!("// {note}")),
+                                                                    )
+                                                                })
+                                                                .when_some(
+                                                                    if is_sel { json_key } else { None },
+                                                                    |d, key_for_note| {
+                                                                        d.child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!(
+                                                                                    "btn-note-{i}"
+                                                                                )))
+                                                                                .ml(px(6.0))
+                                                                                .px(px(5.0))
+                                                                                .py(px(0.5))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(theme_copy.bg_elevated)
+                                                                                .border_1()
+                                                                                .border_color(theme_copy.border_subtle)
+                                                                                .hover(|s| s.bg(theme_copy.bg_hover))
+                                                                                .cursor_pointer()
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(theme_copy.accent)
+                                                                                .whitespace_nowrap()
+                                                                                .child(if has_note {
+                                                                                    "改备注"
+                                                                                } else {
+                                                                                    "+ 备注"
+                                                                                })
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    move |_, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        let k = key_for_note.clone();
+                                                                                        ent_note.update(cx, |app, cx| {
+                                                                                            app.open_field_note_modal(k, cx);
+                                                                                        });
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
                                                         })
                                                         .collect()
                                                 },
@@ -6696,8 +7061,8 @@ impl WePostApp {
                                             .h_full(),
                                         )
                                         .into_any_element()
-                                },
-                            )
+                                }
+                            })
                             .into_any_element()
                     }
                     RespTab::Headers => div()
@@ -6793,9 +7158,7 @@ impl WePostApp {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     val_copy.clone(),
                                                 ));
-                                                this.status_toast =
-                                                    Some("已复制响应头值".to_string());
-                                                cx.notify();
+                                                this.show_toast("已复制响应头值", cx);
                                             }),
                                         )
                                 })),
@@ -7397,6 +7760,264 @@ impl WePostApp {
                     ))
                     .into_any_element()
             }
+
+            PopupMenu::TabList => {
+                let ws_nodes = self
+                    .active_workspace()
+                    .map(|w| w.nodes.as_slice())
+                    .unwrap_or(&[]);
+                let items: Vec<(String, String, String, bool, bool)> = self
+                    .open_tabs
+                    .iter()
+                    .filter_map(|id| {
+                        ws_nodes.iter().find(|n| &n.id == id).map(|n| {
+                            (
+                                n.id.clone(),
+                                n.method_str().to_uppercase(),
+                                n.name.clone(),
+                                self.active_req_id.as_deref() == Some(n.id.as_str()),
+                                self.dirty_ids.contains(&n.id),
+                            )
+                        })
+                    })
+                    .collect();
+                let active_id_for_other = self.active_req_id.clone();
+                let tab_count = items.len();
+                div()
+                    .id("popup-tablist")
+                    .occlude()
+                    .absolute()
+                    .top(px(74.0))
+                    .right(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(animate_popover(
+                        "anim-popup-tablist",
+                        div()
+                            .w(px(286.0))
+                            .rounded(px(10.0))
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .shadow(shadow_popover(theme))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("已打开标签页 ({tab_count})")),
+                            )
+                            .child(
+                                div()
+                                    .id("popup-tablist-scroll")
+                                    .max_h(px(310.0))
+                                    .overflow_y_scroll()
+                                    .p(px(5.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .children(items.into_iter().map(
+                                        |(id, method, name, active, dirty)| {
+                                            let m_col = method_color(theme, &method);
+                                            let m_bg = method_tint_bg(theme, &method);
+                                            let id_sel = id.clone();
+                                            let id_close = id.clone();
+                                            div()
+                                                .id(SharedString::from(format!("pick-tab-{id}")))
+                                                .h(px(28.0))
+                                                .px(px(7.0))
+                                                .rounded(px(6.0))
+                                                .bg(if active {
+                                                    theme.bg_subtle
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.popup_menu = PopupMenu::None;
+                                                        this.select_request(id_sel.clone(), cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(4.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(3.5))
+                                                                .bg(m_bg)
+                                                                .font_family("Menlo")
+                                                                .text_size(px(9.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(m_col)
+                                                                .child(method_short_label(&method)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(if active {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if active {
+                                                                    theme.text_primary
+                                                                } else {
+                                                                    theme.text_secondary
+                                                                })
+                                                                .whitespace_nowrap()
+                                                                .truncate()
+                                                                .child(name),
+                                                        )
+                                                        .when(dirty, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .w(px(5.0))
+                                                                    .h(px(5.0))
+                                                                    .rounded_full()
+                                                                    .flex_shrink_0()
+                                                                    .bg(theme.status_warn),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .when(active, |d| {
+                                                            d.child(icon_svg(
+                                                                "icons/check.svg",
+                                                                px(11.5),
+                                                                theme.accent,
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "pick-tab-x-{id}"
+                                                                )))
+                                                                .w(px(18.0))
+                                                                .h(px(18.0))
+                                                                .rounded(px(4.0))
+                                                                .hover(|s| s.bg(theme.bg_active))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .child(icon_svg(
+                                                                    "icons/x.svg",
+                                                                    px(10.5),
+                                                                    theme.text_muted,
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.close_tab(
+                                                                                &id_close, cx,
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        ),
+                                                )
+                                        },
+                                    )),
+                            )
+                            .when(tab_count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .p(px(6.0))
+                                        .border_t_1()
+                                        .border_color(theme.border_hairline)
+                                        .bg(theme.bg_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("tablist-close-others")
+                                                .flex_1()
+                                                .h(px(24.0))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .child("关闭其他")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.popup_menu = PopupMenu::None;
+                                                        if let Some(id) = active_id_for_other.clone()
+                                                        {
+                                                            this.close_other_tabs_except(&id, cx);
+                                                        }
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("tablist-close-all")
+                                                .flex_1()
+                                                .h(px(24.0))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.status_err)
+                                                .child("关闭全部")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.popup_menu = PopupMenu::None;
+                                                        this.close_all_tabs(cx);
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    ))
+                    .into_any_element()
+            }
         }
     }
 
@@ -7514,6 +8135,8 @@ impl WePostApp {
                                     .children(entries.into_iter().map(|(k, v)| {
                                         let field = ActiveField::EnvVarVal(k.clone());
                                         let focused = self.active_field == field;
+                                        let k_del = k.clone();
+                                        let k_id = k.clone();
                                         div()
                                             .h(px(32.0))
                                             .px(px(10.0))
@@ -7569,7 +8192,47 @@ impl WePostApp {
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            this.active_field = field.clone();
+                                                            this.set_active_field(field.clone());
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "env-del-{k_id}"
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .child(icon_svg(
+                                                        "icons/x.svg",
+                                                        px(11.0),
+                                                        theme.text_muted,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(env) = this.active_env_mut()
+                                                            {
+                                                                env.vars.remove(&k_del);
+                                                            }
+                                                            if this.active_field
+                                                                == ActiveField::EnvVarVal(
+                                                                    k_del.clone(),
+                                                                )
+                                                            {
+                                                                this.active_field =
+                                                                    ActiveField::None;
+                                                            }
+                                                            this.persist();
                                                             cx.notify();
                                                         }),
                                                     ),
@@ -11966,6 +12629,461 @@ impl EntityInputHandler for WePostApp {
     }
 }
 
+impl WePostApp {
+    fn render_tab_context_menu(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((tab_id, raw_x, raw_y)) = self.tab_ctx_menu.clone() else {
+            return div().into_any_element();
+        };
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 176.0_f32;
+        let menu_h = 192.0_f32;
+        let rx: f32 = raw_x.into();
+        let ry: f32 = raw_y.into();
+        let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = if ry + menu_h + 12.0 > vp_h {
+            (ry - menu_h).max(44.0)
+        } else {
+            ry.max(44.0)
+        };
+        let id1 = tab_id.clone();
+        let id2 = tab_id.clone();
+        let id3 = tab_id.clone();
+        let id4 = tab_id.clone();
+        let id5 = tab_id.clone();
+
+        div()
+            .id("tab-ctx-menu-wrap")
+            .occlude()
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(animate_popover(
+                "anim-tab-ctx-menu",
+                div()
+                    .w(px(172.0))
+                    .p(px(5.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_popover(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("tctx-close")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("关闭当前标签")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    this.close_tab(&id1, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tctx-close-others")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("关闭其他标签")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    this.close_other_tabs_except(&id2, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tctx-close-right")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("关闭右侧标签")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    this.close_tabs_to_right(&id3, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tctx-close-all")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.status_err)
+                            .child("关闭全部标签")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    this.close_all_tabs(cx);
+                                }),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .id("tctx-dup")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("复制请求")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    this.select_request(id4.clone(), cx);
+                                    this.duplicate_active_request(cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tctx-curl")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("复制为 cURL")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    if let Some(node) = this
+                                        .active_workspace()
+                                        .and_then(|w| w.nodes.iter().find(|n| n.id == id5))
+                                        .cloned()
+                                    {
+                                        let env = this.active_env();
+                                        let curl = build_curl_command(&node, env);
+                                        cx.write_to_clipboard(ClipboardItem::new_string(curl));
+                                        this.show_toast("已复制 cURL 命令", cx);
+                                    }
+                                }),
+                            ),
+                    ),
+            ))
+            .into_any_element()
+    }
+
+    fn render_field_note_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some((field_key, draft, shared)) = self.field_note_modal.clone() else {
+            return div().into_any_element();
+        };
+        let input_focused = self.active_field == ActiveField::FieldNoteText;
+
+        div()
+            .id("field-note-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.field_note_modal = None;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-field-note-card",
+                div()
+                    .id("field-note-card")
+                    .w(px(420.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("字段注释"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent_soft)
+                                            .font_family("Menlo")
+                                            .text_size(px(11.0))
+                                            .text_color(theme.accent)
+                                            .child(field_key),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-close-field-note")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.field_note_modal = None;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("填写备注后，每次请求响应中同名字段后将自动显示 // 注释；留空保存即清除注释。"),
+                            )
+                            .child(
+                                div()
+                                    .id("field-note-input")
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if input_focused {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .text_size(px(12.5))
+                                    .text_color(if draft.is_empty() && !input_focused {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .child(if draft.is_empty() && !input_focused {
+                                        "例如：用户唯一标识 / 订单状态 (0待付 1已付)".to_string()
+                                    } else {
+                                        format!(
+                                            "{}{}",
+                                            draft,
+                                            if input_focused { "|" } else { "" }
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_active_field(ActiveField::FieldNoteText);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("field-note-share-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some((_, _, sh)) = this.field_note_modal.as_mut()
+                                            {
+                                                *sh = !*sh;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if shared {
+                                                theme.accent
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .bg(if shared {
+                                                theme.accent
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(shared, |d| {
+                                                d.child(icon_svg(
+                                                    "icons/check.svg",
+                                                    px(10.0),
+                                                    theme.accent_fg,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_secondary)
+                                            .child("同步到工作区共享字段字典（其他接口同名字段自动复用）"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .bg(theme.bg_subtle)
+                            .border_t_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-cancel-field-note")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("取消")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.field_note_modal = None;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-commit-field-note")
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent_fg)
+                                    .child("保存 (↵)")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.commit_field_note_modal(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            ))
+            .into_any_element()
+    }
+}
+
 impl Render for WePostApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = match self.data.theme_mode.as_str() {
@@ -12035,6 +13153,10 @@ impl Render for WePostApp {
                     }
                     if this.ctx_menu.is_some() {
                         this.ctx_menu = None;
+                        changed = true;
+                    }
+                    if this.tab_ctx_menu.is_some() {
+                        this.tab_ctx_menu = None;
                         changed = true;
                     }
                     if changed {
@@ -12120,6 +13242,12 @@ impl Render for WePostApp {
             })
             .when(self.ctx_menu.is_some(), |d| {
                 d.child(self.render_context_menu(&theme, window, cx))
+            })
+            .when(self.tab_ctx_menu.is_some(), |d| {
+                d.child(self.render_tab_context_menu(&theme, window, cx))
+            })
+            .when(self.field_note_modal.is_some(), |d| {
+                d.child(self.render_field_note_modal(&theme, cx))
             })
             .when(self.cmd_palette_open, |d| {
                 d.child(self.render_command_palette(&theme, cx))

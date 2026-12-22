@@ -145,6 +145,8 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
             wsdl.target_namespace,
             wsdl.operations.len()
         )),
+        saved_example: None,
+        response_notes: std::collections::HashMap::new(),
         is_draft: None,
     }];
 
@@ -182,6 +184,8 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
             pre_script: None,
             post_script: None,
             docs: None,
+            saved_example: None,
+            response_notes: std::collections::HashMap::new(),
             is_draft: Some(false),
         });
     }

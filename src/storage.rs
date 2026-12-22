@@ -252,6 +252,8 @@ pub fn import_workspace_git_dir(root_dir: &Path) -> Result<Vec<TreeNode>, String
         pre_script: None,
         post_script: None,
         docs: None,
+        saved_example: None,
+        response_notes: HashMap::new(),
         is_draft: None,
     }];
     for f in files {
@@ -449,6 +451,7 @@ pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'s
                     nodes,
                     envs,
                     active_env_id,
+                    shared_field_notes: HashMap::new(),
                 };
                 return Ok((vec![ws], "ws_imported".to_string(), label));
             }

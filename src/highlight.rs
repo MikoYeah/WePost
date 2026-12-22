@@ -217,7 +217,6 @@ pub fn render_highlighted_line(
     match_bg.a = if theme.is_dark { 0.20 } else { 0.16 };
 
     div()
-        .flex_1()
         .min_w_0()
         .flex()
         .flex_wrap()
@@ -250,6 +249,19 @@ pub fn detect_body_lang(content_type: &str, body: &str) -> &'static str {
     }
 }
 
+/// Extract the leading JSON property key name from a pretty-printed JSON line (e.g. `  "agentid": 1001,` -> `Some("agentid")`).
+pub fn extract_json_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let after = rest[end + 1..].trim_start();
+    if after.starts_with(':') && end > 0 {
+        Some(&rest[..end])
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +280,14 @@ mod tests {
         let toks = tokenize_xml_line(r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org">a < b"#);
         let joined: String = toks.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(joined, r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org">a < b"#);
+    }
+
+    #[test]
+    fn extract_json_key_parses_property_lines() {
+        assert_eq!(extract_json_key(r#"  "agentid": 1001,"#), Some("agentid"));
+        assert_eq!(extract_json_key(r#"    "status" : "ok""#), Some("status"));
+        assert_eq!(extract_json_key(r#"  "just a string element","#), None);
+        assert_eq!(extract_json_key("  {"), None);
+        assert_eq!(extract_json_key("  }"), None);
     }
 }

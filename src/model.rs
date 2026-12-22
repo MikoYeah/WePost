@@ -84,6 +84,10 @@ pub struct TreeNode {
     #[serde(default)]
     pub docs: Option<String>,
     #[serde(default)]
+    pub saved_example: Option<String>,
+    #[serde(default)]
+    pub response_notes: HashMap<String, String>,
+    #[serde(default)]
     pub is_draft: Option<bool>,
 }
 
@@ -137,6 +141,8 @@ pub struct WorkspaceRecord {
     pub envs: Vec<EnvConfig>,
     #[serde(default)]
     pub active_env_id: String,
+    #[serde(default)]
+    pub shared_field_notes: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +330,8 @@ impl Default for AppData {
                 pre_script: None,
                 post_script: None,
                 docs: None,
+                saved_example: None,
+                response_notes: HashMap::new(),
                 is_draft: None,
             },
             TreeNode {
@@ -350,6 +358,8 @@ impl Default for AppData {
                 pre_script: None,
                 post_script: None,
                 docs: Some("# Get Sample Post\n\nPress Cmd+Enter or click Send to execute via pure Rust reqwest.".to_string()),
+                saved_example: None,
+                response_notes: HashMap::new(),
                 is_draft: None,
             },
             TreeNode {
@@ -376,6 +386,8 @@ impl Default for AppData {
                 pre_script: None,
                 post_script: None,
                 docs: None,
+                saved_example: None,
+                response_notes: HashMap::new(),
                 is_draft: None,
             },
         ];
@@ -406,6 +418,7 @@ impl Default for AppData {
             nodes,
             envs,
             active_env_id: "env-local".to_string(),
+            shared_field_notes: HashMap::new(),
         };
 
         Self {
