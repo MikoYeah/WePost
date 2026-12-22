@@ -179,6 +179,7 @@ struct WePostApp {
     split_horizontal: bool,
     resizing_sidebar: bool,
     resizing_split: bool,
+    topbar_drag_origin: Option<gpui::Point<Pixels>>,
     search_query: String,
     resp_search: String,
     resp_wrap: bool,
@@ -335,6 +336,7 @@ impl WePostApp {
             split_horizontal: true,
             resizing_sidebar: false,
             resizing_split: false,
+            topbar_drag_origin: None,
             search_query: String::new(),
             resp_search: String::new(),
             resp_wrap: true,
@@ -2329,13 +2331,17 @@ impl WePostApp {
             .bg(theme.bg_window)
             .border_b_1()
             .border_color(theme.border_hairline)
-            .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                if ev.click_count == 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
-                }
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, _| {
+                    if ev.click_count >= 2 {
+                        this.topbar_drag_origin = None;
+                        window.zoom_window();
+                    } else {
+                        this.topbar_drag_origin = Some(ev.position);
+                    }
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -11347,7 +11353,15 @@ impl Render for WePostApp {
             .key_context("WePost")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(orig) = this.topbar_drag_origin {
+                    let dx: f32 = (ev.position.x - orig.x).into();
+                    let dy: f32 = (ev.position.y - orig.y).into();
+                    if dx.abs() + dy.abs() > 3.0 {
+                        this.topbar_drag_origin = None;
+                        window.start_window_move();
+                    }
+                }
                 if this.resizing_sidebar {
                     let x: f32 = ev.position.x.into();
                     this.data.sidebar_width = x.clamp(180.0, 480.0);
@@ -11357,6 +11371,7 @@ impl Render for WePostApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.topbar_drag_origin = None;
                     if this.resizing_sidebar || this.resizing_split {
                         this.resizing_sidebar = false;
                         this.resizing_split = false;

@@ -115,7 +115,9 @@ pub fn render_loading_dots(id_prefix: &'static str, color: Hsla, size_px: f32) -
                 .bg(color)
                 .with_animation(
                     ElementId::Name(format!("{id_prefix}-{idx}").into()),
-                    Animation::new(Duration::from_millis(900)).repeat_synced(),
+                    Animation::new(Duration::from_millis(900))
+                        .repeat_synced()
+                        .with_max_fps(30.0),
                     move |el, t| {
                         let p = (t + phase_offset) % 1.0;
                         let wave = (p * std::f32::consts::TAU).sin() * 0.5 + 0.5;
@@ -146,7 +148,9 @@ pub fn render_loading_sweep_bar(accent: Hsla, track_bg: Hsla) -> AnyElement {
                 .bg(accent)
                 .with_animation(
                     "loading-sweep-bar",
-                    Animation::new(Duration::from_millis(1150)).repeat_synced(),
+                    Animation::new(Duration::from_millis(1150))
+                        .repeat_synced()
+                        .with_max_fps(30.0),
                     |el, t| {
                         let eased = ease_out_cubic(t);
                         let x = -140.0 + eased * 720.0;
@@ -164,21 +168,13 @@ pub fn render_loading_sweep_bar(accent: Hsla, track_bg: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// Gentle breathing status dot (e.g. engine ready indicator or 2xx badge).
-pub fn render_pulse_dot(id: &'static str, color: Hsla, size_px: f32) -> AnyElement {
+/// Crisp status indicator dot (static when idle so the app uses 0% idle CPU and never stutters window zoom).
+pub fn render_pulse_dot(_id: &'static str, color: Hsla, size_px: f32) -> AnyElement {
     div()
         .w(px(size_px))
         .h(px(size_px))
         .rounded_full()
         .bg(color)
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(2400)).repeat_synced(),
-            |el, t| {
-                let wave = (t * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-                el.opacity(0.55 + 0.45 * wave)
-            },
-        )
         .into_any_element()
 }
 
