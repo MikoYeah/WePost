@@ -237,6 +237,7 @@ struct WePostApp {
     ctx_menu: Option<(String, Pixels, Pixels)>,
     tab_ctx_menu: Option<(String, Pixels, Pixels)>,
     tabbar_scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
     field_note_modal: Option<(String, String, bool)>,
     field_note_share_ws: bool,
     cmd_palette_open: bool,
@@ -425,6 +426,7 @@ impl WePostApp {
             ctx_menu: None,
             tab_ctx_menu: None,
             tabbar_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
             field_note_modal: None,
             field_note_share_ws: false,
             cmd_palette_open: false,
@@ -1018,6 +1020,39 @@ impl WePostApp {
         self.expanded.insert(col_id);
         self.persist();
         self.show_toast("已新建集合", cx);
+    }
+
+    fn locate_request_in_sidebar(&mut self, req_id: &str, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Collections;
+        self.search_query.clear();
+        let (ancestors, req_name) = if let Some(ws) = self.active_workspace() {
+            let mut chain = Vec::new();
+            let mut cur = ws.nodes.iter().find(|n| n.id == req_id);
+            let name = cur.map(|n| n.name.clone()).unwrap_or_default();
+            while let Some(node) = cur {
+                if let Some(pid) = node.parent_id.as_deref() {
+                    chain.push(pid.to_string());
+                    cur = ws.nodes.iter().find(|n| n.id == pid);
+                } else {
+                    break;
+                }
+            }
+            (chain, name)
+        } else {
+            (Vec::new(), String::new())
+        };
+        for pid in ancestors {
+            self.expanded.insert(pid);
+        }
+        let rows = self.visible_tree_rows();
+        if let Some(idx) = rows.iter().position(|(n, _)| n.id == req_id) {
+            self.sidebar_scroll.scroll_to_item(idx);
+            self.persist();
+            self.show_toast(format!("已定位：{req_name}"), cx);
+        } else {
+            self.show_toast("当前接口不在左侧集合树中", cx);
+        }
     }
 
     fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
@@ -2612,6 +2647,12 @@ impl WePostApp {
             }
             return;
         }
+        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("l") {
+            if let Some(id) = self.active_req_id.clone() {
+                self.locate_request_in_sidebar(&id, cx);
+            }
+            return;
+        }
         if cmd && ks.key.eq_ignore_ascii_case("l") {
             self.set_active_field(ActiveField::Url);
             self.popup_menu = PopupMenu::None;
@@ -3542,6 +3583,34 @@ impl WePostApp {
                             )
                             .child(
                                 div()
+                                    .id("btn-locate-active")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(icon_svg(
+                                        "icons/locate.svg",
+                                        px(13.5),
+                                        theme.text_muted,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(id) = this.active_req_id.clone() {
+                                                this.locate_request_in_sidebar(&id, cx);
+                                            } else {
+                                                this.show_toast("当前未打开任何接口", cx);
+                                            }
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .id("btn-collapse-all")
                                     .w(px(24.0))
                                     .h(px(24.0))
@@ -3914,6 +3983,7 @@ impl WePostApp {
             } else {
                 div()
                     .id("sidebar-tree-scroll")
+                    .track_scroll(&self.sidebar_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -15446,6 +15516,31 @@ impl WePostApp {
                             ),
                     )
                     .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .id("tctx-locate")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("在左侧树中定位")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id_loc = tab_id.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.tab_ctx_menu = None;
+                                        this.locate_request_in_sidebar(&id_loc, cx);
+                                    }
+                                }),
+                            ),
+                    )
                     .child(
                         div()
                             .id("tctx-rename")
