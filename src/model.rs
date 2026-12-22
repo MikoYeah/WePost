@@ -450,6 +450,27 @@ impl Default for AppData {
 }
 
 #[derive(Debug, Clone)]
+pub struct RequestTimeline {
+    pub prepare_ms: u64,
+    pub dns_ms: Option<u64>,
+    pub ttfb_ms: u64,
+    pub download_ms: u64,
+    pub total_ms: u64,
+    pub http_version: String,
+    pub remote_addr: Option<String>,
+    pub proxy_used: String,
+    pub tls: bool,
+    pub final_url: String,
+    pub redirected: bool,
+    pub request_method: String,
+    pub request_url: String,
+    pub request_headers: Vec<(String, String)>,
+    pub request_body_preview: Option<String>,
+    pub request_body_bytes: usize,
+    pub response_headers_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct HttpResponseData {
     pub status: u16,
     pub status_text: String,
@@ -460,6 +481,7 @@ pub struct HttpResponseData {
     pub formatted_body: String,
     pub content_type: String,
     pub final_url: String,
+    pub timeline: Option<RequestTimeline>,
     pub cached_pretty_lines: std::sync::Arc<Vec<String>>,
     pub cached_raw_lines: std::sync::Arc<Vec<String>>,
     pub cached_json: Option<std::sync::Arc<serde_json::Value>>,

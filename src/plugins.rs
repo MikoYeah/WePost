@@ -510,6 +510,27 @@ pub async fn execute_plugin_node(
         }
         let formatted_body = crate::http_engine::format_body_pretty(&body_str, "application/json");
         let size_bytes = body_str.len();
+        let ttfb_ms = ((duration_ms as f64) * 0.85).round().max(1.0) as u64;
+        let download_ms = duration_ms.saturating_sub(ttfb_ms);
+        let timeline = crate::model::RequestTimeline {
+            prepare_ms: 0,
+            dns_ms: None,
+            ttfb_ms,
+            download_ms,
+            total_ms: duration_ms,
+            http_version: "Plugin RPC".to_string(),
+            remote_addr: None,
+            proxy_used: "Plugin Bridge".to_string(),
+            tls: url.starts_with("https://"),
+            final_url: url.clone(),
+            redirected: false,
+            request_method: "PLUGIN".to_string(),
+            request_url: url.clone(),
+            request_headers: vec![],
+            request_body_preview: None,
+            request_body_bytes: 0,
+            response_headers_bytes: 0,
+        };
         return Ok(HttpResponseData {
             status,
             status_text: if ok { "OK".into() } else { "Plugin Error".into() },
@@ -520,6 +541,7 @@ pub async fn execute_plugin_node(
             formatted_body,
             content_type: "application/json".to_string(),
             final_url: url,
+            timeline: Some(timeline),
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,
@@ -546,6 +568,7 @@ pub async fn execute_plugin_node(
         body: stdout,
         content_type: "application/json".to_string(),
         final_url: url,
+        timeline: None,
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,

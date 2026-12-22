@@ -391,6 +391,7 @@ mod tests {
             formatted_body: String::new(),
             content_type: "application/json".into(),
             final_url: "https://api.test".into(),
+            timeline: None,
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,

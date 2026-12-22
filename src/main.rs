@@ -101,6 +101,7 @@ enum ReqTab {
 enum RespTab {
     Body,
     Headers,
+    Timeline,
     Scripts,
     Example,
 }
@@ -6117,6 +6118,7 @@ impl WePostApp {
                                             "响应头".to_string()
                                         },
                                     ),
+                                    (RespTab::Timeline, "时间线".to_string()),
                                     (
                                         RespTab::Scripts,
                                         {
@@ -6242,6 +6244,12 @@ impl WePostApp {
                                 )
                                 .child(
                                     div()
+                                        .id("btn-resp-timing-jump")
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
                                         .font_family("Menlo")
                                         .text_color(theme.text_muted)
                                         .whitespace_nowrap()
@@ -6249,7 +6257,15 @@ impl WePostApp {
                                             "{} ms · {}",
                                             res.duration_ms,
                                             format_bytes(res.size_bytes)
-                                        )),
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.resp_tab = RespTab::Timeline;
+                                                cx.notify();
+                                            }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -7383,6 +7399,10 @@ impl WePostApp {
                         )
                         .into_any_element(),
 
+                    RespTab::Timeline => self
+                        .render_timeline_pane(theme, res.timeline.as_ref(), res.size_bytes, cx)
+                        .into_any_element(),
+
                     RespTab::Scripts => {
                         let sr = self
                             .active_req_id
@@ -7512,6 +7532,437 @@ impl WePostApp {
                 }
                 }
             })
+    }
+
+    fn render_timeline_pane(
+        &self,
+        theme: &AppTheme,
+        timeline: Option<&model::RequestTimeline>,
+        response_body_bytes: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(tl) = timeline else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(20.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child("当前响应暂无时间线数据，请重新发送 HTTP 请求查看详细耗时瀑布图。")
+                .into_any_element();
+        };
+
+        let mut phases: Vec<(&'static str, u64, u64, gpui::Hsla)> = Vec::new();
+        let mut cursor = 0u64;
+        phases.push(("准备阶段 (Prepare)", tl.prepare_ms, cursor, gpui::rgb(0x94a3b8).into()));
+        cursor += tl.prepare_ms;
+        if let Some(dns) = tl.dns_ms {
+            phases.push(("DNS 解析 (Lookup)", dns, cursor, gpui::rgb(0x0ea5e9).into()));
+            cursor += dns;
+        }
+        phases.push(("首包等待 (TTFB)", tl.ttfb_ms, cursor, gpui::rgb(0x10b981).into()));
+        cursor += tl.ttfb_ms;
+        phases.push(("内容下载 (Download)", tl.download_ms, cursor, gpui::rgb(0x6366f1).into()));
+        cursor += tl.download_ms;
+
+        let scale_total = tl.total_ms.max(cursor).max(1) as f32;
+        let m_col = method_color(theme, &tl.request_method);
+        let m_bg = method_tint_bg(theme, &tl.request_method);
+        let req_headers = tl.request_headers.clone();
+        let req_body_preview = tl.request_body_preview.clone();
+        let req_url_copy = tl.request_url.clone();
+
+        div()
+            .id("resp-timeline-scroll")
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // 1. Wire Summary Card
+            .child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_subtle)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(m_bg)
+                                    .font_family("Menlo")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(m_col)
+                                    .child(tl.request_method.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("tl-req-url")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .child(tl.request_url.clone())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                req_url_copy.clone(),
+                                            ));
+                                            this.show_toast("已复制请求 URL", cx);
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .when(tl.redirected, |d| {
+                        d.child(
+                            div()
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .text_color(theme.status_warn)
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(format!("↳ 重定向至: {}", tl.final_url)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(10.5))
+                            .font_family("Menlo")
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .text_color(theme.text_secondary)
+                                    .child(tl.http_version.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .text_color(if tl.tls {
+                                        theme.status_ok
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(if tl.tls { "HTTPS / TLS" } else { "HTTP 明文" }),
+                            )
+                            .when_some(tl.remote_addr.clone(), |d, addr| {
+                                d.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .text_color(theme.text_secondary)
+                                        .child(format!("IP {addr}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .text_color(theme.text_secondary)
+                                    .child(tl.proxy_used.clone()),
+                            ),
+                    ),
+            )
+            // 2. Waterfall Timing Chart
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .bg(theme.bg_subtle)
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child("耗时瀑布图 (Waterfall)"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(format!("总耗时 {} ms", tl.total_ms)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .children(phases.into_iter().map(|(label, ms, offset, color)| {
+                                let left_pct = ((offset as f32) / scale_total * 100.0).clamp(0.0, 96.0);
+                                let width_pct = ((ms as f32) / scale_total * 100.0)
+                                    .max(if ms > 0 { 2.5 } else { 1.0 })
+                                    .min(100.0 - left_pct);
+                                let right_pct = (100.0 - left_pct - width_pct).max(0.0);
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(136.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .child(label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(10.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.bg_subtle)
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .child(div().h_full().w(gpui::relative(left_pct / 100.0)))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(width_pct / 100.0))
+                                                    .min_w(px(4.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(color),
+                                            )
+                                            .child(div().h_full().w(gpui::relative(right_pct / 100.0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(56.0))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .font_family("Menlo")
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .child(format!("{ms} ms")),
+                                    )
+                            })),
+                    ),
+            )
+            // 3. Transfer Size Stats
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(
+                        [
+                            ("请求体大小", format_bytes(tl.request_body_bytes)),
+                            ("响应头大小", format_bytes(tl.response_headers_bytes)),
+                            ("响应体大小", format_bytes(response_body_bytes)),
+                        ]
+                        .into_iter()
+                        .map(|(k, v)| {
+                            div()
+                                .flex_1()
+                                .p(px(9.0))
+                                .rounded(px(7.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child(k),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(v),
+                                )
+                        }),
+                    ),
+            )
+            // 4. Sent Request Headers
+            .when(!req_headers.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .bg(theme.bg_subtle)
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_secondary)
+                                .child(format!("实际发送请求头 ({})", req_headers.len())),
+                        )
+                        .children(req_headers.into_iter().enumerate().map(|(i, (k, v))| {
+                            let val_copy = v.clone();
+                            div()
+                                .id(SharedString::from(format!("tl-hdr-{i}")))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_start()
+                                .gap(px(10.0))
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .w(px(140.0))
+                                        .flex_shrink_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(k),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(theme.text_primary)
+                                        .child(v),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            val_copy.clone(),
+                                        ));
+                                        this.show_toast("已复制请求头值", cx);
+                                    }),
+                                )
+                        })),
+                )
+            })
+            // 5. Sent Request Body Preview
+            .when_some(req_body_preview, |d, preview| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_secondary)
+                                .child("实际发送请求体快照"),
+                        )
+                        .child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(theme.text_primary)
+                                .child(preview),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_example_and_notes_pane(
@@ -7828,7 +8279,7 @@ impl WePostApp {
                                     .child(div().w(px(118.0)).flex_shrink_0().child("字段名"))
                                     .child(div().w(px(50.0)).flex_shrink_0().child("类型"))
                                     .child(div().w(px(108.0)).flex_shrink_0().child("示例值"))
-                                    .child(div().flex_1().min_w_0().child("备注（点击填写）")),
+                                    .child(div().flex_1().min_w_0().child("备注")),
                             )
                             .children(fields.into_iter().enumerate().map(
                                 |(idx, (fname, ftype, sample))| {
@@ -7939,13 +8390,10 @@ impl WePostApp {
                                                         .whitespace_nowrap()
                                                         .truncate()
                                                         .child(
-                                                            if display_note.is_empty() && !focused {
-                                                                "点击直接填写备注...".to_string()
+                                                            if focused {
+                                                                format!("{display_note}|")
                                                             } else {
-                                                                format!(
-                                                                    "{display_note}{}",
-                                                                    if focused { "|" } else { "" }
-                                                                )
+                                                                display_note.clone()
                                                             },
                                                         ),
                                                 )

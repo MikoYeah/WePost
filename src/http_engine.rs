@@ -214,6 +214,7 @@ pub async fn execute_request_with_options(
     verify_ssl: bool,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<HttpResponseData>>,
 ) -> Result<HttpResponseData, String> {
+    let total_start = Instant::now();
     let vars = env.map(|e| e.vars).unwrap_or_default();
     let url_with_params = build_final_url(&node, &vars)?;
 
@@ -225,8 +226,9 @@ pub async fn execute_request_with_options(
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 300)));
 
-    if proxy_mode == "direct" {
+    let proxy_used_label = if proxy_mode == "direct" {
         client_builder = client_builder.no_proxy();
+        "直连 (Direct)".to_string()
     } else if proxy_mode == "manual" {
         let host = proxy_config.host.trim();
         if host.is_empty() {
@@ -252,13 +254,17 @@ pub async fn execute_request_with_options(
             proxy = proxy.no_proxy(reqwest::NoProxy::from_string(proxy_config.no_proxy.trim()));
         }
         client_builder = client_builder.no_proxy().proxy(proxy);
-    }
+        format!("手动代理 ({proxy_url})")
+    } else {
+        "系统代理 (Auto)".to_string()
+    };
 
     let client = client_builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
     let mut req_builder = client.request(method.clone(), &url_with_params);
+    let mut sent_headers: Vec<(String, String)> = Vec::new();
     let mut has_ct = false;
     for h in &node.headers {
         if !h.enabled || h.key.trim().is_empty() {
@@ -269,6 +275,7 @@ pub async fn execute_request_with_options(
         if k.eq_ignore_ascii_case("content-type") {
             has_ct = true;
         }
+        sent_headers.push((k.clone(), v.clone()));
         req_builder = req_builder.header(k, v);
     }
 
@@ -322,6 +329,8 @@ pub async fn execute_request_with_options(
     }
 
     let body_type = node.body_type_str();
+    let mut request_body_bytes = 0usize;
+    let mut request_body_preview: Option<String> = None;
     if body_type != "none" {
         if body_type == "urlencoded" {
             let encoded: Vec<String> = node
@@ -335,10 +344,17 @@ pub async fn execute_request_with_options(
                 })
                 .collect();
             if !has_ct {
+                sent_headers.push((
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ));
                 req_builder =
                     req_builder.header("Content-Type", "application/x-www-form-urlencoded");
             }
-            req_builder = req_builder.body(encoded.join("&"));
+            let joined = encoded.join("&");
+            request_body_bytes = joined.len();
+            request_body_preview = Some(joined.chars().take(4096).collect());
+            req_builder = req_builder.body(joined);
         } else if body_type == "form-data" {
             let boundary = format!("----WePostBoundary{}", crate::model::new_id().replace('-', ""));
             let mut multipart_bytes: Vec<u8> = Vec::new();
@@ -374,11 +390,12 @@ pub async fn execute_request_with_options(
             }
             multipart_bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
             if !has_ct {
-                req_builder = req_builder.header(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                );
+                let ct_val = format!("multipart/form-data; boundary={boundary}");
+                sent_headers.push(("Content-Type".to_string(), ct_val.clone()));
+                req_builder = req_builder.header("Content-Type", ct_val);
             }
+            request_body_bytes = multipart_bytes.len();
+            request_body_preview = Some(format!("[multipart/form-data · {} 字节]", multipart_bytes.len()));
             req_builder = req_builder.body(multipart_bytes);
         } else {
             let raw_body = resolve_template(node.body_str(), &vars);
@@ -388,17 +405,44 @@ pub async fn execute_request_with_options(
                 raw_body
             };
             if !has_ct && body_type == "json" {
+                sent_headers.push(("Content-Type".to_string(), "application/json".to_string()));
                 req_builder = req_builder.header("Content-Type", "application/json");
+            }
+            request_body_bytes = body.len();
+            if !body.is_empty() {
+                request_body_preview = Some(body.chars().take(4096).collect());
             }
             req_builder = req_builder.body(body);
         }
     }
 
-    let started = Instant::now();
+    let prepare_ms = total_start.elapsed().as_millis() as u64;
+    let mut dns_ms: Option<u64> = None;
+    if proxy_mode != "manual" {
+        if let Ok(parsed) = reqwest::Url::parse(&url_with_params) {
+            if let Some(host) = parsed.host_str() {
+                if host.parse::<std::net::IpAddr>().is_err() {
+                    let port = parsed.port_or_known_default().unwrap_or(80);
+                    let dns_start = Instant::now();
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        tokio::net::lookup_host((host, port)),
+                    )
+                    .await
+                    {
+                        dns_ms = Some(dns_start.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    let send_start = Instant::now();
     let mut resp = req_builder
         .send()
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
+    let ttfb_ms = send_start.elapsed().as_millis() as u64;
 
     let status = resp.status().as_u16();
     let status_text = resp
@@ -406,17 +450,22 @@ pub async fn execute_request_with_options(
         .canonical_reason()
         .unwrap_or("")
         .to_string();
+    let http_version = format!("{:?}", resp.version());
+    let remote_addr = resp.remote_addr().map(|a| a.to_string());
     let final_url = resp.url().to_string();
     let mut headers = Vec::new();
     let mut content_type = String::new();
+    let mut response_headers_bytes = 0usize;
     for (k, v) in resp.headers() {
         let val = v.to_str().unwrap_or("").to_string();
+        response_headers_bytes += k.as_str().len() + val.len() + 4;
         if k.as_str().eq_ignore_ascii_case("content-type") {
             content_type = val.clone();
         }
         headers.push((k.as_str().to_string(), val));
     }
 
+    let download_start = Instant::now();
     let is_sse = content_type.to_lowercase().contains("event-stream");
     let body = if is_sse && stream_tx.is_some() {
         let tx = stream_tx.unwrap();
@@ -433,13 +482,14 @@ pub async fn execute_request_with_options(
                 HttpResponseData {
                     status,
                     status_text: "Streaming...".to_string(),
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    duration_ms: total_start.elapsed().as_millis() as u64,
                     size_bytes: buf.len(),
                     headers: headers.clone(),
                     body: partial,
                     formatted_body: formatted,
                     content_type: content_type.clone(),
                     final_url: final_url.clone(),
+                    timeline: None,
                     cached_pretty_lines: std::sync::Arc::new(Vec::new()),
                     cached_raw_lines: std::sync::Arc::new(Vec::new()),
                     cached_json: None,
@@ -456,9 +506,29 @@ pub async fn execute_request_with_options(
         String::from_utf8_lossy(&bytes).to_string()
     };
 
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let download_ms = download_start.elapsed().as_millis() as u64;
+    let duration_ms = total_start.elapsed().as_millis() as u64;
     let size_bytes = body.len();
     let formatted_body = format_body_pretty(&body, &content_type);
+    let timeline = crate::model::RequestTimeline {
+        prepare_ms,
+        dns_ms,
+        ttfb_ms,
+        download_ms,
+        total_ms: duration_ms,
+        http_version,
+        remote_addr,
+        proxy_used: proxy_used_label,
+        tls: final_url.starts_with("https://"),
+        redirected: final_url != url_with_params,
+        final_url: final_url.clone(),
+        request_method: method.as_str().to_string(),
+        request_url: url_with_params,
+        request_headers: sent_headers,
+        request_body_preview,
+        request_body_bytes,
+        response_headers_bytes,
+    };
 
     Ok(HttpResponseData {
         status,
@@ -470,6 +540,7 @@ pub async fn execute_request_with_options(
         formatted_body,
         content_type,
         final_url,
+        timeline: Some(timeline),
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
