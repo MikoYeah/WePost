@@ -7442,7 +7442,227 @@ impl WePostApp {
                                             .absolute()
                                             .inset_0(),
                                         )
-                                        .child(
+                                        .child(if wrap_on && line_count <= 2000 {
+                                            // Adaptive-height scrollable view when word-wrap is enabled (prevents wrapped lines from overlapping adjacent rows)
+                                            div()
+                                                .id("resp-body-wrap-scroll")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .children((0..line_count.max(1)).map(move |i| {
+                                                    let line = lines_for_vlist
+                                                        .get(i)
+                                                        .map(String::as_str)
+                                                        .unwrap_or("");
+                                                    let line_len = line.chars().count();
+                                                    let is_caret_line = caret_pos
+                                                        .is_some_and(|(r, _)| r == i);
+                                                    let cursor_col = caret_pos
+                                                        .filter(|(r, _)| *r == i)
+                                                        .map(|(_, c)| c.min(line_len));
+                                                    let sel_cols = sel_bounds.and_then(|(s, e)| {
+                                                        if s == e || i < s.0 || i > e.0 {
+                                                            None
+                                                        } else if s.0 == e.0 {
+                                                            Some((
+                                                                s.1.min(line_len),
+                                                                e.1.min(line_len),
+                                                            ))
+                                                        } else if i == s.0 {
+                                                            Some((s.1.min(line_len), line_len))
+                                                        } else if i == e.0 {
+                                                            Some((0, e.1.min(line_len)))
+                                                        } else {
+                                                            Some((0, line_len))
+                                                        }
+                                                    });
+                                                    let json_key = if lang_copy == "json" {
+                                                        extract_json_key(line).map(str::to_string)
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let note_text = json_key
+                                                        .as_deref()
+                                                        .and_then(|k| notes_for_vlist.get(k))
+                                                        .cloned();
+                                                    let line_owned = line.to_string();
+                                                    let line_owned_mv = line_owned.clone();
+                                                    let ox_down = origin_x_hit.clone();
+                                                    let ox_move = origin_x_hit.clone();
+                                                    let ent_down = view_entity.clone();
+                                                    let ent_move = view_entity.clone();
+                                                    let ent_rclick = view_entity.clone();
+                                                    let rclick_key = json_key.clone();
+                                                    let code_offset = 8.0 + 3.0 + gutter_w + 10.0;
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "rline-{i}"
+                                                        )))
+                                                        .min_h(px(19.0))
+                                                        .w_full()
+                                                        .flex_shrink_0()
+                                                        .px(px(3.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(if is_caret_line {
+                                                            theme_copy.bg_subtle
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .cursor_text()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(12.0))
+                                                        .line_height(px(19.0))
+                                                        .flex()
+                                                        .items_start()
+                                                        .gap(px(10.0))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |ev, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let mx: f32 = ev.position.x.into();
+                                                                let rel_x = mx
+                                                                    - (ox_down.get() + code_offset);
+                                                                let col = x_to_char_col(
+                                                                    &line_owned,
+                                                                    rel_x,
+                                                                );
+                                                                let click_cnt = ev.click_count;
+                                                                let shift = ev.modifiers.shift;
+                                                                let line_for_dbl =
+                                                                    line_owned.clone();
+                                                                ent_down.update(cx, |app, cx| {
+                                                                    app.active_field =
+                                                                        ActiveField::None;
+                                                                    app.resp_ctx_menu = None;
+                                                                    if click_cnt >= 3 {
+                                                                        app.resp_sel_anchor =
+                                                                            Some((i, 0));
+                                                                        app.resp_sel_end = Some((
+                                                                            i,
+                                                                            line_for_dbl
+                                                                                .chars()
+                                                                                .count(),
+                                                                        ));
+                                                                        app.resp_selecting = false;
+                                                                    } else if click_cnt == 2 {
+                                                                        let (ws, we) =
+                                                                            word_bounds_at(
+                                                                                &line_for_dbl,
+                                                                                col,
+                                                                            );
+                                                                        app.resp_sel_anchor =
+                                                                            Some((i, ws));
+                                                                        app.resp_sel_end =
+                                                                            Some((i, we));
+                                                                        app.resp_selecting = false;
+                                                                    } else if shift
+                                                                        && app
+                                                                            .resp_sel_anchor
+                                                                            .is_some()
+                                                                    {
+                                                                        app.resp_sel_end =
+                                                                            Some((i, col));
+                                                                    } else {
+                                                                        app.resp_sel_anchor =
+                                                                            Some((i, col));
+                                                                        app.resp_sel_end =
+                                                                            Some((i, col));
+                                                                        app.resp_selecting = true;
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            },
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            move |ev, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let key = rclick_key.clone();
+                                                                let pos = ev.position;
+                                                                ent_rclick.update(cx, |app, cx| {
+                                                                    app.popup_menu =
+                                                                        PopupMenu::None;
+                                                                    app.ctx_menu = None;
+                                                                    app.tab_ctx_menu = None;
+                                                                    app.resp_ctx_menu = Some((
+                                                                        i, key, pos.x, pos.y,
+                                                                    ));
+                                                                    cx.notify();
+                                                                });
+                                                            },
+                                                        )
+                                                        .on_mouse_move(move |ev, _, cx| {
+                                                            let mx: f32 = ev.position.x.into();
+                                                            let rel_x = mx
+                                                                - (ox_move.get() + code_offset);
+                                                            let col = x_to_char_col(
+                                                                &line_owned_mv,
+                                                                rel_x,
+                                                            );
+                                                            ent_move.update(cx, |app, cx| {
+                                                                if app.resp_selecting
+                                                                    && app.resp_sel_end
+                                                                        != Some((i, col))
+                                                                {
+                                                                    app.resp_sel_end =
+                                                                        Some((i, col));
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(gutter_w))
+                                                                .flex_shrink_0()
+                                                                .text_right()
+                                                                .text_size(px(11.0))
+                                                                .text_color(if is_caret_line {
+                                                                    theme_copy.accent
+                                                                } else {
+                                                                    theme_copy.text_muted
+                                                                })
+                                                                .child(format!("{}", i + 1)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .child(
+                                                                    render_highlighted_line_with_cursor(
+                                                                        line,
+                                                                        lang_copy,
+                                                                        &theme_copy,
+                                                                        &needle_copy,
+                                                                        cursor_col,
+                                                                        sel_cols,
+                                                                        true,
+                                                                    ),
+                                                                )
+                                                                .when_some(note_text, |d, note| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .ml(px(6.0))
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(
+                                                                                theme_copy
+                                                                                    .text_muted,
+                                                                            )
+                                                                            .whitespace_nowrap()
+                                                                            .child(format!(
+                                                                                "// {note}"
+                                                                            )),
+                                                                    )
+                                                                }),
+                                                        )
+                                                }))
+                                                .into_any_element()
+                                        } else {
                                             uniform_list(
                                                 "resp-body-vlist",
                                                 line_count.max(1),
@@ -7509,6 +7729,7 @@ impl WePostApp {
                                                                 )))
                                                                 .h(px(19.0))
                                                                 .w_full()
+                                                                .overflow_hidden()
                                                                 .px(px(3.0))
                                                                 .rounded(px(3.0))
                                                                 .bg(if is_caret_line {
@@ -7523,9 +7744,7 @@ impl WePostApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap(px(10.0))
-                                                                .when(!wrap_on, |d| {
-                                                                    d.whitespace_nowrap()
-                                                                })
+                                                                .whitespace_nowrap()
                                                                 .on_mouse_down(
                                                                     MouseButton::Left,
                                                                     move |ev, _, cx| {
@@ -7662,6 +7881,7 @@ impl WePostApp {
                                                                         &needle_copy,
                                                                         cursor_col,
                                                                         sel_cols,
+                                                                        false,
                                                                     ),
                                                                 )
                                                                 .when_some(note_text, |d, note| {
@@ -7684,8 +7904,9 @@ impl WePostApp {
                                                 },
                                             )
                                             .flex_1()
-                                            .h_full(),
-                                        )
+                                            .h_full()
+                                            .into_any_element()
+                                        })
                                         .into_any_element()
                                 }
                             })

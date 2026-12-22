@@ -204,7 +204,7 @@ pub fn render_highlighted_line(
     theme: &AppTheme,
     search_needle: &str,
 ) -> AnyElement {
-    render_highlighted_line_with_cursor(line, lang, theme, search_needle, None, None)
+    render_highlighted_line_with_cursor(line, lang, theme, search_needle, None, None, false)
 }
 
 fn char_advance_px(c: char) -> f32 {
@@ -334,6 +334,7 @@ pub fn render_highlighted_line_with_cursor(
     search_needle: &str,
     cursor_col: Option<usize>,
     sel_cols: Option<(usize, usize)>,
+    wrap: bool,
 ) -> AnyElement {
     let pal = syntax_palette(theme);
     let tokens = match lang {
@@ -352,7 +353,8 @@ pub fn render_highlighted_line_with_cursor(
         return div()
             .min_w_0()
             .flex()
-            .flex_wrap()
+            .when(wrap, |d| d.flex_wrap())
+            .when(!wrap, |d| d.whitespace_nowrap())
             .when(matched, |d| d.bg(match_bg).rounded(px(3.0)))
             .children(tokens.into_iter().map(|(text, kind)| {
                 let color = match kind {
@@ -454,7 +456,8 @@ pub fn render_highlighted_line_with_cursor(
         .min_w_0()
         .flex()
         .items_center()
-        .flex_wrap()
+        .when(wrap, |d| d.flex_wrap())
+        .when(!wrap, |d| d.whitespace_nowrap())
         .when(matched, |d| d.bg(match_bg).rounded(px(3.0)))
         .children(children)
         .into_any_element()
