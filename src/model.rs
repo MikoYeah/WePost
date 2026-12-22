@@ -268,6 +268,8 @@ pub struct AppData {
     #[serde(default)]
     pub show_kv_description: bool,
     #[serde(default)]
+    pub auto_trace_header: bool,
+    #[serde(default)]
     pub trash: Vec<TreeNode>,
 }
 
@@ -447,6 +449,7 @@ impl Default for AppData {
             code_font_size: 12.0,
             compact_mode: false,
             show_kv_description: false,
+            auto_trace_header: false,
             trash: Vec::new(),
         }
     }

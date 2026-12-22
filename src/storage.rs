@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn app_data_dir() -> PathBuf {
+    // Portable mode: if `wepost-portable` marker exists next to executable, store data locally
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if parent.join("wepost-portable").exists() {
+                return parent.join("wepost-data");
+            }
+        }
+    }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("com.wepost.gpui")

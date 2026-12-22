@@ -25,6 +25,7 @@ sha2 = "0.10"
 hmac = "0.12"
 md-5 = "0.10"
 hex = "0.4"
+encoding_rs = "0.8"
 
 [profile.release]
 strip = true

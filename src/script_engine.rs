@@ -149,6 +149,9 @@ pub fn run_script(
 
     let mut engine = Engine::new();
     engine.set_max_operations(100_000);
+    engine.set_max_string_size(2 * 1024 * 1024);
+    engine.set_max_array_size(10_000);
+    engine.set_max_call_levels(32);
 
     // Environment helpers
     {

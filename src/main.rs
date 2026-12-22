@@ -354,6 +354,7 @@ struct WePostApp {
     model_gen_modal_open: bool,
     model_gen_lang: ModelLang,
     trash_modal_open: bool,
+    privacy_mask_mode: bool,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -576,6 +577,7 @@ impl WePostApp {
             model_gen_modal_open: false,
             model_gen_lang: ModelLang::Java,
             trash_modal_open: false,
+            privacy_mask_mode: false,
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -2222,6 +2224,20 @@ impl WePostApp {
         if raw_method == "GRPC" {
             self.execute_grpc_node(node, cx);
             return;
+        }
+        if self.data.auto_trace_header
+            && !node
+                .headers
+                .iter()
+                .any(|h| h.enabled && h.key.eq_ignore_ascii_case("traceparent"))
+        {
+            node.headers.push(KVItem {
+                id: new_id(),
+                key: "traceparent".to_string(),
+                value: security::generate_traceparent(),
+                enabled: true,
+                description: Some("W3C Auto TraceId".to_string()),
+            });
         }
 
         // 1. Execute Pre-request script if present
@@ -9916,6 +9932,23 @@ impl WePostApp {
                                                         }),
                                                     ),
                                             )
+                                            .when_some(
+                                                security::audit_response_leaks(&res.body).first().copied(),
+                                                |d, warn_txt| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.5))
+                                                            .bg(theme.bg_subtle)
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.status_err)
+                                                            .whitespace_nowrap()
+                                                            .child(format!("⚠️ {warn_txt}")),
+                                                    )
+                                                },
+                                            )
                                             .child(
                                                 div()
                                                     .id("btn-resp-model-gen")
@@ -12412,6 +12445,87 @@ impl WePostApp {
                                     this.cmd_query.clear();
                                     this.set_active_field(ActiveField::CmdPalette);
                                     cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-status-trace")
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(if self.data.auto_trace_header {
+                                theme.accent_soft
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .text_color(if self.data.auto_trace_header {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .whitespace_nowrap()
+                            .child(if self.data.auto_trace_header {
+                                "TraceId 开"
+                            } else {
+                                "TraceId"
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.data.auto_trace_header = !this.data.auto_trace_header;
+                                    this.persist();
+                                    this.show_toast(
+                                        if this.data.auto_trace_header {
+                                            "已开启 W3C traceparent 链路追踪头自动注入"
+                                        } else {
+                                            "已关闭 traceparent 自动注入"
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-status-privacy")
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(if self.privacy_mask_mode {
+                                theme.accent_soft
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .text_color(if self.privacy_mask_mode {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .whitespace_nowrap()
+                            .child(if self.privacy_mask_mode {
+                                "脱敏中"
+                            } else {
+                                "脱敏"
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.privacy_mask_mode = !this.privacy_mask_mode;
+                                    this.show_toast(
+                                        if this.privacy_mask_mode {
+                                            "已开启截屏脱敏模式"
+                                        } else {
+                                            "已退出截屏脱敏模式"
+                                        },
+                                        cx,
+                                    );
                                 }),
                             ),
                     )
@@ -15451,6 +15565,34 @@ impl WePostApp {
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.export_workspace_format("markdown", cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-doctor-check")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child("环境自检 (Doctor)")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let report = security::run_doctor_check(
+                                            &storage::app_data_dir(),
+                                            this.plugins.len(),
+                                        );
+                                        this.show_toast(report, cx);
                                     }),
                                 ),
                         )

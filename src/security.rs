@@ -4,8 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone)]
 pub struct SecretFinding {
     pub req_name: String,
+    #[allow(dead_code)]
     pub location: String,
     pub kind: &'static str,
+    #[allow(dead_code)]
     pub preview: String,
 }
 
@@ -148,9 +150,59 @@ pub fn generate_traceparent() -> String {
     format!("00-{}-{}-01", u1, &u2[..16])
 }
 
+/// Audit an HTTP response for accidental sensitive data leaks (stack traces, plaintext passwords).
+pub fn audit_response_leaks(body: &str) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    let sample = if body.len() > 32_768 {
+        &body[..32_768]
+    } else {
+        body
+    };
+    if sample.contains("java.lang.") && sample.contains("Exception")
+        || sample.contains("Traceback (most recent call last)")
+        || sample.contains("at com.") && sample.contains(".java:")
+    {
+        warnings.push("疑似泄露服务端内部异常堆栈");
+    }
+    if sample.contains("\"password\"") || sample.contains("\"passwd\"") {
+        warnings.push("响应体包含 password 字段，请确认已脱敏");
+    }
+    warnings
+}
+
+/// Run a quick local environment health check (Java, grpcurl, data dir).
+pub fn run_doctor_check(data_dir: &std::path::Path, plugin_count: usize) -> String {
+    let java_ok = std::process::Command::new("java")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let grpcurl_ok = std::process::Command::new("grpcurl")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    format!(
+        "Java: {} · grpcurl: {} · 插件: {} 个 · 数据目录: {}",
+        if java_ok { "✓" } else { "未安装" },
+        if grpcurl_ok { "✓" } else { "未安装" },
+        plugin_count,
+        data_dir.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audits_stack_traces_and_password_leaks() {
+        let w1 = audit_response_leaks("java.lang.NullPointerException\n\tat com.demo.Foo.bar(Foo.java:12)");
+        assert!(!w1.is_empty());
+        let w2 = audit_response_leaks("{\"user\":\"a\",\"password\":\"123456\"}");
+        assert!(!w2.is_empty());
+        assert!(audit_response_leaks("{\"code\":0,\"msg\":\"ok\"}").is_empty());
+    }
 
     #[test]
     fn generates_valid_w3c_traceparent() {

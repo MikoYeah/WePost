@@ -6143,6 +6143,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",
+ "encoding_rs",
  "futures-util",
  "gpui",
  "gpui_platform",

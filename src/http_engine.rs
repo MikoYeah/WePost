@@ -265,9 +265,31 @@ pub async fn execute_request_with_options(
         "系统代理 (Auto)".to_string()
     };
 
-    let client = client_builder
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let pool_key = format!(
+        "{proxy_mode}|{}|{}|{}|{}|{verify_ssl}|{timeout_secs}",
+        proxy_config.scheme,
+        proxy_config.host,
+        proxy_config.port,
+        proxy_config.username
+    );
+    static CLIENT_POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, reqwest::Client>>> =
+        std::sync::OnceLock::new();
+    let pool = CLIENT_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let client = if let Some(cached) = pool.lock().ok().and_then(|m| m.get(&pool_key).cloned()) {
+        cached
+    } else {
+        let built = client_builder
+            .pool_max_idle_per_host(16)
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+        if let Ok(mut m) = pool.lock() {
+            if m.len() > 24 {
+                m.clear();
+            }
+            m.insert(pool_key, built.clone());
+        }
+        built
+    };
 
     let mut req_builder = client.request(method.clone(), &url_with_params);
     let mut sent_headers: Vec<(String, String)> = Vec::new();
@@ -526,7 +548,7 @@ pub async fn execute_request_with_options(
             .bytes()
             .await
             .map_err(|e| format!("读取响应体失败: {e}"))?;
-        String::from_utf8_lossy(&bytes).to_string()
+        decode_response_bytes(&bytes, &content_type)
     };
 
     let download_ms = download_start.elapsed().as_millis() as u64;
@@ -569,6 +591,25 @@ pub async fn execute_request_with_options(
         cached_json: None,
     }
     .with_caches())
+}
+
+/// Decode HTTP response bytes using the charset declared in `Content-Type` (supporting GBK/GB18030/Shift-JIS/Latin1).
+pub fn decode_response_bytes(bytes: &[u8], content_type: &str) -> String {
+    let ct_lower = content_type.to_lowercase();
+    if let Some(pos) = ct_lower.find("charset=") {
+        let charset = ct_lower[pos + 8..]
+            .split(|c: char| c == ';' || c.is_whitespace() || c == '"' || c == '\'')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !charset.is_empty() && charset != "utf-8" && charset != "utf8" {
+            if let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) {
+                let (decoded, _, _) = enc.decode(bytes);
+                return decoded.into_owned();
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
 }
 
 pub fn build_curl_command(node: &TreeNode, env: Option<&EnvConfig>) -> String {
