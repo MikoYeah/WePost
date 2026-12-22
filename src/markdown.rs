@@ -404,6 +404,7 @@ pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
 }
 
 /// Render a single Markdown line as a rich WYSIWYG block (Typora Live Preview mode).
+#[allow(dead_code)]
 pub fn render_markdown_single_line(raw: &str, theme: &AppTheme) -> AnyElement {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

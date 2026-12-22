@@ -44,7 +44,7 @@ use icons::{icon_svg, WePostAssets};
 use ime::{char_idx_to_utf16, utf16_to_utf8_offset, utf8_byte_to_char_idx, ImeBridge};
 use importers::import_postman_or_openapi;
 use json_tree::{flatten_json_tree, JsonNodeKind};
-use markdown::{render_markdown, render_markdown_single_line, render_markdown_source_line};
+use markdown::{render_markdown, render_markdown_source_line};
 use mcp_server::run_mcp_http_server;
 use mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
 use model::{
@@ -147,8 +147,7 @@ enum SidebarTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DocsMode {
     Preview,
-    LiveEdit,
-    Source,
+    Edit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1240,29 +1239,7 @@ impl WePostApp {
     }
 
     fn docs_apply_format(&mut self, kind: &str, cx: &mut Context<Self>) {
-        if self.docs_mode == DocsMode::Source {
-            // Source mode: insert snippet at cursor
-            let snippet = match kind {
-                "h1" => "\n# 标题\n",
-                "h2" => "\n## 二级标题\n",
-                "h3" => "\n### 三级标题\n",
-                "bold" => "**粗体**",
-                "code" => "`code`",
-                "list" => "\n- 列表项",
-                "quote" => "\n> 引用说明",
-                "codeblock" => "\n```json\n{\n  \n}\n```\n",
-                "table" => "\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| id | string | 唯一标识 |\n",
-                _ => "",
-            };
-            if self.active_field != ActiveField::Docs {
-                self.set_active_field(ActiveField::Docs);
-            }
-            self.insert_at_cursor(snippet);
-            cx.notify();
-            return;
-        }
-
-        // Typora live mode: apply to focused line (or append new line)
+        // Apply formatting to focused line (or append new line) in Edit mode
         let mut lines = self.docs_lines();
         let idx = match self.active_field {
             ActiveField::DocsLine(i) if i < lines.len() => i,
@@ -6743,8 +6720,7 @@ impl WePostApp {
                                             .children(
                                                 [
                                                     (DocsMode::Preview, "预览"),
-                                                    (DocsMode::LiveEdit, "编辑"),
-                                                    (DocsMode::Source, "源码"),
+                                                    (DocsMode::Edit, "编辑"),
                                                 ]
                                                 .into_iter()
                                                 .map(|(mode, lbl)| {
@@ -6754,7 +6730,7 @@ impl WePostApp {
                                                             "btn-docs-mode-{mode:?}"
                                                         )))
                                                         .h(px(20.0))
-                                                        .px(px(7.0))
+                                                        .px(px(8.0))
                                                         .rounded(px(4.5))
                                                         .bg(if active {
                                                             theme.bg_surface
@@ -6794,17 +6770,15 @@ impl WePostApp {
                                                                                 ActiveField::None;
                                                                         }
                                                                     }
-                                                                    DocsMode::LiveEdit => {
-                                                                        if this.active_field
-                                                                            == ActiveField::Docs
-                                                                        {
-                                                                            this.active_field =
-                                                                                ActiveField::None;
-                                                                        }
-                                                                    }
-                                                                    DocsMode::Source => {
+                                                                    DocsMode::Edit => {
+                                                                        let last_idx = this
+                                                                            .docs_lines()
+                                                                            .len()
+                                                                            .saturating_sub(1);
                                                                         this.set_active_field(
-                                                                            ActiveField::Docs,
+                                                                            ActiveField::DocsLine(
+                                                                                last_idx,
+                                                                            ),
                                                                         );
                                                                     }
                                                                 }
@@ -6877,7 +6851,7 @@ impl WePostApp {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(theme.text_muted)
-                                            .child("暂无接口文档，点击右上角「编辑」或「源码」开始撰写")
+                                            .child("暂无接口文档，点击右上角「编辑」开始撰写")
                                             .into_any_element()
                                     } else {
                                         render_markdown(&docs_text, theme)
@@ -6885,21 +6859,14 @@ impl WePostApp {
                             )
                             .into_any_element(),
 
-                        DocsMode::Source => {
-                            // Borderless, integrated Source Mode with subtle line numbers
-                            let src_lines: Vec<String> = if docs_text.is_empty() {
-                                vec![String::new()]
-                            } else {
-                                docs_text.split('\n').map(str::to_string).collect()
-                            };
-                            let caret_text = if docs_focused {
-                                self.render_with_caret(&docs_text, true)
-                            } else {
-                                docs_text.clone()
-                            };
-                            let display_lines: Vec<String> =
-                                caret_text.split('\n').map(str::to_string).collect();
-                            let line_cnt = src_lines.len().max(display_lines.len());
+                        DocsMode::Edit => {
+                            // Borderless, line-numbered Markdown source editor — click any line to edit directly
+                            let _ = docs_focused;
+                            let src_lines = self.docs_lines();
+                            let last_idx = src_lines.len().saturating_sub(1);
+                            let is_empty_doc = src_lines.len() == 1
+                                && src_lines[0].is_empty()
+                                && !matches!(self.active_field, ActiveField::DocsLine(_));
                             div()
                                 .id("req-docs-editor")
                                 .flex_1()
@@ -6919,76 +6886,9 @@ impl WePostApp {
                                 .flex_col()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_active_field(ActiveField::Docs);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .when(self.docs_expanded, |d| d.max_w(px(860.0)).mx_auto())
-                                        .flex()
-                                        .flex_col()
-                                        .when(docs_text.is_empty() && !docs_focused, |d| {
-                                            d.text_color(theme.text_muted)
-                                                .child("# 接口说明\n\n点击此处编写 Markdown 源码...")
-                                        })
-                                        .when(!docs_text.is_empty() || docs_focused, |d| {
-                                            d.children((0..line_cnt).map(|li| {
-                                                let l = display_lines
-                                                    .get(li)
-                                                    .map(String::as_str)
-                                                    .unwrap_or("");
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_start()
-                                                    .gap(px(12.0))
-                                                    .child(
-                                                        div()
-                                                            .w(px(26.0))
-                                                            .flex_shrink_0()
-                                                            .text_right()
-                                                            .text_size(px(10.5))
-                                                            .text_color(theme.text_muted)
-                                                            .child(format!("{}", li + 1)),
-                                                    )
-                                                    .child(render_markdown_source_line(l, theme))
-                                            }))
-                                        }),
-                                )
-                                .into_any_element()
-                        }
-
-                        DocsMode::LiveEdit => {
-                            // Typora-style borderless Live WYSIWYG mode
-                            let md_lines = self.docs_lines();
-                            let last_line_idx = md_lines.len().saturating_sub(1);
-                            let is_empty_doc = md_lines.len() == 1
-                                && md_lines[0].trim().is_empty()
-                                && !matches!(self.active_field, ActiveField::DocsLine(_));
-                            div()
-                                .id("req-docs-preview")
-                                .flex_1()
-                                .w_full()
-                                .min_w_0()
-                                .min_h_0()
-                                .px(px(20.0))
-                                .py(px(16.0))
-                                .bg(theme.bg_surface)
-                                .overflow_y_scroll()
-                                .overflow_x_hidden()
-                                .flex()
-                                .flex_col()
-                                .cursor_text()
-                                .on_mouse_down(
-                                    MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.set_active_field(ActiveField::DocsLine(last_line_idx));
+                                        this.set_active_field(ActiveField::DocsLine(last_idx));
                                         cx.notify();
                                     }),
                                 )
@@ -6998,45 +6898,30 @@ impl WePostApp {
                                         .when(self.docs_expanded, |d| d.max_w(px(860.0)).mx_auto())
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
                                         .when(is_empty_doc, |d| {
-                                            d.child(
-                                                div()
-                                                    .py(px(4.0))
-                                                    .text_size(px(12.5))
-                                                    .text_color(theme.text_muted)
-                                                    .child("点击此处开始撰写文档（所见即所得，支持 # 标题、**粗体**、`代码`、- 列表、> 引用）..."),
-                                            )
+                                            d.text_color(theme.text_muted)
+                                                .child("# 接口说明\n\n点击此处编写 Markdown 文档...")
                                         })
                                         .when(!is_empty_doc, |d| {
-                                            d.children(md_lines.into_iter().enumerate().map(|(li, line)| {
-                                                let is_line_focused =
-                                                    self.active_field == ActiveField::DocsLine(li);
-                                                if is_line_focused {
-                                                    let trimmed = line.trim_start();
-                                                    let edit_size = if trimmed.starts_with("# ") {
-                                                        15.5
-                                                    } else if trimmed.starts_with("## ") {
-                                                        14.0
-                                                    } else if trimmed.starts_with("### ") {
-                                                        13.0
+                                            d.children(src_lines.into_iter().enumerate().map(
+                                                |(li, line)| {
+                                                    let is_line_focused = self.active_field
+                                                        == ActiveField::DocsLine(li);
+                                                    let display = if is_line_focused {
+                                                        self.render_with_caret(&line, true)
                                                     } else {
-                                                        12.5
+                                                        line
                                                     };
                                                     div()
                                                         .id(SharedString::from(format!(
-                                                            "md-live-line-{li}"
+                                                            "md-src-line-{li}"
                                                         )))
                                                         .w_full()
                                                         .min_w_0()
-                                                        .px(px(4.0))
-                                                        .py(px(1.5))
-                                                        .font_family("Menlo")
-                                                        .text_size(px(edit_size))
-                                                        .line_height(px(edit_size * 1.6))
-                                                        .text_color(theme.text_primary)
+                                                        .flex()
+                                                        .items_start()
+                                                        .gap(px(12.0))
                                                         .cursor_text()
-                                                        .child(self.render_with_caret(&line, true))
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(move |this, _, _, cx| {
@@ -7047,33 +6932,24 @@ impl WePostApp {
                                                                 cx.notify();
                                                             }),
                                                         )
-                                                        .into_any_element()
-                                                } else {
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "md-live-line-{li}"
-                                                        )))
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .px(px(4.0))
-                                                        .py(px(1.5))
-                                                        .cursor_text()
-                                                        .child(render_markdown_single_line(
-                                                            &line, theme,
+                                                        .child(
+                                                            div()
+                                                                .w(px(26.0))
+                                                                .flex_shrink_0()
+                                                                .text_right()
+                                                                .text_size(px(10.5))
+                                                                .text_color(if is_line_focused {
+                                                                    theme.accent
+                                                                } else {
+                                                                    theme.text_muted
+                                                                })
+                                                                .child(format!("{}", li + 1)),
+                                                        )
+                                                        .child(render_markdown_source_line(
+                                                            &display, theme,
                                                         ))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.set_active_field(
-                                                                    ActiveField::DocsLine(li),
-                                                                );
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                        .into_any_element()
-                                                }
-                                            }))
+                                                },
+                                            ))
                                         }),
                                 )
                                 .into_any_element()
