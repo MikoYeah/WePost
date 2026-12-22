@@ -15,10 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             arch: arm64
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             arch: x64
     runs-on: ${{ matrix.os }}
@@ -38,6 +38,9 @@ jobs:
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp "target/${{ matrix.target }}/release/wepost" "$APP_DIR/Contents/MacOS/wepost"
           chmod +x "$APP_DIR/Contents/MacOS/wepost"
+          if [ -f "assets/icons/icon.icns" ]; then
+            cp "assets/icons/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+          fi
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,6 +52,7 @@ jobs:
             <key>CFBundleVersion</key><string>${VERSION}</string>
             <key>CFBundleShortVersionString</key><string>${VERSION}</string>
             <key>CFBundleExecutable</key><string>wepost</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>

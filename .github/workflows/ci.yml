@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, gpui]
   pull_request:
     branches: [main]
 
@@ -11,33 +11,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  frontend:
-    name: Frontend Lint & Build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run build
-      - run: node --check cli/wepost.mjs && node --check cli/wepost-mcp.mjs
-
-  rust:
-    name: Rust Tests
-    runs-on: ubuntu-22.04
+  rust-test:
+    name: Rust Unit Tests (Pure Rust + GPUI)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Install Linux Tauri dependencies
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GPUI Linux system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
+            libvulkan-dev pkg-config
       - name: Run cargo test
-        working-directory: src-tauri
         run: cargo test

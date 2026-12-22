@@ -1,108 +1,89 @@
 # WePost
 
-A lightweight, native macOS API client crafted with **Tauri v2**, **Rust (`reqwest` / `tokio`)**, **React 19**, **Tailwind CSS v4**, and **CodeMirror 6**.
+> **极速、零账号、纯 Rust + GPUI 原生 GPU 渲染的全协议桌面 API 客户端**
+>
+> Cold start in **~0.2s** · Memory **45–95 MB** · Binary **~9–14 MB** · **100% Local-First & Offline**
 
-Fast startup, crisp native typography, and a ~5.7 MB macOS `.dmg` bundle — designed for calm, focused HTTP, SSE, and WebSocket debugging.
+[![Release](https://img.shields.io/github/v/release/MikoYeah/WePost?style=flat-square&color=6366f1)](https://github.com/MikoYeah/WePost/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/MikoYeah/WePost/ci.yml?style=flat-square&label=CI)](https://github.com/MikoYeah/WePost/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 
-## Highlights
+---
 
-- **Native & Ultra-Light**: Powered by Tauri v2 + Rust async networking (`reqwest` / `tokio`), with a ~5.7 MB Apple Silicon `.dmg` installer and low memory footprint.
-- **Refined macOS Workspace**:
-  - Attached browser-style tab strip with drag-to-reorder, right-click context menu, and quick tab switcher.
-  - Minimalist collection tree with smooth pointer-event drag & drop for reordering and moving requests/folders across collections.
-  - Independently collapsible Sidebar, Request, and Response panes that adapt seamlessly between vertical and horizontal split layouts.
-  - Graphite dark mode & light mode, bilingual UI (**English / 简体中文**), plus customizable UI/editor fonts, sizes, density, and tree indent.
-- **Focused Request Authoring**:
-  - Auto-expanding 4-column spreadsheet editors for Query Params, Headers, Form URL-Encoded, and Multipart Form (with inline file uploads) + Bulk Edit mode.
-  - **Native gRPC Workbench (`GRPC`)**: Built-in `.proto` parser, pure Protobuf binary wire codec over Rust HTTP/2 (TLS & plaintext `h2c`), sample JSON message generator, Metadata editor, Hex frame viewer, and optional `grpcurl` Server Reflection.
-  - Grouped Body selector (`Multipart Form`, `Form URL Encoded`, `JSON`, **`GraphQL` with Query/Variables split & Schema Introspection Explorer**, `Text`, `No Body`).
-  - Enterprise Authentication & Security: `Inherit` (collection/folder inheritance), `Bearer`, `Basic`, **`Digest` (RFC 7616 MD5/SHA-256 auto challenge-response)**, `API Key`, **`OAuth 2.0` (Client Credentials / Password / Auth Code + PKCE)**, **`AWS Signature v4` (WebCrypto HMAC-SHA256)**, Cookie Jar, Proxy modes, and **mTLS Client Certificates + Custom CA Root PEM**.
-  - Instant cURL paste & import, Postman Collection v2.x & OpenAPI 3.x / Swagger 2.0 JSON import, and **14-Language Code Generation** (`cURL`, `HTTPie`, `Fetch`, `Axios`, `Python requests`, `Go net/http`, `Rust reqwest`, `Java HttpClient`, `C# HttpClient`, `PHP cURL`, `Swift URLSession`, `Ruby Net::HTTP`, `Dart http`, `Raw HTTP/1.1`) with one-click `{{variable}}` toggle.
-- **Multi-Format Response Inspector & Timing Waterfall**:
-  - Automatic & manual format switching: `JSON`, `HTML`, `XML`, `JavaScript`, `Raw`, `Hex`, `Base64`, plus on-demand visual `Preview` for HTML, SVG, and images.
-  - **Request Timeline Waterfall & Wire Echo**: Real phase breakdown (`Prepare`, `DNS Lookup`, `Connect & TTFB`, `Download`), HTTP protocol & TLS badges, remote IP, proxy path, redirect chain, transfer sizes, and exact sent request headers/body echo.
-  - Trackpad pinch, `⌘ + Wheel`, and `⌘+ / ⌘- / ⌘0` font-size zoom with HUD feedback.
-  - Built-in search, word-wrap toggle, one-click download/copy, SSE event stream timeline, and WebSocket dual-pane debugging.
-- **Declarative Assertions, Data-Driven Runner & Zero-Dependency CLI**:
-  - **Assert Tab**: Zero-code declarative rules (`res.status`, `res.time`, `res.headers.*`, JSONPath `res.body.*`) with 15 operators and quick presets, round-tripping natively into `.wepost` files.
-  - Pre-request and post-response scripting with assertions, console output, and environment variable chaining.
-  - **Data-Driven Collection Runner**: Upload CSV or JSON datasets for multi-iteration testing and export standalone **JSON / HTML Test Reports**.
-- **AI-Native MCP Server (`cli/wepost-mcp.mjs`), Smart Updates & Cross-Platform Releases**:
-  - Zero-dependency **Model Context Protocol (MCP)** stdio server (`wepost_list_requests`, `wepost_get_request`, `wepost_list_environments`, `wepost_run_request`, `wepost_create_request`) so Antigravity, Claude Code, Cursor, or Codex can inspect, scaffold, and execute `.wepost` API tests directly.
-  - Built-in **Release Update Checker**: Quietly checks GitHub Releases, surfaces a subtle version indicator in the status bar, shows release notes, and downloads the exact matched installer for your OS & CPU architecture into `Downloads`.
-  - Built-in Script Standard Library (`wepost.uuid()`, `wepost.md5()`, `wepost.sha256()`, `wepost.hmacSha256()`, `wepost.base64Encode/Decode()`, `wepost.jsonPath()`, `wepost.sleep()`) — zero npm setup required.
-  - Automated `.github/workflows/release.yml` for cross-platform builds (**macOS Apple Silicon & Intel**, **Windows**, **Linux**).
+## ✨ 为什么选择 WePost？
 
-## Tech Stack
+| 维度 | **WePost (Pure Rust · GPUI)** | Postman / Apifox | Bruno / Insomnia |
+| :--- | :--- | :--- | :--- |
+| **底层架构** | **纯 Rust + GPUI (GPU 原生渲染)** | Electron + WebView | Electron + WebView |
+| **冷启动速度** | **~0.2 秒** | 3 ~ 6 秒 | 1.5 ~ 4 秒 |
+| **内存占用** | **45 ~ 95 MB** | 500 MB ~ 1.8 GB | 200 ~ 900 MB |
+| **登录与隐私** | **零账号、零云端强绑定、100% 离线** | 强制登录 + 云同步 | 本地 / 部分强登 |
+| **企业内网协议** | **原生支持 JRPC 插件 (Fat JAR) + WSDL/SOAP** | 不支持 / 需手拼 | 不支持 |
+| **响应字段注释** | **行内 `// 注释` + 工作区共享词典 + 一键生成实体** | 仅 Apifox Schema | 不支持 |
 
-- **Desktop / Backend**: Tauri v2, Rust (`reqwest`, `tokio`, `serde`)
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, CodeMirror 6, Lucide Icons
-- **Linting**: Oxlint
+---
 
-## Development
+## 🚀 核心特性
 
-### Prerequisites
+### 1. 全协议调试引擎
+- **HTTP / HTTPS / HTTP2**：全局 Keep-Alive 连接池复用、自动 GBK / GB18030 / Shift-JIS 字符集解码、双向参数与 URL 同步、批量粘贴与批量编辑、Form-Data / URL-Encoded / JSON / XML / Text。
+- **WebSocket (`WS`)**：基于纯 Rust `tokio-tungstenite` (`rustls`)，支持 `ws://` / `wss://` 实时双向消息流与自定义握手请求头。
+- **SSE 流式响应 (`SSE`)**：实时事件流解析，适配 AI / LLM 流式输出调试。
+- **GraphQL (`GQL`)**：专属 Query / Mutation + Variables (JSON) 上下双区编辑器。
+- **gRPC (`GRPC`)**：纯 Rust 本地 `.proto` 文件解析自动生成 JSON 模板 + Server Reflection 反射探测 + 明文 h2c / TLS 切换。
+- **WSDL / SOAP**：一键解析 WSDL 服务定义并生成可调用 SOAP 请求集合。
+- **私有协议插件（JRPC 等）**：支持外部插件与独立 Fat JAR 加载，轻松调试 Java 内部 RPC 服务。
 
-- Node.js 20+
-- Rust toolchain (stable)
-- Xcode Command Line Tools (macOS)
+### 2. 高效联调与开发提效
+- **响应字段行内 `// 注释` + 工作区共享词典**：在「响应示例」中为字段填写一次中文备注，同工作区所有接口响应自动显示行内 `// 注释`。
+- **一键生成强类型实体模型**：结合响应 JSON 与已填字段注释，一键生成 **Java Entity (`@Data` + Javadoc)**、**TypeScript Interface**、**Go Struct**、**Rust Struct**。
+- **JSONPath 实时提取过滤**：支持 `$.data.list[*].name`、`$..id` 实时过滤并一键复制。
+- **7 种语言调用代码生成**：一键生成并复制 `cURL`、`Java (OkHttp)`、`Java (Hutool)`、`Python (requests)`、`JS (fetch)`、`Go (net/http)`、`Rust (reqwest)`。
+- **智能编辑器体验**：无边框带行号高亮、JSON 代码块折叠（`▸`/`▾`）、实时 JSON 语法校验、括号/引号自动补全、跨行鼠标拖选与 `Shift+方向键` 选区、触控板双指捏合缩放、`{{` 环境变量实时补全、URL 栏粘贴 `curl` 自动识别。
+- **Cookie 自动捕获与可视化管理**：按域名自动捕获 `Set-Cookie` 并随请求携带，状态栏直达管理。
 
-### Commands
+### 3. 自动化测试、压测、Mock 与安全
+- **前置 / 后置脚本（Rhai 沙箱）**：内置 `md5` / `sha256` / `hmacSha256` / `base64` / `jsonPath` / `assertStatus` / `extract`，带操作步数与内存上限安全防护。
+- **跨集合编排（Flow Runner）+ 并发压测 + 本地 Mock Server + 内置 MCP Server**。
+- **安全体检与合规**：JWT 过期实时预警、硬编码 Token/密码/API Key 一键安全体检、响应异常堆栈/密码泄露提示、W3C `traceparent` 自动注入、截屏脱敏模式、回收站可视化还原、便携绿色版（`wepost-portable`）。
+- **多格式导入导出**：支持 Postman v2.1 / OpenAPI 3.0 / cURL / WSDL / 原 Vela·WePost 数据一键导入，以及 Postman v2.1 / OpenAPI 3.0 / Markdown API 文档 / Git 友好目录导出。
+
+---
+
+## 📦 下载与安装
+
+前往 [GitHub Releases](https://github.com/MikoYeah/WePost/releases) 下载对应平台安装包：
+
+- **macOS (Apple Silicon)**：`WePost-x.x.x-macos-arm64.dmg`
+- **macOS (Intel)**：`WePost-x.x.x-macos-x64.dmg`
+- **Windows (x64)**：`WePost-x.x.x-windows-x64.zip`
+- **Linux (x64)**：`WePost-x.x.x-linux-x64.tar.gz`
+
+> macOS 首次打开如提示「无法验证开发者」，在终端执行：
+> ```bash
+> xattr -cr /Applications/WePost.app
+> ```
+
+---
+
+## 🛠️ 从源码构建
+
+需要 Rust 1.85+（2024 Edition）：
 
 ```bash
-# Install dependencies
-npm install
-
-# Run in Tauri desktop dev mode
-npm run tauri dev
-
-# Build frontend & lint
-npm run build
-npm run lint
-
-# Start WePost MCP server for AI coding agents
-npm run mcp -- --workspace ./my-workspace
-
-# Run .wepost collection tests in CI / terminal
-npm run cli -- run ./my-workspace --env Local --reporter junit --output report.xml
-
-# Package macOS .dmg installer
-npm run tauri build -- --bundles dmg
+git clone https://github.com/MikoYeah/WePost.git
+cd WePost
+cargo run --release
 ```
 
-## Keyboard Shortcuts
+运行单元测试：
 
-| Shortcut | Action |
-| :--- | :--- |
-| `⌘ ↵` | Send request |
-| `⌘ S` | Save current request |
-| `⌘ K` | Command palette / quick switch |
-| `⌘ +` / `⌘ -` / `⌘ 0` | Zoom editor font size in / out / reset |
-| `⌘ B` | Toggle sidebar |
-| `⌘ \` | Toggle horizontal / vertical split layout |
+```bash
+cargo test
+```
 
-## Installation & Platform Notes
+---
 
-Download the latest native installer from [GitHub Releases](https://github.com/MikoYeah/WePost/releases):
+## 📄 开源协议
 
-- **macOS (`aarch64` / `x64` `.dmg`)**: If macOS Gatekeeper warns on first launch, right-click `WePost.app` → **Open**, or run `xattr -cr /Applications/WePost.app`.
-- **Windows (`x64` `.exe` / `.msi`)**: If Windows warns on unsigned open-source builds, check file Properties → **Unblock** or use the `.msi` installer.
-- **Linux (`.AppImage` / `.deb` / `.rpm`)**: Ready to run natively via WebKitGTK.
-
-## Code Signing & Privacy Policy
-
-- **Code Signing**: Free code signing for Windows open-source releases is being configured via [SignPath.io](https://about.signpath.io/) with certificates by [SignPath Foundation](https://signpath.org/).
-- **Team Roles**: Maintainer & Reviewer — `@MikoYeah`.
-- **Privacy**: WePost is a 100% local-first desktop API client. It collects zero analytics or telemetry. Network traffic is strictly limited to user-initiated API requests and optional checks against GitHub Releases for app updates.
-
-## License
-
-WePost is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only).
-
-Versions released before 2026-12-18 were available under the MIT License; that grant remains valid for those versions. From this change onward, the project is distributed under the GPL-3.0-only.
-
-Contributions are welcome and are accepted under our [Contributor License Agreement](CLA.md) — see [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Version
-
-Current release: **`v0.1.1`**
+[MIT License](LICENSE)
