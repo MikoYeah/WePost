@@ -204,6 +204,137 @@ pub fn render_highlighted_line(
     theme: &AppTheme,
     search_needle: &str,
 ) -> AnyElement {
+    render_highlighted_line_with_cursor(line, lang, theme, search_needle, None, None)
+}
+
+fn char_advance_px(c: char) -> f32 {
+    if c.is_ascii() {
+        7.22
+    } else {
+        12.0
+    }
+}
+
+/// Convert a horizontal pixel offset (relative to code start) into the nearest char column.
+pub fn x_to_char_col(line: &str, rel_x: f32) -> usize {
+    if rel_x <= 0.0 {
+        return 0;
+    }
+    let mut acc = 0.0_f32;
+    for (idx, ch) in line.chars().enumerate() {
+        let w = char_advance_px(ch);
+        if rel_x < acc + w * 0.5 {
+            return idx;
+        }
+        acc += w;
+    }
+    line.chars().count()
+}
+
+/// Select the word/value token around `col` on double-click.
+pub fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let is_word = |c: char| {
+        c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '@' | '$')
+    };
+    let mut idx = col.min(n.saturating_sub(1));
+    if !is_word(chars[idx]) && idx > 0 && is_word(chars[idx - 1]) {
+        idx -= 1;
+    }
+    if !is_word(chars[idx]) {
+        return (idx, (idx + 1).min(n));
+    }
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < n && is_word(chars[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Extract unique JSON field names with their type and sample value for the field-notes table.
+pub fn extract_json_fields(val: &serde_json::Value) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    fn walk(
+        v: &serde_json::Value,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<(String, String, String)>,
+        limit: usize,
+    ) {
+        if out.len() >= limit {
+            return;
+        }
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    if seen.insert(k.clone()) {
+                        let (ty, sample) = match child {
+                            serde_json::Value::String(s) => {
+                                let preview: String = s.chars().take(36).collect();
+                                ("string", preview)
+                            }
+                            serde_json::Value::Number(n) => ("number", n.to_string()),
+                            serde_json::Value::Bool(b) => ("boolean", b.to_string()),
+                            serde_json::Value::Null => ("null", "null".to_string()),
+                            serde_json::Value::Array(a) => ("array", format!("[{} 项]", a.len())),
+                            serde_json::Value::Object(o) => ("object", format!("{{{} 字段}}", o.len())),
+                        };
+                        out.push((k.clone(), ty.to_string(), sample));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                    walk(child, seen, out, limit);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr.iter().take(5) {
+                    walk(item, seen, out, limit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk(val, &mut seen, &mut out, 300);
+    out
+}
+
+fn render_caret(color: Hsla) -> AnyElement {
+    div()
+        .relative()
+        .w(px(0.0))
+        .h(px(16.0))
+        .child(
+            div()
+                .absolute()
+                .left(px(-0.5))
+                .top(px(0.5))
+                .w(px(1.5))
+                .h(px(15.0))
+                .rounded(px(1.0))
+                .bg(color),
+        )
+        .into_any_element()
+}
+
+pub fn render_highlighted_line_with_cursor(
+    line: &str,
+    lang: &str,
+    theme: &AppTheme,
+    search_needle: &str,
+    cursor_col: Option<usize>,
+    sel_cols: Option<(usize, usize)>,
+) -> AnyElement {
     let pal = syntax_palette(theme);
     let tokens = match lang {
         "json" => tokenize_json_line(line),
@@ -216,24 +347,116 @@ pub fn render_highlighted_line(
     let mut match_bg = theme.status_warn;
     match_bg.a = if theme.is_dark { 0.20 } else { 0.16 };
 
+    // Fast path: no caret and no character selection on this line
+    if cursor_col.is_none() && sel_cols.is_none() {
+        return div()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .when(matched, |d| d.bg(match_bg).rounded(px(3.0)))
+            .children(tokens.into_iter().map(|(text, kind)| {
+                let color = match kind {
+                    TokKind::Key => pal.key,
+                    TokKind::Str => pal.string,
+                    TokKind::Num => pal.number,
+                    TokKind::Kw => pal.keyword,
+                    TokKind::Punct => pal.punct,
+                    TokKind::Tag => pal.tag,
+                    TokKind::Attr => pal.attr,
+                    TokKind::Plain => pal.plain,
+                };
+                div().text_color(color).child(text)
+            }))
+            .into_any_element();
+    }
+
+    let mut sel_bg = theme.accent;
+    sel_bg.a = if theme.is_dark { 0.34 } else { 0.22 };
+    let (s_lo, s_hi) = sel_cols.unwrap_or((0, 0));
+    let has_sel = s_hi > s_lo;
+
+    let mut children: Vec<AnyElement> = Vec::new();
+    let mut col = 0usize;
+    let mut caret_placed = false;
+
+    for (text, kind) in tokens {
+        let color = match kind {
+            TokKind::Key => pal.key,
+            TokKind::Str => pal.string,
+            TokKind::Num => pal.number,
+            TokKind::Kw => pal.keyword,
+            TokKind::Punct => pal.punct,
+            TokKind::Tag => pal.tag,
+            TokKind::Attr => pal.attr,
+            TokKind::Plain => pal.plain,
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let tok_len = chars.len();
+        let tok_end = col + tok_len;
+
+        let intersects_sel = has_sel && tok_end > s_lo && col < s_hi;
+        let contains_caret = cursor_col.is_some_and(|c| c >= col && c < tok_end);
+
+        if !intersects_sel && !contains_caret {
+            children.push(div().text_color(color).child(text).into_any_element());
+            col = tok_end;
+            continue;
+        }
+
+        // Split token at selection and caret boundaries
+        let mut pts = vec![0usize, tok_len];
+        if has_sel {
+            if s_lo > col && s_lo < tok_end {
+                pts.push(s_lo - col);
+            }
+            if s_hi > col && s_hi < tok_end {
+                pts.push(s_hi - col);
+            }
+        }
+        if let Some(c) = cursor_col {
+            if c >= col && c <= tok_end {
+                pts.push(c - col);
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+
+        for win in pts.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            let abs_a = col + a;
+            if cursor_col == Some(abs_a) && !caret_placed {
+                children.push(render_caret(theme.accent));
+                caret_placed = true;
+            }
+            if b > a {
+                let seg: String = chars[a..b].iter().collect();
+                let in_sel = has_sel && abs_a >= s_lo && (col + b) <= s_hi;
+                children.push(
+                    div()
+                        .text_color(color)
+                        .when(in_sel, |d| d.bg(sel_bg).rounded(px(2.0)))
+                        .child(seg)
+                        .into_any_element(),
+                );
+            }
+        }
+        col = tok_end;
+    }
+
+    if let Some(c) = cursor_col {
+        if !caret_placed && c >= col {
+            children.push(render_caret(theme.accent));
+        }
+    }
+
     div()
         .min_w_0()
         .flex()
+        .items_center()
         .flex_wrap()
         .when(matched, |d| d.bg(match_bg).rounded(px(3.0)))
-        .children(tokens.into_iter().map(|(text, kind)| {
-            let color = match kind {
-                TokKind::Key => pal.key,
-                TokKind::Str => pal.string,
-                TokKind::Num => pal.number,
-                TokKind::Kw => pal.keyword,
-                TokKind::Punct => pal.punct,
-                TokKind::Tag => pal.tag,
-                TokKind::Attr => pal.attr,
-                TokKind::Plain => pal.plain,
-            };
-            div().text_color(color).child(text)
-        }))
+        .children(children)
         .into_any_element()
 }
 
@@ -289,5 +512,15 @@ mod tests {
         assert_eq!(extract_json_key(r#"  "just a string element","#), None);
         assert_eq!(extract_json_key("  {"), None);
         assert_eq!(extract_json_key("  }"), None);
+    }
+
+    #[test]
+    fn word_bounds_and_x_to_col_work() {
+        let line = r#"    "oaApplyNo": "HDY-TR-202600003","#;
+        let (s, e) = word_bounds_at(line, 20);
+        let word: String = line.chars().skip(s).take(e - s).collect();
+        assert_eq!(word, "HDY-TR-202600003");
+        assert_eq!(x_to_char_col(line, 0.0), 0);
+        assert!(x_to_char_col(line, 1000.0) == line.chars().count());
     }
 }

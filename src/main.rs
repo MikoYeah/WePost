@@ -21,14 +21,17 @@ mod wsdl;
 
 use curl_import::{parse_curl_to_node, rebuild_url_with_params, split_url_query};
 use gpui::{
-    div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds, BoxShadow,
+    canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds, BoxShadow,
     ClipboardItem, Context, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, Menu,
     MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle,
     SharedString, SpringAnimation, TitlebarOptions, UTF16Selection, Window, WindowAppearance,
     WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use highlight::{detect_body_lang, extract_json_key, render_highlighted_line};
+use highlight::{
+    detect_body_lang, extract_json_fields, extract_json_key, render_highlighted_line,
+    render_highlighted_line_with_cursor, word_bounds_at, x_to_char_col,
+};
 use http_engine::{
     build_curl_command, check_latest_release, execute_request, execute_request_with_options,
     extract_set_cookies, format_bytes, run_load_benchmark, test_proxy_connection, BenchReport,
@@ -99,6 +102,7 @@ enum RespTab {
     Body,
     Headers,
     Scripts,
+    Example,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,9 +195,11 @@ struct WePostApp {
     resp_search: String,
     resp_wrap: bool,
     resp_tree_mode: bool,
-    resp_sel_anchor: Option<usize>,
-    resp_sel_end: Option<usize>,
+    resp_sel_anchor: Option<(usize, usize)>,
+    resp_sel_end: Option<(usize, usize)>,
     resp_selecting: bool,
+    resp_code_origin_x: std::rc::Rc<std::cell::Cell<f32>>,
+    resp_ctx_menu: Option<(usize, Option<String>, Pixels, Pixels)>,
     json_collapsed: HashSet<String>,
     expanded: HashSet<String>,
     open_tabs: Vec<String>,
@@ -370,6 +376,8 @@ impl WePostApp {
             resp_sel_anchor: None,
             resp_sel_end: None,
             resp_selecting: false,
+            resp_code_origin_x: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            resp_ctx_menu: None,
             json_collapsed: HashSet::new(),
             expanded,
             open_tabs,
@@ -860,35 +868,8 @@ impl WePostApp {
             req.saved_example = Some(sample);
         }
         self.persist();
-        self.show_toast("已保存为响应示例（下次离线也可查看并带字段备注）", cx);
-    }
-
-    fn load_saved_example(&mut self, cx: &mut Context<Self>) {
-        let Some(req) = self.active_request() else {
-            return;
-        };
-        let Some(sample) = req.saved_example.clone() else {
-            return;
-        };
-        let req_id = req.id.clone();
-        let size_bytes = sample.len();
-        let data = model::HttpResponseData {
-            status: 200,
-            status_text: "Saved Example".to_string(),
-            duration_ms: 0,
-            size_bytes,
-            headers: vec![],
-            body: sample.clone(),
-            formatted_body: sample,
-            content_type: "application/json".to_string(),
-            final_url: req.url_str().to_string(),
-            cached_pretty_lines: Arc::new(Vec::new()),
-            cached_raw_lines: Arc::new(Vec::new()),
-            cached_json: None,
-        }
-        .with_caches();
-        self.responses.insert(req_id, ResponseState::Success(data));
-        cx.notify();
+        self.resp_tab = RespTab::Example;
+        self.show_toast("已保存到「示例与注释」，可直接在字段表中填写备注", cx);
     }
 
     fn open_field_note_modal(&mut self, field_key: String, cx: &mut Context<Self>) {
@@ -1696,35 +1677,65 @@ impl WePostApp {
         self.persist();
     }
 
-    fn copy_selected_response_lines(&mut self, cx: &mut Context<Self>) -> bool {
-        let (Some(a), Some(b)) = (self.resp_sel_anchor, self.resp_sel_end) else {
-            return false;
-        };
-        let lo = a.min(b);
-        let hi = a.max(b);
-        let Some(req_id) = self.active_req_id.as_deref() else {
-            return false;
-        };
-        let Some(ResponseState::Success(res)) = self.responses.get(req_id) else {
-            return false;
+    fn active_response_lines(&self) -> Option<Vec<String>> {
+        let req_id = self.active_req_id.as_deref()?;
+        let ResponseState::Success(res) = self.responses.get(req_id)? else {
+            return None;
         };
         let content = if self.resp_raw_mode {
             &res.body
         } else {
             &res.formatted_body
         };
-        let picked: Vec<&str> = content
-            .lines()
-            .enumerate()
-            .filter(|(i, _)| *i >= lo && *i <= hi)
-            .map(|(_, l)| l)
-            .collect();
-        if picked.is_empty() {
+        Some(content.lines().map(str::to_string).collect())
+    }
+
+    fn copy_selected_response_lines(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(a), Some(b)) = (self.resp_sel_anchor, self.resp_sel_end) else {
+            return false;
+        };
+        let Some(lines) = self.active_response_lines() else {
+            return false;
+        };
+        if lines.is_empty() {
             return false;
         }
-        let count = picked.len();
-        cx.write_to_clipboard(ClipboardItem::new_string(picked.join("\n")));
-        self.show_toast(format!("已复制选中的 {count} 行"), cx);
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if start == end {
+            // Empty caret: copy the whole current line
+            let Some(line) = lines.get(start.0) else {
+                return false;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+            self.show_toast(format!("已复制第 {} 行", start.0 + 1), cx);
+            return true;
+        }
+        let text = if start.0 == end.0 {
+            let line = lines.get(start.0).map(String::as_str).unwrap_or("");
+            line.chars()
+                .skip(start.1)
+                .take(end.1.saturating_sub(start.1))
+                .collect::<String>()
+        } else {
+            let mut out = Vec::new();
+            for row in start.0..=end.0.min(lines.len().saturating_sub(1)) {
+                let line = &lines[row];
+                if row == start.0 {
+                    out.push(line.chars().skip(start.1).collect::<String>());
+                } else if row == end.0 {
+                    out.push(line.chars().take(end.1).collect::<String>());
+                } else {
+                    out.push(line.clone());
+                }
+            }
+            out.join("\n")
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let char_count = text.chars().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast(format!("已复制选中的 {char_count} 个字符"), cx);
         true
     }
 
@@ -2400,36 +2411,77 @@ impl WePostApp {
         }
 
         if self.active_field == ActiveField::None {
-            if ks.key == "up" {
-                if let Some(cur) = self.resp_sel_end.or(self.resp_sel_anchor) {
-                    let next = cur.saturating_sub(1);
-                    if ks.modifiers.shift {
-                        self.resp_sel_end = Some(next);
-                    } else {
-                        self.resp_sel_anchor = Some(next);
-                        self.resp_sel_end = Some(next);
+            if cmd && ks.key.eq_ignore_ascii_case("a") && self.resp_sel_end.is_some() {
+                if let Some(lines) = self.active_response_lines() {
+                    if !lines.is_empty() {
+                        let last_row = lines.len() - 1;
+                        let last_col = lines[last_row].chars().count();
+                        self.resp_sel_anchor = Some((0, 0));
+                        self.resp_sel_end = Some((last_row, last_col));
+                        cx.notify();
                     }
-                    cx.notify();
                 }
                 return;
             }
-            if ks.key == "down" {
-                if let Some(cur) = self.resp_sel_end.or(self.resp_sel_anchor) {
-                    let next = cur + 1;
-                    if ks.modifiers.shift {
-                        self.resp_sel_end = Some(next);
-                    } else {
-                        self.resp_sel_anchor = Some(next);
-                        self.resp_sel_end = Some(next);
+            if let Some((row, col)) = self.resp_sel_end.or(self.resp_sel_anchor) {
+                if let Some(lines) = self.active_response_lines() {
+                    let max_row = lines.len().saturating_sub(1);
+                    let cur_len = lines.get(row).map(|l| l.chars().count()).unwrap_or(0);
+                    let next_pos = match ks.key.as_str() {
+                        "left" if cmd => Some((row, 0)),
+                        "right" if cmd => Some((row, cur_len)),
+                        "left" => {
+                            if col > 0 {
+                                Some((row, col - 1))
+                            } else if row > 0 {
+                                let prev_len = lines[row - 1].chars().count();
+                                Some((row - 1, prev_len))
+                            } else {
+                                Some((0, 0))
+                            }
+                        }
+                        "right" => {
+                            if col < cur_len {
+                                Some((row, col + 1))
+                            } else if row < max_row {
+                                Some((row + 1, 0))
+                            } else {
+                                Some((row, cur_len))
+                            }
+                        }
+                        "up" => {
+                            let nr = row.saturating_sub(1);
+                            let nl = lines.get(nr).map(|l| l.chars().count()).unwrap_or(0);
+                            Some((nr, col.min(nl)))
+                        }
+                        "down" => {
+                            let nr = (row + 1).min(max_row);
+                            let nl = lines.get(nr).map(|l| l.chars().count()).unwrap_or(0);
+                            Some((nr, col.min(nl)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(pos) = next_pos {
+                        if ks.modifiers.shift {
+                            if self.resp_sel_anchor.is_none() {
+                                self.resp_sel_anchor = Some((row, col));
+                            }
+                            self.resp_sel_end = Some(pos);
+                        } else {
+                            self.resp_sel_anchor = Some(pos);
+                            self.resp_sel_end = Some(pos);
+                        }
+                        cx.notify();
+                        return;
                     }
-                    cx.notify();
                 }
-                return;
             }
-            if ks.key == "escape" && self.resp_sel_anchor.is_some() {
+            if ks.key == "escape" && (self.resp_sel_anchor.is_some() || self.resp_ctx_menu.is_some())
+            {
                 self.resp_sel_anchor = None;
                 self.resp_sel_end = None;
                 self.resp_selecting = false;
+                self.resp_ctx_menu = None;
                 cx.notify();
             }
             return;
@@ -6044,6 +6096,26 @@ impl WePostApp {
                                             }
                                         },
                                     ),
+                                    (
+                                        RespTab::Example,
+                                        {
+                                            let has_ex = self
+                                                .active_request()
+                                                .and_then(|r| r.saved_example.as_ref())
+                                                .is_some();
+                                            let note_n = self
+                                                .active_request()
+                                                .map(|r| r.response_notes.len())
+                                                .unwrap_or(0);
+                                            if note_n > 0 {
+                                                format!("示例与注释 ({note_n})")
+                                            } else if has_ex {
+                                                "示例与注释 ●".to_string()
+                                            } else {
+                                                "示例与注释".to_string()
+                                            }
+                                        },
+                                    ),
                                 ]
                                 .into_iter()
                                 .map(|(tab, label)| {
@@ -6241,7 +6313,10 @@ impl WePostApp {
                         _ => div().into_any_element(),
                     }),
             )
-            .child(match state {
+            .child(if self.resp_tab == RespTab::Example {
+                self.render_example_and_notes_pane(theme, cx).into_any_element()
+            } else {
+                match state {
                 ResponseState::Idle => {
                     let has_example = self
                         .active_request()
@@ -6315,7 +6390,8 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.load_saved_example(cx);
+                                            this.resp_tab = RespTab::Example;
+                                            cx.notify();
                                         }),
                                     ),
                             )
@@ -6509,7 +6585,15 @@ impl WePostApp {
                                             .when_some(
                                                 self.resp_sel_anchor.zip(self.resp_sel_end),
                                                 |d, (a, b)| {
-                                                    let n = a.abs_diff(b) + 1;
+                                                    let label = if a == b {
+                                                        format!("第 {} 行 · 第 {} 列", b.0 + 1, b.1 + 1)
+                                                    } else if a.0 == b.0 {
+                                                        let chars = a.1.abs_diff(b.1);
+                                                        format!("已选 {chars} 字 · 复制")
+                                                    } else {
+                                                        let rows = a.0.abs_diff(b.0) + 1;
+                                                        format!("已选 {rows} 行 · 复制")
+                                                    };
                                                     d.child(
                                                         div()
                                                             .id("btn-copy-sel-lines")
@@ -6522,7 +6606,7 @@ impl WePostApp {
                                                             .text_size(px(10.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(theme.accent)
-                                                            .child(format!("已选 {n} 行 · 复制"))
+                                                            .child(label)
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 cx.listener(|this, _, _, cx| {
@@ -6877,12 +6961,16 @@ impl WePostApp {
                                     let needle_copy = self.resp_search.clone();
                                     let lang_copy = lang;
                                     let wrap_on = self.resp_wrap;
-                                    let sel_range = self
+                                    let sel_bounds = self
                                         .resp_sel_anchor
                                         .zip(self.resp_sel_end)
-                                        .map(|(a, b)| a.min(b)..=a.max(b));
+                                        .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+                                    let caret_pos = self.resp_sel_end;
+                                    let origin_x_paint = self.resp_code_origin_x.clone();
+                                    let origin_x_hit = self.resp_code_origin_x.clone();
                                     let view_entity = cx.entity().clone();
                                     div()
+                                        .relative()
                                         .flex_1()
                                         .min_h_0()
                                         .w_full()
@@ -6890,6 +6978,18 @@ impl WePostApp {
                                         .px(px(8.0))
                                         .flex()
                                         .flex_col()
+                                        .child(
+                                            // Invisible layout probe to capture exact code area left X
+                                            canvas(
+                                                move |bounds, _window, _cx| {
+                                                    let left: f32 = bounds.origin.x.into();
+                                                    origin_x_paint.set(left);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
                                         .child(
                                             uniform_list(
                                                 "resp-body-vlist",
@@ -6901,22 +7001,56 @@ impl WePostApp {
                                                                 .get(i)
                                                                 .map(String::as_str)
                                                                 .unwrap_or("");
-                                                            let is_sel = sel_range
-                                                                .as_ref()
-                                                                .is_some_and(|r| r.contains(&i));
+                                                            let line_len = line.chars().count();
+                                                            let is_caret_line = caret_pos
+                                                                .is_some_and(|(r, _)| r == i);
+                                                            let cursor_col = caret_pos
+                                                                .filter(|(r, _)| *r == i)
+                                                                .map(|(_, c)| c.min(line_len));
+                                                            let sel_cols = sel_bounds.and_then(
+                                                                |(s, e)| {
+                                                                    if s == e || i < s.0 || i > e.0
+                                                                    {
+                                                                        None
+                                                                    } else if s.0 == e.0 {
+                                                                        Some((
+                                                                            s.1.min(line_len),
+                                                                            e.1.min(line_len),
+                                                                        ))
+                                                                    } else if i == s.0 {
+                                                                        Some((
+                                                                            s.1.min(line_len),
+                                                                            line_len,
+                                                                        ))
+                                                                    } else if i == e.0 {
+                                                                        Some((0, e.1.min(line_len)))
+                                                                    } else {
+                                                                        Some((0, line_len))
+                                                                    }
+                                                                },
+                                                            );
                                                             let json_key = if lang_copy == "json" {
-                                                                extract_json_key(line).map(str::to_string)
+                                                                extract_json_key(line)
+                                                                    .map(str::to_string)
                                                             } else {
                                                                 None
                                                             };
                                                             let note_text = json_key
                                                                 .as_deref()
-                                                                .and_then(|k| notes_for_vlist.get(k))
+                                                                .and_then(|k| {
+                                                                    notes_for_vlist.get(k)
+                                                                })
                                                                 .cloned();
-                                                            let has_note = note_text.is_some();
+                                                            let line_owned = line.to_string();
+                                                            let line_owned_mv = line_owned.clone();
+                                                            let ox_down = origin_x_hit.clone();
+                                                            let ox_move = origin_x_hit.clone();
                                                             let ent_down = view_entity.clone();
                                                             let ent_move = view_entity.clone();
-                                                            let ent_note = view_entity.clone();
+                                                            let ent_rclick = view_entity.clone();
+                                                            let rclick_key = json_key.clone();
+                                                            let code_offset =
+                                                                8.0 + 3.0 + gutter_w + 10.0;
                                                             div()
                                                                 .id(SharedString::from(format!(
                                                                     "rline-{i}"
@@ -6925,8 +7059,8 @@ impl WePostApp {
                                                                 .w_full()
                                                                 .px(px(3.0))
                                                                 .rounded(px(3.0))
-                                                                .bg(if is_sel {
-                                                                    theme_copy.accent_soft
+                                                                .bg(if is_caret_line {
+                                                                    theme_copy.bg_subtle
                                                                 } else {
                                                                     gpui::transparent_black()
                                                                 })
@@ -6944,23 +7078,49 @@ impl WePostApp {
                                                                     MouseButton::Left,
                                                                     move |ev, _, cx| {
                                                                         cx.stop_propagation();
+                                                                        let mx: f32 =
+                                                                            ev.position.x.into();
+                                                                        let rel_x = mx
+                                                                            - (ox_down.get()
+                                                                                + code_offset);
+                                                                        let col = x_to_char_col(
+                                                                            &line_owned,
+                                                                            rel_x,
+                                                                        );
+                                                                        let click_cnt =
+                                                                            ev.click_count;
+                                                                        let shift =
+                                                                            ev.modifiers.shift;
+                                                                        let line_for_dbl =
+                                                                            line_owned.clone();
                                                                         ent_down.update(
                                                                             cx,
                                                                             |app, cx| {
                                                                                 app.active_field =
                                                                                     ActiveField::None;
-                                                                                if ev.modifiers.shift
+                                                                                app.resp_ctx_menu =
+                                                                                    None;
+                                                                                if click_cnt >= 3 {
+                                                                                    app.resp_sel_anchor = Some((i, 0));
+                                                                                    app.resp_sel_end = Some((i, line_for_dbl.chars().count()));
+                                                                                    app.resp_selecting = false;
+                                                                                } else if click_cnt == 2 {
+                                                                                    let (ws, we) = word_bounds_at(&line_for_dbl, col);
+                                                                                    app.resp_sel_anchor = Some((i, ws));
+                                                                                    app.resp_sel_end = Some((i, we));
+                                                                                    app.resp_selecting = false;
+                                                                                } else if shift
                                                                                     && app
                                                                                         .resp_sel_anchor
                                                                                         .is_some()
                                                                                 {
                                                                                     app.resp_sel_end =
-                                                                                        Some(i);
+                                                                                        Some((i, col));
                                                                                 } else {
                                                                                     app.resp_sel_anchor =
-                                                                                        Some(i);
+                                                                                        Some((i, col));
                                                                                     app.resp_sel_end =
-                                                                                        Some(i);
+                                                                                        Some((i, col));
                                                                                     app.resp_selecting =
                                                                                         true;
                                                                                 }
@@ -6969,17 +7129,57 @@ impl WePostApp {
                                                                         );
                                                                     },
                                                                 )
+                                                                .on_mouse_down(
+                                                                    MouseButton::Right,
+                                                                    move |ev, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let key =
+                                                                            rclick_key.clone();
+                                                                        let pos = ev.position;
+                                                                        ent_rclick.update(
+                                                                            cx,
+                                                                            |app, cx| {
+                                                                                app.popup_menu =
+                                                                                    PopupMenu::None;
+                                                                                app.ctx_menu = None;
+                                                                                app.tab_ctx_menu =
+                                                                                    None;
+                                                                                app.resp_ctx_menu =
+                                                                                    Some((
+                                                                                        i,
+                                                                                        key,
+                                                                                        pos.x,
+                                                                                        pos.y,
+                                                                                    ));
+                                                                                cx.notify();
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
                                                                 .on_mouse_move(
-                                                                    move |_, _, cx| {
+                                                                    move |ev, _, cx| {
+                                                                        let mx: f32 =
+                                                                            ev.position.x.into();
+                                                                        let rel_x = mx
+                                                                            - (ox_move.get()
+                                                                                + code_offset);
+                                                                        let col = x_to_char_col(
+                                                                            &line_owned_mv,
+                                                                            rel_x,
+                                                                        );
                                                                         ent_move.update(
                                                                             cx,
                                                                             |app, cx| {
                                                                                 if app.resp_selecting
                                                                                     && app.resp_sel_end
-                                                                                        != Some(i)
+                                                                                        != Some((
+                                                                                            i, col,
+                                                                                        ))
                                                                                 {
                                                                                     app.resp_sel_end =
-                                                                                        Some(i);
+                                                                                        Some((
+                                                                                            i, col,
+                                                                                        ));
                                                                                     cx.notify();
                                                                                 }
                                                                             },
@@ -6992,67 +7192,41 @@ impl WePostApp {
                                                                         .flex_shrink_0()
                                                                         .text_right()
                                                                         .text_size(px(11.0))
-                                                                        .text_color(if is_sel {
-                                                                            theme_copy.accent
-                                                                        } else {
-                                                                            theme_copy.text_muted
-                                                                        })
+                                                                        .text_color(
+                                                                            if is_caret_line {
+                                                                                theme_copy.accent
+                                                                            } else {
+                                                                                theme_copy
+                                                                                    .text_muted
+                                                                            },
+                                                                        )
                                                                         .child(format!("{}", i + 1)),
                                                                 )
-                                                                .child(render_highlighted_line(
-                                                                    line,
-                                                                    lang_copy,
-                                                                    &theme_copy,
-                                                                    &needle_copy,
-                                                                ))
+                                                                .child(
+                                                                    render_highlighted_line_with_cursor(
+                                                                        line,
+                                                                        lang_copy,
+                                                                        &theme_copy,
+                                                                        &needle_copy,
+                                                                        cursor_col,
+                                                                        sel_cols,
+                                                                    ),
+                                                                )
                                                                 .when_some(note_text, |d, note| {
                                                                     d.child(
                                                                         div()
                                                                             .ml(px(6.0))
                                                                             .text_size(px(11.0))
-                                                                            .text_color(theme_copy.text_muted)
+                                                                            .text_color(
+                                                                                theme_copy
+                                                                                    .text_muted,
+                                                                            )
                                                                             .whitespace_nowrap()
-                                                                            .child(format!("// {note}")),
+                                                                            .child(format!(
+                                                                                "// {note}"
+                                                                            )),
                                                                     )
                                                                 })
-                                                                .when_some(
-                                                                    if is_sel { json_key } else { None },
-                                                                    |d, key_for_note| {
-                                                                        d.child(
-                                                                            div()
-                                                                                .id(SharedString::from(format!(
-                                                                                    "btn-note-{i}"
-                                                                                )))
-                                                                                .ml(px(6.0))
-                                                                                .px(px(5.0))
-                                                                                .py(px(0.5))
-                                                                                .rounded(px(4.0))
-                                                                                .bg(theme_copy.bg_elevated)
-                                                                                .border_1()
-                                                                                .border_color(theme_copy.border_subtle)
-                                                                                .hover(|s| s.bg(theme_copy.bg_hover))
-                                                                                .cursor_pointer()
-                                                                                .text_size(px(10.0))
-                                                                                .text_color(theme_copy.accent)
-                                                                                .whitespace_nowrap()
-                                                                                .child(if has_note {
-                                                                                    "改备注"
-                                                                                } else {
-                                                                                    "+ 备注"
-                                                                                })
-                                                                                .on_mouse_down(
-                                                                                    MouseButton::Left,
-                                                                                    move |_, _, cx| {
-                                                                                        cx.stop_propagation();
-                                                                                        let k = key_for_note.clone();
-                                                                                        ent_note.update(cx, |app, cx| {
-                                                                                            app.open_field_note_modal(k, cx);
-                                                                                        });
-                                                                                    },
-                                                                                ),
-                                                                        )
-                                                                    },
-                                                                )
                                                         })
                                                         .collect()
                                                 },
@@ -7282,6 +7456,7 @@ impl WePostApp {
                             })
                             .into_any_element()
                     }
+                    RespTab::Example => div().into_any_element(),
                     };
                     div()
                         .flex_1()
@@ -7291,6 +7466,407 @@ impl WePostApp {
                         .child(animate_reveal(reveal_id, inner))
                         .into_any_element()
                 }
+                }
+            })
+    }
+
+    fn render_example_and_notes_pane(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let saved_example = self
+            .active_request()
+            .and_then(|r| r.saved_example.clone());
+        let live_body = self
+            .active_req_id
+            .as_deref()
+            .and_then(|id| self.responses.get(id))
+            .and_then(|s| match s {
+                ResponseState::Success(r) => Some(r.formatted_body.clone()),
+                _ => None,
+            });
+        let source_json_str = saved_example.as_deref().or(live_body.as_deref());
+        let fields: Vec<(String, String, String)> = source_json_str
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .map(|v| extract_json_fields(&v))
+            .unwrap_or_default();
+
+        let req_notes = self
+            .active_request()
+            .map(|r| r.response_notes.clone())
+            .unwrap_or_default();
+        let ws_notes = self
+            .active_workspace()
+            .map(|w| w.shared_field_notes.clone())
+            .unwrap_or_default();
+
+        let has_live = live_body.is_some();
+        let has_saved = saved_example.is_some();
+        let copy_sample = saved_example.clone().unwrap_or_default();
+
+        div()
+            .id("resp-example-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                // Header actions bar
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_subtle)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("响应示例与字段注释"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(if has_saved {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.bg_surface
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if has_saved {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(if has_saved {
+                                                "已保存示例"
+                                            } else {
+                                                "未保存示例"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("在下方字段表中点击填写备注后，切回「响应体」或下次请求时将自动在字段后显示 // 注释"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(has_live, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-ex-update-from-live")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent)
+                                        .hover(|s| s.bg(theme.accent_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.accent_fg)
+                                        .child(if has_saved {
+                                            "用当前响应更新示例"
+                                        } else {
+                                            "将当前响应存为示例"
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.save_active_response_example(cx);
+                                            }),
+                                        ),
+                                )
+                            })
+                            .when(has_saved, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-ex-copy")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("复制示例")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_sample.clone(),
+                                                ));
+                                                this.show_toast("已复制保存的响应示例", cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-ex-clear")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.status_err)
+                                        .child("清空示例")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(req) = this.active_request_mut() {
+                                                    req.saved_example = None;
+                                                }
+                                                this.persist();
+                                                this.show_toast("已清空响应示例", cx);
+                                            }),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            // Field notes table
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_secondary)
+                            .child(format!("字段注释表 ({} 个字段)", fields.len())),
+                    )
+                    .child(if fields.is_empty() {
+                        div()
+                            .p(px(16.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("暂无可解析的 JSON 字段。请先发送请求并点击右上角「存为示例」，系统将自动提取所有字段供填写备注。")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(div().w(px(140.0)).flex_shrink_0().child("字段名"))
+                                    .child(div().w(px(58.0)).flex_shrink_0().child("类型"))
+                                    .child(div().w(px(130.0)).flex_shrink_0().child("示例值"))
+                                    .child(div().flex_1().child("备注（点击填写）")),
+                            )
+                            .children(fields.into_iter().enumerate().map(
+                                |(idx, (fname, ftype, sample))| {
+                                    let req_note = req_notes.get(&fname).cloned();
+                                    let shared_note = ws_notes.get(&fname).cloned();
+                                    let is_shared_only =
+                                        req_note.is_none() && shared_note.is_some();
+                                    let display_note = req_note.or(shared_note);
+                                    let key_click = fname.clone();
+                                    let row_bg = if idx % 2 == 1 {
+                                        theme.bg_window
+                                    } else {
+                                        gpui::transparent_black()
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("fn-row-{idx}")))
+                                        .min_h(px(30.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .bg(row_bg)
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .text_size(px(11.5))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_field_note_modal(key_click.clone(), cx);
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(140.0))
+                                                .flex_shrink_0()
+                                                .font_family("Menlo")
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent)
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(fname),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(58.0))
+                                                .flex_shrink_0()
+                                                .font_family("Menlo")
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(ftype),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(130.0))
+                                                .flex_shrink_0()
+                                                .font_family("Menlo")
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_secondary)
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(sample),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_color(if display_note.is_some() {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .child(display_note.unwrap_or_else(|| {
+                                                            "点击填写字段说明...".to_string()
+                                                        })),
+                                                )
+                                                .when(is_shared_only, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(4.0))
+                                                            .py(px(0.5))
+                                                            .rounded(px(3.0))
+                                                            .bg(theme.bg_subtle)
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme.text_muted)
+                                                            .child("共享"),
+                                                    )
+                                                }),
+                                        )
+                                },
+                            ))
+                            .into_any_element()
+                    }),
+            )
+            // Saved example raw JSON preview
+            .when_some(saved_example, |d, ex| {
+                let mut merged = ws_notes.clone();
+                for (k, v) in &req_notes {
+                    merged.insert(k.clone(), v.clone());
+                }
+                let ex_lines: Vec<String> = ex.lines().take(200).map(str::to_string).collect();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_secondary)
+                                .child("已保存的响应示例（含行内注释预览）"),
+                        )
+                        .child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .font_family("Menlo")
+                                .text_size(px(11.5))
+                                .line_height(px(18.0))
+                                .flex()
+                                .flex_col()
+                                .children(ex_lines.into_iter().map(|line| {
+                                    let note = extract_json_key(&line)
+                                        .and_then(|k| merged.get(k))
+                                        .cloned();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(render_highlighted_line(&line, "json", theme, ""))
+                                        .when_some(note, |d, n| {
+                                            d.child(
+                                                div()
+                                                    .ml(px(6.0))
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!("// {n}")),
+                                            )
+                                        })
+                                })),
+                        ),
+                )
             })
     }
 
@@ -12630,6 +13206,164 @@ impl EntityInputHandler for WePostApp {
 }
 
 impl WePostApp {
+    fn render_resp_context_menu(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((line_idx, json_key, raw_x, raw_y)) = self.resp_ctx_menu.clone() else {
+            return div().into_any_element();
+        };
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 204.0_f32;
+        let menu_h = if json_key.is_some() { 132.0_f32 } else { 102.0_f32 };
+        let rx: f32 = raw_x.into();
+        let ry: f32 = raw_y.into();
+        let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = if ry + menu_h + 12.0 > vp_h {
+            (ry - menu_h).max(44.0)
+        } else {
+            ry.max(44.0)
+        };
+        let has_sel = self
+            .resp_sel_anchor
+            .zip(self.resp_sel_end)
+            .is_some_and(|(a, b)| a != b);
+
+        div()
+            .id("resp-ctx-menu-wrap")
+            .occlude()
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(animate_popover(
+                "anim-resp-ctx-menu",
+                div()
+                    .w(px(200.0))
+                    .p(px(5.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_popover(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(has_sel, |d| {
+                        d.child(
+                            div()
+                                .id("rctx-copy-sel")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child("复制选中内容 (⌘C)")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.resp_ctx_menu = None;
+                                        this.copy_selected_response_lines(cx);
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("rctx-copy-line")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("复制当前行")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.resp_ctx_menu = None;
+                                    if let Some(lines) = this.active_response_lines() {
+                                        if let Some(l) = lines.get(line_idx) {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                l.clone(),
+                                            ));
+                                            this.show_toast(
+                                                format!("已复制第 {} 行", line_idx + 1),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }),
+                            ),
+                    )
+                    .when_some(json_key, |d, k| {
+                        let k_label = format!("为字段 \"{k}\" 填写备注");
+                        d.child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                            .child(
+                                div()
+                                    .id("rctx-edit-note")
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.accent)
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(k_label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.resp_ctx_menu = None;
+                                            this.open_field_note_modal(k.clone(), cx);
+                                        }),
+                                    ),
+                            )
+                    })
+                    .child(
+                        div()
+                            .id("rctx-open-example-tab")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child("打开「示例与注释」")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.resp_ctx_menu = None;
+                                    this.resp_tab = RespTab::Example;
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            ))
+            .into_any_element()
+    }
+
     fn render_tab_context_menu(
         &self,
         theme: &AppTheme,
@@ -13159,6 +13893,10 @@ impl Render for WePostApp {
                         this.tab_ctx_menu = None;
                         changed = true;
                     }
+                    if this.resp_ctx_menu.is_some() {
+                        this.resp_ctx_menu = None;
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -13245,6 +13983,9 @@ impl Render for WePostApp {
             })
             .when(self.tab_ctx_menu.is_some(), |d| {
                 d.child(self.render_tab_context_menu(&theme, window, cx))
+            })
+            .when(self.resp_ctx_menu.is_some(), |d| {
+                d.child(self.render_resp_context_menu(&theme, window, cx))
             })
             .when(self.field_note_modal.is_some(), |d| {
                 d.child(self.render_field_note_modal(&theme, cx))
