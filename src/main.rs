@@ -711,35 +711,103 @@ impl WePostApp {
         self.cursor_pos = len;
     }
 
-    fn render_with_caret_el(&self, text: &str, focused: bool) -> gpui::AnyElement {
+    fn render_with_caret_el(
+        &self,
+        text: &str,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         if !focused {
             return div().child(text.to_string()).into_any_element();
         }
         let chars: Vec<char> = text.chars().collect();
         let len = chars.len();
-        if let Some((s, e)) = self.body_selection_range() {
-            let s = s.min(len);
-            let e = e.min(len);
-            if s < e {
-                let before: String = chars[..s].iter().collect();
-                let selected: String = chars[s..e].iter().collect();
-                let after: String = chars[e..].iter().collect();
-                return div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .when(!before.is_empty(), |d| d.child(before))
-                    .child(
-                        div()
-                            .rounded(px(2.5))
-                            .bg(gpui::rgba(0x6366f148))
-                            .child(selected),
-                    )
-                    .when(!after.is_empty(), |d| d.child(after))
-                    .into_any_element();
-            }
-        }
+        let sel = self.body_selection_range().map(|(s, e)| (s.min(len), e.min(len)));
         let pos = self.cursor_pos.min(len);
+
+        // For short/medium fields (<= 240 chars, covering URL, KV cells, Save Modal, Search, etc.),
+        // render per-character click & drag targets so users can click/drag anywhere in the middle
+        // of mixed Chinese/English text with 100% pixel accuracy.
+        if len <= 240 && !text.contains('\n') {
+            let mut row = div().flex().items_center().whitespace_nowrap();
+            for (i, ch) in chars.into_iter().enumerate() {
+                if sel.is_none() && pos == i {
+                    row = row.child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(14.0))
+                            .flex_shrink_0()
+                            .bg(gpui::rgba(0x6366f1ff)),
+                    );
+                }
+                let in_sel = sel.is_some_and(|(s, e)| i >= s && i < e);
+                let ch_s = ch.to_string();
+                row = row.child(
+                    div()
+                        .when(in_sel, |d| d.bg(gpui::rgba(0x6366f148)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.body_sel_anchor = Some(0);
+                                    this.body_sel_end = Some(len);
+                                    this.cursor_pos = len;
+                                    this.body_selecting = false;
+                                } else {
+                                    this.cursor_pos = i;
+                                    this.body_sel_anchor = Some(i);
+                                    this.body_sel_end = Some(i);
+                                    this.body_selecting = true;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                            if !this.body_selecting || ev.pressed_button != Some(MouseButton::Left) {
+                                return;
+                            }
+                            if this.body_sel_end != Some(i) {
+                                this.body_sel_end = Some(i);
+                                this.cursor_pos = i;
+                                cx.notify();
+                            }
+                        }))
+                        .child(ch_s),
+                );
+            }
+            if sel.is_none() && pos >= len {
+                row = row.child(
+                    div()
+                        .w(px(1.5))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .bg(gpui::rgba(0x6366f1ff)),
+                );
+            }
+            return row.into_any_element();
+        }
+
+        if let Some((s, e)) = sel
+            && s < e
+        {
+            let before: String = chars[..s].iter().collect();
+            let selected: String = chars[s..e].iter().collect();
+            let after: String = chars[e..].iter().collect();
+            return div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .when(!before.is_empty(), |d| d.child(before))
+                .child(
+                    div()
+                        .rounded(px(2.5))
+                        .bg(gpui::rgba(0x6366f148))
+                        .child(selected),
+                )
+                .when(!after.is_empty(), |d| d.child(after))
+                .into_any_element();
+        }
         let before: String = chars[..pos].iter().collect();
         let after: String = chars[pos..].iter().collect();
         div()
@@ -5974,7 +6042,11 @@ impl WePostApp {
                                             .whitespace_nowrap()
                                             .child(masked)
                                     })
-                                    .when(!raw_url.is_empty() && !(self.privacy_mask_mode && !url_focused), |d| {
+                                    .when(url_focused && !raw_url.is_empty(), |d| {
+                                        d.text_color(theme.text_primary)
+                                            .child(self.render_with_caret_el(&raw_url, true, cx))
+                                    })
+                                    .when(!url_focused && !raw_url.is_empty() && !(self.privacy_mask_mode && !url_focused), |d| {
                                         d.children(url_tokens.into_iter().map(
                                             |(seg, is_var, resolved)| {
                                                 if is_var {
@@ -6647,7 +6719,7 @@ impl WePostApp {
                                                 })
                                                 .into_any_element()
                                         } else {
-                                            self.render_with_caret_el(&key_str, k_focus)
+                                            self.render_with_caret_el(&key_str, k_focus, cx)
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -6695,7 +6767,7 @@ impl WePostApp {
                                         .child(if val_str.is_empty() && !v_focus {
                                             div().child("Value").into_any_element()
                                         } else {
-                                            self.render_with_caret_el(&val_str, v_focus)
+                                            self.render_with_caret_el(&val_str, v_focus, cx)
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -6736,7 +6808,7 @@ impl WePostApp {
                                             .text_color(theme.text_secondary)
                                             .whitespace_nowrap()
                                             .truncate()
-                                            .child(self.render_with_caret_el(&desc_str, d_focus))
+                                            .child(self.render_with_caret_el(&desc_str, d_focus, cx))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -7860,7 +7932,7 @@ impl WePostApp {
                                     })
                                     .into_any_element()
                             } else {
-                                self.render_with_caret_el(&active_text, focused)
+                                self.render_with_caret_el(&active_text, focused, cx)
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -8266,7 +8338,7 @@ impl WePostApp {
                                             .child("输入要发送的 WebSocket 文本或 JSON 消息...")
                                             .into_any_element()
                                     } else {
-                                        self.render_with_caret_el(&self.ws_draft_msg, ws_focused)
+                                        self.render_with_caret_el(&self.ws_draft_msg, ws_focused, cx)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8327,7 +8399,7 @@ impl WePostApp {
                                             .child("query {\n  user(id: $id) {\n    id\n    name\n  }\n}")
                                             .into_any_element()
                                     } else {
-                                        self.render_with_caret_el(&body_text, body_focused)
+                                        self.render_with_caret_el(&body_text, body_focused, cx)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8371,7 +8443,7 @@ impl WePostApp {
                                     .child(if gql_vars.is_empty() && !vars_focused {
                                         div().child("{\n  \"id\": 1\n}").into_any_element()
                                     } else {
-                                        self.render_with_caret_el(&gql_vars, vars_focused)
+                                        self.render_with_caret_el(&gql_vars, vars_focused, cx)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -17396,6 +17468,7 @@ impl WePostApp {
                                             .child(self.render_with_caret_el(
                                                 &self.save_req_name,
                                                 name_focused,
+                                                cx,
                                             ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
