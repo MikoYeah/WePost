@@ -26,19 +26,49 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
         };
 
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            let Ok(n) = stream.read(&mut buf).await else {
-                return;
-            };
-            if n == 0 {
+            let mut raw_bytes: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let Ok(n) = stream.read(&mut tmp).await else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                raw_bytes.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    let target = content_length.unwrap_or(0);
+                    if raw_bytes.len() >= he + target {
+                        break;
+                    }
+                }
+                if raw_bytes.len() > 2 * 1024 * 1024 {
+                    break;
+                }
+            }
+            if raw_bytes.is_empty() {
                 return;
             }
-            let raw = String::from_utf8_lossy(&buf[..n]);
-            let body = raw
-                .split("\r\n\r\n")
-                .nth(1)
-                .unwrap_or("")
-                .trim();
+            let body = if let Some(he) = header_end {
+                String::from_utf8_lossy(&raw_bytes[he..]).trim().to_string()
+            } else {
+                String::new()
+            };
 
             let resp_json = if body.is_empty() {
                 json!({
@@ -48,7 +78,7 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
                     "tools": ["list_requests", "get_request", "execute_request"]
                 })
             } else {
-                handle_jsonrpc(body).await
+                handle_jsonrpc(&body).await
             };
 
             let resp_str = resp_json.to_string();

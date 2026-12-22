@@ -30,7 +30,7 @@ use gpui::{
 use gpui_platform::application;
 use highlight::{detect_body_lang, render_highlighted_line};
 use http_engine::{
-    build_curl_command, check_latest_release, execute_request, execute_request_with_stream,
+    build_curl_command, check_latest_release, execute_request, execute_request_with_options,
     extract_set_cookies, format_bytes, run_load_benchmark, test_proxy_connection, BenchReport,
 };
 use i18n::tr;
@@ -56,7 +56,10 @@ use script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use storage::{export_workspace_git_dir, import_from_legacy_webview, load_app_data, save_app_data};
+use storage::{
+    export_workspace_git_dir, import_from_legacy_webview, import_workspace_git_dir, list_backups,
+    load_app_data, restore_backup, save_app_data,
+};
 use theme::{
     method_color, method_short_label, method_tint_bg, shadow_accent, shadow_modal, shadow_popover,
     shadow_sm, theme_for, AppTheme, THEME_PRESETS,
@@ -167,6 +170,8 @@ enum ActiveField {
     FormKey(usize),
     FormVal(usize),
     WsdlUrl,
+    FindQuery,
+    ReplaceQuery,
 }
 
 struct WePostApp {
@@ -237,6 +242,11 @@ struct WePostApp {
     wsdl_url_input: String,
     wsdl_loading: bool,
     mcp_running_flag: Arc<AtomicBool>,
+    in_flight_tasks: HashMap<String, gpui::Task<()>>,
+    find_replace_open: bool,
+    find_query: String,
+    replace_query: String,
+    shortcuts_open: bool,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -326,6 +336,17 @@ impl WePostApp {
             })
             .unwrap_or(ReqTab::Params);
 
+        let mcp_running_flag = Arc::new(AtomicBool::new(false));
+        if data.mcp_enabled {
+            let port = if data.mcp_port == 0 { 4524 } else { data.mcp_port };
+            mcp_running_flag.store(true, Ordering::Relaxed);
+            let flag = Arc::clone(&mcp_running_flag);
+            let rt_mcp = Arc::clone(&rt);
+            rt_mcp.spawn(async move {
+                let _ = run_mcp_http_server(port, flag).await;
+            });
+        }
+
         Self {
             focus_handle: cx.focus_handle(),
             rt,
@@ -393,7 +414,12 @@ impl WePostApp {
             runner_results: Vec::new(),
             wsdl_url_input: String::new(),
             wsdl_loading: false,
-            mcp_running_flag: Arc::new(AtomicBool::new(false)),
+            mcp_running_flag,
+            in_flight_tasks: HashMap::new(),
+            find_replace_open: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            shortcuts_open: false,
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -740,6 +766,31 @@ impl WePostApp {
         if !self.open_tabs.contains(&id) {
             self.open_tabs.push(id.clone());
         }
+        // Auto-expand all ancestor folders so the active request is always visible in the tree (#105)
+        if let Some(ws) = self.active_workspace() {
+            let mut cur_parent = ws
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .and_then(|n| n.parent_id.clone());
+            let mut to_expand = Vec::new();
+            let mut guard = 0;
+            while let Some(pid) = cur_parent {
+                guard += 1;
+                if guard > 12 {
+                    break;
+                }
+                to_expand.push(pid.clone());
+                cur_parent = ws
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == pid)
+                    .and_then(|n| n.parent_id.clone());
+            }
+            for pid in to_expand {
+                self.expanded.insert(pid);
+            }
+        }
         self.active_req_id = Some(id);
         self.active_field = ActiveField::None;
         self.popup_menu = PopupMenu::None;
@@ -892,9 +943,20 @@ impl WePostApp {
     fn delete_request(&mut self, id: &str, cx: &mut Context<Self>) {
         let all_ids = self.collect_descendant_ids(id);
         let removed_count = all_ids.len();
+        let mut removed_nodes: Vec<TreeNode> = Vec::new();
         if let Some(ws) = self.active_workspace_mut() {
+            for n in &ws.nodes {
+                if all_ids.contains(&n.id) {
+                    removed_nodes.push(n.clone());
+                }
+            }
             ws.nodes.retain(|n| !all_ids.contains(&n.id));
         }
+        // Move deleted nodes to Trash for recovery (#82)
+        for rn in removed_nodes {
+            self.data.trash.insert(0, rn);
+        }
+        self.data.trash.truncate(100);
         for rid in &all_ids {
             self.dirty_ids.remove(rid);
             self.responses.remove(rid);
@@ -905,10 +967,48 @@ impl WePostApp {
         self.pending_delete_id = None;
         self.persist();
         if removed_count > 1 {
-            self.show_toast(format!("已删除目录及 {} 项子内容", removed_count - 1), cx);
+            self.show_toast(format!("已移入回收站（含 {} 项子内容）", removed_count - 1), cx);
         } else {
-            self.show_toast("已删除", cx);
+            self.show_toast("已移入回收站（可在设置→数据迁移还原）", cx);
         }
+    }
+
+    fn cancel_active_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_req_id.clone() {
+            self.in_flight_tasks.remove(&id);
+            self.responses.insert(id, ResponseState::Idle);
+            self.show_toast("已取消请求", cx);
+        }
+    }
+
+    fn run_global_find_replace(&mut self, cx: &mut Context<Self>) {
+        let find = self.find_query.clone();
+        if find.is_empty() {
+            self.show_toast("请输入查找内容", cx);
+            return;
+        }
+        let rep = self.replace_query.clone();
+        let mut count = 0usize;
+        if let Some(ws) = self.active_workspace_mut() {
+            for n in &mut ws.nodes {
+                if let Some(u) = &mut n.url {
+                    if u.contains(&find) {
+                        *u = u.replace(&find, &rep);
+                        count += 1;
+                    }
+                }
+                for h in &mut n.headers {
+                    if h.value.contains(&find) {
+                        h.value = h.value.replace(&find, &rep);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        self.find_replace_open = false;
+        self.active_field = ActiveField::None;
+        self.persist();
+        self.show_toast(format!("全局替换完成，共更新 {count} 处"), cx);
     }
 
     fn set_method(&mut self, method: &str, cx: &mut Context<Self>) {
@@ -1150,7 +1250,10 @@ impl WePostApp {
             .detach();
         }
 
-        cx.spawn(async move |this, cx| {
+        let timeout_secs = self.data.timeout_secs;
+        let verify_ssl = self.data.verify_ssl;
+        let req_id_task = req_id.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1165,20 +1268,22 @@ impl WePostApp {
                             proxy_config,
                         ))
                     } else {
-                        let res = rt.block_on(execute_request_with_stream(
+                        rt.block_on(execute_request_with_options(
                             node,
                             env,
                             proxy_mode,
                             proxy_config,
                             &cookies,
+                            timeout_secs,
+                            verify_ssl,
                             Some(stream_tx),
-                        ));
-                        res
+                        ))
                     }
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                app.in_flight_tasks.remove(&req_id);
                 match result {
                     Ok(data) => {
                         // Auto-capture Set-Cookie headers into Cookie Jar
@@ -1266,8 +1371,8 @@ impl WePostApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.in_flight_tasks.insert(req_id_task, task);
     }
 
     fn start_benchmark(&mut self, cx: &mut Context<Self>) {
@@ -1674,6 +1779,8 @@ impl WePostApp {
                 .and_then(|r| r.form_params.get(*i))
                 .map(|p| p.value.clone()),
             ActiveField::WsdlUrl => Some(self.wsdl_url_input.clone()),
+            ActiveField::FindQuery => Some(self.find_query.clone()),
+            ActiveField::ReplaceQuery => Some(self.replace_query.clone()),
         }
     }
 
@@ -1888,6 +1995,8 @@ impl WePostApp {
                 }
             }
             ActiveField::WsdlUrl => f(&mut self.wsdl_url_input),
+            ActiveField::FindQuery => f(&mut self.find_query),
+            ActiveField::ReplaceQuery => f(&mut self.replace_query),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -1942,6 +2051,21 @@ impl WePostApp {
             if let Some(id) = self.active_req_id.clone() {
                 self.close_tab(&id, cx);
             }
+            return;
+        }
+        if cmd && ks.key == "/" {
+            self.shortcuts_open = !self.shortcuts_open;
+            cx.notify();
+            return;
+        }
+        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("h") {
+            self.find_replace_open = !self.find_replace_open;
+            if self.find_replace_open {
+                self.set_active_field(ActiveField::FindQuery);
+            } else {
+                self.active_field = ActiveField::None;
+            }
+            cx.notify();
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("t") {
@@ -2003,6 +2127,17 @@ impl WePostApp {
             self.env_modal_open = false;
             self.active_field = ActiveField::None;
             self.popup_menu = PopupMenu::None;
+            cx.notify();
+            return;
+        }
+        if self.shortcuts_open && ks.key == "escape" {
+            self.shortcuts_open = false;
+            cx.notify();
+            return;
+        }
+        if self.find_replace_open && ks.key == "escape" {
+            self.find_replace_open = false;
+            self.active_field = ActiveField::None;
             cx.notify();
             return;
         }
@@ -3847,9 +3982,19 @@ impl WePostApp {
                             .px(px(16.0))
                             .flex_shrink_0()
                             .rounded(px(8.0))
-                            .bg(theme.accent)
+                            .bg(if is_loading {
+                                theme.status_err
+                            } else {
+                                theme.accent
+                            })
                             .shadow(shadow_accent(theme))
-                            .hover(|s| s.bg(theme.accent_hover))
+                            .hover(|s| {
+                                s.bg(if is_loading {
+                                    theme.status_err
+                                } else {
+                                    theme.accent_hover
+                                })
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3860,7 +4005,8 @@ impl WePostApp {
                             .text_color(theme.accent_fg)
                             .whitespace_nowrap()
                             .when(is_loading, |d| {
-                                d.child(render_loading_dots("send-dots", theme.accent_fg, 4.5))
+                                d.child(render_loading_dots("send-dots", theme.accent_fg, 4.0))
+                                    .child("取消")
                             })
                             .when(!is_loading, |d| {
                                 d.child("发送").child(icon_svg(
@@ -3871,9 +4017,13 @@ impl WePostApp {
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.send_active_request(cx);
+                                    if is_loading {
+                                        this.cancel_active_request(cx);
+                                    } else {
+                                        this.send_active_request(cx);
+                                    }
                                 }),
                             ),
                     ),
@@ -5963,9 +6113,17 @@ impl WePostApp {
                             &res.formatted_body
                         };
                         let lang = detect_body_lang(&res.content_type, content);
-                        let lines: Arc<Vec<String>> = Arc::new(
-                            content.lines().map(str::to_string).collect(),
-                        );
+                        let lines: Arc<Vec<String>> = if self.resp_raw_mode {
+                            if !res.cached_raw_lines.is_empty() {
+                                Arc::clone(&res.cached_raw_lines)
+                            } else {
+                                Arc::new(content.lines().map(str::to_string).collect())
+                            }
+                        } else if !res.cached_pretty_lines.is_empty() {
+                            Arc::clone(&res.cached_pretty_lines)
+                        } else {
+                            Arc::new(content.lines().map(str::to_string).collect())
+                        };
                         let line_count = lines.len();
                         let gutter_w = if line_count >= 10000 {
                             50.0
@@ -6205,9 +6363,15 @@ impl WePostApp {
                             )
                             .child(
                                 if self.resp_tree_mode && lang == "json" {
-                                    if let Ok(parsed_json) =
-                                        serde_json::from_str::<serde_json::Value>(content)
-                                    {
+                                    let parsed_json_opt = res
+                                        .cached_json
+                                        .clone()
+                                        .or_else(|| {
+                                            serde_json::from_str::<serde_json::Value>(content)
+                                                .ok()
+                                                .map(Arc::new)
+                                        });
+                                    if let Some(parsed_json) = parsed_json_opt {
                                         let tree_rows = flatten_json_tree(
                                             &parsed_json,
                                             &self.json_collapsed,
@@ -9014,6 +9178,120 @@ impl WePostApp {
                         )
                         .child(
                             div()
+                                .id("btn-import-git-dir")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child("导入 Git 目录")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let Some(ws_id) =
+                                            this.active_workspace().map(|w| w.id.clone())
+                                        else {
+                                            return;
+                                        };
+                                        let dir =
+                                            storage::app_data_dir().join("git-export").join(&ws_id);
+                                        match import_workspace_git_dir(&dir) {
+                                            Ok(nodes) => {
+                                                let cnt = nodes
+                                                    .iter()
+                                                    .filter(|n| n.is_request())
+                                                    .count();
+                                                if let Some(ws) = this.active_workspace_mut() {
+                                                    ws.nodes.extend(nodes);
+                                                }
+                                                this.persist();
+                                                this.show_toast(
+                                                    format!("已从 Git 目录导入 {cnt} 个接口"),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => this.show_toast(e, cx),
+                                        }
+                                    }),
+                                ),
+                        )
+                        .when(!self.data.trash.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id("btn-restore-trash")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.accent_soft)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent)
+                                    .child(format!("还原回收站 ({})", self.data.trash.len()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let items: Vec<TreeNode> =
+                                                this.data.trash.drain(..).collect();
+                                            let n = items.len();
+                                            if let Some(ws) = this.active_workspace_mut() {
+                                                ws.nodes.extend(items);
+                                            }
+                                            this.persist();
+                                            this.show_toast(
+                                                format!("已从回收站还原 {n} 项"),
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                            )
+                        })
+                        .when_some(list_backups().into_iter().next(), |d, (bname, bpath)| {
+                            d.child(
+                                div()
+                                    .id("btn-restore-latest-backup")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("恢复最新快照 ({bname})"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            match restore_backup(&bpath) {
+                                                Ok(restored) => {
+                                                    this.data = restored;
+                                                    this.show_toast("已从自动备份快照恢复", cx);
+                                                }
+                                                Err(e) => this.show_toast(e, cx),
+                                            }
+                                        }),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
                                 .id("btn-clear-cookies")
                                 .h(px(30.0))
                                 .px(px(12.0))
@@ -9123,7 +9401,31 @@ impl WePostApp {
                                 ),
                         )
                         .when_some(self.update_url.clone(), |d, url| {
+                            let url_open = url.clone();
                             d.child(
+                                div()
+                                    .id("btn-open-release-url")
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.accent_soft)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent)
+                                    .child("在浏览器打开")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.open_url(&url_open);
+                                        }),
+                                    ),
+                            )
+                            .child(
                                 div()
                                     .id("btn-copy-release-url")
                                     .h(px(30.0))
@@ -9138,7 +9440,7 @@ impl WePostApp {
                                     .cursor_pointer()
                                     .text_size(px(11.5))
                                     .text_color(theme.text_primary)
-                                    .child("复制发布页链接")
+                                    .child("复制链接")
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -9186,8 +9488,8 @@ impl WePostApp {
                 "anim-settings-card",
                 div()
                     .id("settings-card")
-                    .w(px(640.0))
-                    .h(px(450.0))
+                    .w(px(680.0))
+                    .h(px(520.0))
                     .rounded(px(14.0))
                     .bg(theme.bg_elevated)
                     .border_1()
@@ -9329,16 +9631,25 @@ impl WePostApp {
     fn execute_top_palette_match(&mut self, cx: &mut Context<Self>) {
         let q = self.cmd_query.trim().to_lowercase();
         let matched_req = self.active_workspace().and_then(|ws| {
-            ws.nodes
+            let matches: Vec<String> = ws
+                .nodes
                 .iter()
-                .filter(|n| n.is_request())
-                .find(|n| {
-                    q.is_empty()
-                        || n.name.to_lowercase().contains(&q)
-                        || n.url_str().to_lowercase().contains(&q)
-                        || n.method_str().to_lowercase().contains(&q)
+                .filter(|n| {
+                    n.is_request()
+                        && (q.is_empty()
+                            || n.name.to_lowercase().contains(&q)
+                            || n.url_str().to_lowercase().contains(&q)
+                            || n.method_str().to_lowercase().contains(&q))
                 })
+                .take(12)
                 .map(|n| n.id.clone())
+                .collect();
+            if matches.is_empty() {
+                None
+            } else {
+                let idx = self.cmd_selected_idx.min(matches.len() - 1);
+                Some(matches[idx].clone())
+            }
         });
         self.cmd_palette_open = false;
         self.active_field = ActiveField::None;
@@ -9774,6 +10085,69 @@ impl WePostApp {
                                             }),
                                         ),
                                 )
+                                .child(
+                                    div()
+                                        .id("cmd-act-findrep")
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("全局查找替换 URL / Header")
+                                        .child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child("⌘⇧H"),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.cmd_palette_open = false;
+                                                this.find_replace_open = true;
+                                                this.set_active_field(ActiveField::FindQuery);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("cmd-act-shortcuts")
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("查看全部快捷键速查表")
+                                        .child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child("⌘/"),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.cmd_palette_open = false;
+                                                this.shortcuts_open = true;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
                             })
                             .child(
                                 div()
@@ -9784,15 +10158,21 @@ impl WePostApp {
                                     .text_color(theme.text_muted)
                                     .child(format!("接口跳转 ({})", req_matches.len())),
                             )
-                            .children(req_matches.into_iter().map(|n| {
+                            .children(req_matches.into_iter().enumerate().map(|(idx, n)| {
                                 let rid = n.id.clone();
                                 let m_col = method_color(theme, n.method_str());
                                 let m_bg = method_tint_bg(theme, n.method_str());
+                                let is_sel = idx == self.cmd_selected_idx;
                                 div()
                                     .id(SharedString::from(format!("cmd-req-{}", n.id)))
                                     .h(px(32.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
+                                    .bg(if is_sel {
+                                        theme.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .hover(|s| s.bg(theme.bg_hover))
                                     .flex()
                                     .items_center()
@@ -11189,6 +11569,264 @@ impl WePostApp {
                     }),
             ))
     }
+    fn render_find_replace_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let f_foc = self.active_field == ActiveField::FindQuery;
+        let r_foc = self.active_field == ActiveField::ReplaceQuery;
+        div()
+            .id("findrep-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.find_replace_open = false;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-findrep",
+                div()
+                    .w(px(460.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_primary)
+                            .child("全局查找替换 (⌘⇧H)"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-find-in")
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(theme.bg_input)
+                            .border_1()
+                            .border_color(if f_foc {
+                                theme.border_focus
+                            } else {
+                                theme.border_subtle
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .font_family("Menlo")
+                            .text_size(px(12.0))
+                            .text_color(if self.find_query.is_empty() && !f_foc {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(if self.find_query.is_empty() && !f_foc {
+                                "查找内容（如 http://10.216.10.82:8088）...".to_string()
+                            } else {
+                                self.render_with_caret(&self.find_query, f_foc)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_active_field(ActiveField::FindQuery);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("fr-rep-in")
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(theme.bg_input)
+                            .border_1()
+                            .border_color(if r_foc {
+                                theme.border_focus
+                            } else {
+                                theme.border_subtle
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .font_family("Menlo")
+                            .text_size(px(12.0))
+                            .text_color(if self.replace_query.is_empty() && !r_foc {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(if self.replace_query.is_empty() && !r_foc {
+                                "替换为（如 {{baseUrl}}）...".to_string()
+                            } else {
+                                self.render_with_caret(&self.replace_query, r_foc)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_active_field(ActiveField::ReplaceQuery);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-fr-cancel")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("取消")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.find_replace_open = false;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-fr-run")
+                                    .h(px(30.0))
+                                    .px(px(14.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_fg)
+                                    .child("全部替换")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.run_global_find_replace(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            ))
+    }
+
+    fn render_shortcuts_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = [
+            ("⌘↵", "发送当前请求"),
+            ("⌘K", "全局命令面板 / 搜索接口"),
+            ("⌘T", "开发者工具箱 (JWT / Base64)"),
+            ("⌘S", "保存请求 / 弹出草稿保存框"),
+            ("⌘N", "新建空白请求"),
+            ("⌘D", "复制当前请求"),
+            ("⌘W", "关闭当前标签页"),
+            ("⌘L", "聚焦 URL 地址栏"),
+            ("⌘F", "聚焦侧边栏搜索"),
+            ("⌘B", "展开/收起侧边栏"),
+            ("⌘⇧H", "全局查找替换 URL / Header"),
+            ("⌘Z / ⌘⇧Z", "撤销 / 重做编辑"),
+            ("⌘1 ~ ⌘5", "快速切换请求区 Tab"),
+            ("⌘,", "打开设置面板"),
+            ("⌘/", "打开/关闭本快捷键速查表"),
+        ];
+        div()
+            .id("shortcuts-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.shortcuts_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-shortcuts",
+                div()
+                    .w(px(460.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_primary)
+                            .child("WePost 快捷键速查表 (⌘/)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .children(items.into_iter().map(|(k, desc)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .py(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(desc),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.bg_subtle)
+                                            .font_family("Menlo")
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .child(k),
+                                    )
+                            })),
+                    ),
+            ))
+    }
 }
 
 impl EntityInputHandler for WePostApp {
@@ -11416,7 +12054,15 @@ impl Render for WePostApp {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(
+                    .child(if self.resizing_sidebar {
+                        div()
+                            .h_full()
+                            .w(px(sb_width))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(self.render_sidebar(&theme, cx))
+                            .into_any_element()
+                    } else {
                         div()
                             .h_full()
                             .flex_shrink_0()
@@ -11430,8 +12076,9 @@ impl Render for WePostApp {
                                     let op = (clamped / sb_width.max(1.0)).clamp(0.0, 1.0);
                                     el.w(px(clamped)).opacity(op)
                                 },
-                            ),
-                    )
+                            )
+                            .into_any_element()
+                    })
                     .when(self.sidebar_open, |d| {
                         d.child(
                             div()
@@ -11494,6 +12141,12 @@ impl Render for WePostApp {
             })
             .when(self.power_modal_open, |d| {
                 d.child(self.render_power_modal(&theme, cx))
+            })
+            .when(self.find_replace_open, |d| {
+                d.child(self.render_find_replace_modal(&theme, cx))
+            })
+            .when(self.shortcuts_open, |d| {
+                d.child(self.render_shortcuts_modal(&theme, cx))
             })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings_modal(&theme, cx))

@@ -251,6 +251,24 @@ pub struct AppData {
     pub mcp_enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub verify_ssl: bool,
+    #[serde(default = "default_code_font_size")]
+    pub code_font_size: f32,
+    #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default)]
+    pub trash: Vec<TreeNode>,
+}
+
+fn default_timeout_secs() -> u64 {
+    30
+}
+
+fn default_code_font_size() -> f32 {
+    12.0
 }
 
 fn default_language() -> String {
@@ -409,6 +427,11 @@ impl Default for AppData {
             language: "zh".to_string(),
             mcp_enabled: false,
             mcp_port: 4524,
+            timeout_secs: 30,
+            verify_ssl: false,
+            code_font_size: 12.0,
+            compact_mode: false,
+            trash: Vec::new(),
         }
     }
 }
@@ -420,13 +443,26 @@ pub struct HttpResponseData {
     pub duration_ms: u64,
     pub size_bytes: usize,
     pub headers: Vec<(String, String)>,
-    #[allow(dead_code)]
     pub body: String,
     pub formatted_body: String,
-    #[allow(dead_code)]
     pub content_type: String,
-    #[allow(dead_code)]
     pub final_url: String,
+    pub cached_pretty_lines: std::sync::Arc<Vec<String>>,
+    pub cached_raw_lines: std::sync::Arc<Vec<String>>,
+    pub cached_json: Option<std::sync::Arc<serde_json::Value>>,
+}
+
+impl HttpResponseData {
+    pub fn with_caches(mut self) -> Self {
+        self.cached_pretty_lines =
+            std::sync::Arc::new(self.formatted_body.lines().map(str::to_string).collect());
+        self.cached_raw_lines =
+            std::sync::Arc::new(self.body.lines().map(str::to_string).collect());
+        self.cached_json = serde_json::from_str::<serde_json::Value>(self.body.trim())
+            .ok()
+            .map(std::sync::Arc::new);
+        self
+    }
 }
 
 #[derive(Debug, Clone)]

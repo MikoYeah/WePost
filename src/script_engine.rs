@@ -391,6 +391,9 @@ mod tests {
             formatted_body: String::new(),
             content_type: "application/json".into(),
             final_url: "https://api.test".into(),
+            cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+            cached_raw_lines: std::sync::Arc::new(Vec::new()),
+            cached_json: None,
         };
         let post = r#"
             assertStatus(200);

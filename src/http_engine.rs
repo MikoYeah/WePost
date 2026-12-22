@@ -13,6 +13,8 @@ pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
                 let key = input[i + 2..i + 2 + end_rel].trim();
                 if let Some(val) = vars.get(key) {
                     out.push_str(val);
+                } else if let Some(dyn_val) = resolve_dynamic_var(key) {
+                    out.push_str(&dyn_val);
                 } else {
                     out.push_str(&input[i..i + 2 + end_rel + 2]);
                 }
@@ -25,6 +27,34 @@ pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn resolve_dynamic_var(key: &str) -> Option<String> {
+    match key {
+        "$timestamp" => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some(secs.to_string())
+        }
+        "$timestampMs" => {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            Some(ms.to_string())
+        }
+        "$uuid" | "$guid" => Some(uuid::Uuid::new_v4().to_string()),
+        "$randomInt" => {
+            let n = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.subsec_nanos() % 10000) as u32)
+                .unwrap_or(42);
+            Some(n.to_string())
+        }
+        _ => None,
+    }
 }
 
 pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
@@ -118,26 +148,9 @@ pub fn extract_set_cookies(final_url: &str, headers: &[(String, String)]) -> Vec
     out
 }
 
-pub async fn execute_request(
-    node: TreeNode,
-    env: Option<EnvConfig>,
-    proxy_mode: String,
-    proxy_config: ProxyConfig,
-    cookies: &[CookieRecord],
-) -> Result<HttpResponseData, String> {
-    execute_request_with_stream(node, env, proxy_mode, proxy_config, cookies, None).await
-}
-
-pub async fn execute_request_with_stream(
-    node: TreeNode,
-    env: Option<EnvConfig>,
-    proxy_mode: String,
-    proxy_config: ProxyConfig,
-    cookies: &[CookieRecord],
-    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<HttpResponseData>>,
-) -> Result<HttpResponseData, String> {
-    let vars = env.map(|e| e.vars).unwrap_or_default();
-    let raw_url = resolve_template(node.url_str(), &vars).trim().to_string();
+/// Build the final resolved URL without duplicating query parameters that are already synced into `node.params`.
+pub fn build_final_url(node: &TreeNode, vars: &HashMap<String, String>) -> Result<String, String> {
+    let raw_url = resolve_template(node.url_str(), vars).trim().to_string();
     if raw_url.is_empty() {
         return Err("请求 URL 不能为空".to_string());
     }
@@ -147,47 +160,70 @@ pub async fn execute_request_with_stream(
         format!("http://{raw_url}")
     };
 
-    let mut url_with_params = normalized_url.clone();
     let enabled_params: Vec<(String, String)> = node
         .params
         .iter()
         .filter(|p| p.enabled && !p.key.trim().is_empty())
-        .map(|p| (resolve_template(&p.key, &vars), resolve_template(&p.value, &vars)))
+        .map(|p| (resolve_template(&p.key, vars), resolve_template(&p.value, vars)))
         .collect();
 
-    if !enabled_params.is_empty() {
-        let mut req_url = reqwest::Url::parse(&url_with_params)
-            .map_err(|e| format!("无效请求 URL: {e}"))?;
-        {
+    let mut req_url = reqwest::Url::parse(&normalized_url)
+        .map_err(|e| format!("无效请求 URL: {e}"))?;
+
+    if !node.params.is_empty() {
+        req_url.set_query(None);
+        if !enabled_params.is_empty() {
             let mut pairs = req_url.query_pairs_mut();
             for (k, v) in &enabled_params {
                 pairs.append_pair(k, v);
             }
         }
-        url_with_params = req_url.to_string();
     }
 
-    // Apply API Key in query if configured
     if let Some(auth) = &node.auth {
         if auth.auth_type == "apikey" && auth.api_key_in.as_deref() == Some("query") {
-            let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("api_key"), &vars);
-            let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
+            let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("api_key"), vars);
+            let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), vars);
             if !k.trim().is_empty() {
-                if let Ok(mut req_url) = reqwest::Url::parse(&url_with_params) {
-                    req_url.query_pairs_mut().append_pair(&k, &v);
-                    url_with_params = req_url.to_string();
-                }
+                req_url.query_pairs_mut().append_pair(&k, &v);
             }
         }
     }
+
+    Ok(req_url.to_string())
+}
+
+pub async fn execute_request(
+    node: TreeNode,
+    env: Option<EnvConfig>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
+    cookies: &[CookieRecord],
+) -> Result<HttpResponseData, String> {
+    execute_request_with_options(node, env, proxy_mode, proxy_config, cookies, 30, false, None)
+        .await
+}
+
+pub async fn execute_request_with_options(
+    node: TreeNode,
+    env: Option<EnvConfig>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
+    cookies: &[CookieRecord],
+    timeout_secs: u64,
+    verify_ssl: bool,
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<HttpResponseData>>,
+) -> Result<HttpResponseData, String> {
+    let vars = env.map(|e| e.vars).unwrap_or_default();
+    let url_with_params = build_final_url(&node, &vars)?;
 
     let method = Method::from_bytes(node.method_str().to_uppercase().as_bytes())
         .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
 
     let mut client_builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(!verify_ssl)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30));
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 300)));
 
     if proxy_mode == "direct" {
         client_builder = client_builder.no_proxy();
@@ -269,9 +305,13 @@ pub async fn execute_request_with_stream(
     if !has_cookie_hdr && !cookies.is_empty() {
         if let Ok(parsed_url) = reqwest::Url::parse(&url_with_params) {
             if let Some(host) = parsed_url.host_str() {
+                let req_path = parsed_url.path();
                 let matched: Vec<String> = cookies
                     .iter()
-                    .filter(|c| host == c.domain || host.ends_with(&format!(".{}", c.domain)))
+                    .filter(|c| {
+                        (host == c.domain || host.ends_with(&format!(".{}", c.domain)))
+                            && (c.path.is_empty() || req_path.starts_with(&c.path))
+                    })
                     .map(|c| format!("{}={}", c.name, c.value))
                     .collect();
                 if !matched.is_empty() {
@@ -282,7 +322,7 @@ pub async fn execute_request_with_stream(
     }
 
     let body_type = node.body_type_str();
-    if method != Method::GET && body_type != "none" {
+    if body_type != "none" {
         if body_type == "urlencoded" {
             let encoded: Vec<String> = node
                 .form_params
@@ -389,17 +429,23 @@ pub async fn execute_request_with_stream(
             buf.extend_from_slice(&chunk);
             let partial = String::from_utf8_lossy(&buf).to_string();
             let formatted = format_sse_stream(&partial);
-            let _ = tx.send(HttpResponseData {
-                status,
-                status_text: "Streaming...".to_string(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                size_bytes: buf.len(),
-                headers: headers.clone(),
-                body: partial,
-                formatted_body: formatted,
-                content_type: content_type.clone(),
-                final_url: final_url.clone(),
-            });
+            let _ = tx.send(
+                HttpResponseData {
+                    status,
+                    status_text: "Streaming...".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    size_bytes: buf.len(),
+                    headers: headers.clone(),
+                    body: partial,
+                    formatted_body: formatted,
+                    content_type: content_type.clone(),
+                    final_url: final_url.clone(),
+                    cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+                    cached_raw_lines: std::sync::Arc::new(Vec::new()),
+                    cached_json: None,
+                }
+                .with_caches(),
+            );
         }
         String::from_utf8_lossy(&buf).to_string()
     } else {
@@ -424,17 +470,19 @@ pub async fn execute_request_with_stream(
         formatted_body,
         content_type,
         final_url,
-    })
+        cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+        cached_raw_lines: std::sync::Arc::new(Vec::new()),
+        cached_json: None,
+    }
+    .with_caches())
 }
 
 pub fn build_curl_command(node: &TreeNode, env: Option<&EnvConfig>) -> String {
-    let vars = env.map(|e| &e.vars);
-    let resolve = |s: &str| match vars {
-        Some(v) => resolve_template(s, v),
-        None => s.to_string(),
-    };
+    let vars = env.map(|e| e.vars.clone()).unwrap_or_default();
+    let resolve = |s: &str| resolve_template(s, &vars);
+    let final_url = build_final_url(node, &vars).unwrap_or_else(|_| resolve(node.url_str()));
     let mut parts = vec![format!("curl -X {}", node.method_str().to_uppercase())];
-    parts.push(format!("'{}'", resolve(node.url_str()).replace('\'', "'\\''")));
+    parts.push(format!("'{}'", final_url.replace('\'', "'\\''")));
     for h in &node.headers {
         if h.enabled && !h.key.trim().is_empty() {
             parts.push(format!(
@@ -673,5 +721,53 @@ mod tests {
     fn pretty_formats_json_body() {
         let formatted = format_body_pretty(r#"{"a":1,"b":"ok"}"#, "application/json");
         assert!(formatted.contains("\n  \"a\": 1"));
+    }
+
+    #[test]
+    fn build_final_url_never_duplicates_synced_params() {
+        let node = TreeNode {
+            id: "r1".into(),
+            name: "Test".into(),
+            node_type: "request".into(),
+            parent_id: None,
+            method: Some("GET".into()),
+            url: Some("https://api.example.com/items?page=1&size=20".into()),
+            headers: vec![],
+            params: vec![
+                crate::model::KVItem {
+                    id: "p1".into(),
+                    key: "page".into(),
+                    value: "1".into(),
+                    enabled: true,
+                    description: None,
+                },
+                crate::model::KVItem {
+                    id: "p2".into(),
+                    key: "size".into(),
+                    value: "20".into(),
+                    enabled: true,
+                    description: None,
+                },
+            ],
+            body: None,
+            body_type: Some("none".into()),
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            is_draft: None,
+        };
+        let url = build_final_url(&node, &HashMap::new()).unwrap();
+        assert_eq!(url, "https://api.example.com/items?page=1&size=20");
+    }
+
+    #[test]
+    fn resolves_dynamic_builtin_vars() {
+        let out = resolve_template("ts={{$timestamp}}&id={{$uuid}}", &HashMap::new());
+        assert!(!out.contains("{{$timestamp}}"));
+        assert!(!out.contains("{{$uuid}}"));
     }
 }

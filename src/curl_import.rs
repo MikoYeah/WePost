@@ -74,7 +74,29 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
     if trimmed.is_empty() {
         return Err("剪贴板为空".to_string());
     }
-    let tokens = shell_split(trimmed);
+    let raw_tokens = shell_split(trimmed);
+    // Normalize `--flag=value` and `-HValue` tight forms into separate tokens
+    let mut tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    for t in raw_tokens {
+        if let Some(rest) = t.strip_prefix("--header=") {
+            tokens.push("--header".to_string());
+            tokens.push(rest.to_string());
+        } else if let Some(rest) = t.strip_prefix("--request=") {
+            tokens.push("--request".to_string());
+            tokens.push(rest.to_string());
+        } else if let Some(rest) = t.strip_prefix("--data=") {
+            tokens.push("--data".to_string());
+            tokens.push(rest.to_string());
+        } else if let Some(rest) = t.strip_prefix("--data-raw=") {
+            tokens.push("--data-raw".to_string());
+            tokens.push(rest.to_string());
+        } else if t.len() > 2 && t.starts_with("-H") && t.contains(':') {
+            tokens.push("-H".to_string());
+            tokens.push(t[2..].to_string());
+        } else {
+            tokens.push(t);
+        }
+    }
     if tokens.is_empty() {
         return Err("无法解析 cURL 命令".to_string());
     }

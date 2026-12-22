@@ -377,10 +377,7 @@ pub async fn execute_plugin_node(
 
     let started = Instant::now();
     let mut cmd = tokio::process::Command::new(&cmd_str);
-    cmd.args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut final_args = args.clone();
 
     if proxy_mode == "manual" && !proxy_config.host.trim().is_empty() {
         let scheme = if proxy_config.scheme.trim().is_empty() {
@@ -406,7 +403,43 @@ pub async fn execute_plugin_node(
         if !proxy_config.no_proxy.trim().is_empty() {
             cmd.env("NO_PROXY", proxy_config.no_proxy.trim());
         }
+        // Inject JVM proxy properties when executor is `java`
+        let is_java = Path::new(&cmd_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("java") || n.eq_ignore_ascii_case("java.exe"));
+        if is_java {
+            let mut jvm_props = Vec::new();
+            let h = proxy_config.host.trim();
+            let p = proxy_config.port.trim();
+            if scheme.eq_ignore_ascii_case("socks5") {
+                jvm_props.push(format!("-DsocksProxyHost={h}"));
+                if !p.is_empty() {
+                    jvm_props.push(format!("-DsocksProxyPort={p}"));
+                }
+            } else {
+                jvm_props.push(format!("-Dhttp.proxyHost={h}"));
+                jvm_props.push(format!("-Dhttps.proxyHost={h}"));
+                if !p.is_empty() {
+                    jvm_props.push(format!("-Dhttp.proxyPort={p}"));
+                    jvm_props.push(format!("-Dhttps.proxyPort={p}"));
+                }
+            }
+            if !proxy_config.username.is_empty() {
+                jvm_props.push(format!("-Dhttp.proxyUser={}", proxy_config.username));
+                jvm_props.push(format!("-Dhttp.proxyPassword={}", proxy_config.password));
+                jvm_props.push(format!("-Dhttps.proxyUser={}", proxy_config.username));
+                jvm_props.push(format!("-Dhttps.proxyPassword={}", proxy_config.password));
+            }
+            jvm_props.extend(final_args);
+            final_args = jvm_props;
+        }
     }
+
+    cmd.args(&final_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -487,7 +520,11 @@ pub async fn execute_plugin_node(
             formatted_body,
             content_type: "application/json".to_string(),
             final_url: url,
-        });
+            cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+            cached_raw_lines: std::sync::Arc::new(Vec::new()),
+            cached_json: None,
+        }
+        .with_caches());
     }
 
     let size_bytes = stdout.len();
@@ -509,5 +546,9 @@ pub async fn execute_plugin_node(
         body: stdout,
         content_type: "application/json".to_string(),
         final_url: url,
-    })
+        cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+        cached_raw_lines: std::sync::Arc::new(Vec::new()),
+        cached_json: None,
+    }
+    .with_caches())
 }

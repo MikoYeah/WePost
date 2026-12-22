@@ -169,6 +169,103 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
     Ok(count)
 }
 
+/// List rolling backup snapshots (newest first).
+pub fn list_backups() -> Vec<(String, PathBuf)> {
+    let backup_dir = app_data_dir().join("backups");
+    let Ok(rd) = fs::read_dir(&backup_dir) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .map(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("backup.json")
+                .to_string();
+            (name, p)
+        })
+        .collect();
+    snaps.sort_by(|a, b| b.0.cmp(&a.0));
+    snaps
+}
+
+/// Restore `AppData` from a rolling backup file.
+pub fn restore_backup(path: &Path) -> Result<AppData, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取备份失败: {e}"))?;
+    let parsed: AppData =
+        serde_json::from_str(&raw).map_err(|e| format!("解析备份 JSON 失败: {e}"))?;
+    save_app_data(&parsed)?;
+    Ok(parsed)
+}
+
+/// Import requests from a Git-friendly exported directory back into a workspace.
+pub fn import_workspace_git_dir(root_dir: &Path) -> Result<Vec<TreeNode>, String> {
+    if !root_dir.is_dir() {
+        return Err(format!("目录不存在: {}", root_dir.display()));
+    }
+    let mut files = Vec::new();
+    fn scan(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    scan(&p, out);
+                } else if p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.ends_with(".wepost.json"))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    scan(root_dir, &mut files);
+    if files.is_empty() {
+        return Err("该目录下未找到任何 `.wepost.json` 文件".to_string());
+    }
+    let col_id = crate::model::new_id();
+    let mut nodes = vec![TreeNode {
+        id: col_id.clone(),
+        name: format!(
+            "Git Import · {}",
+            root_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Workspace")
+        ),
+        node_type: "collection".to_string(),
+        parent_id: None,
+        method: None,
+        url: None,
+        headers: vec![],
+        params: vec![],
+        body: None,
+        body_type: None,
+        form_params: vec![],
+        auth: None,
+        plugin_protocol: None,
+        plugin_payload: None,
+        pre_script: None,
+        post_script: None,
+        docs: None,
+        is_draft: None,
+    }];
+    for f in files {
+        if let Ok(raw) = fs::read_to_string(&f) {
+            if let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw) {
+                node.id = crate::model::new_id();
+                node.parent_id = Some(col_id.clone());
+                nodes.push(node);
+            }
+        }
+    }
+    Ok(nodes)
+}
+
 fn sanitize_filename(name: &str) -> String {
     let s: String = name
         .chars()
