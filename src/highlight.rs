@@ -217,12 +217,17 @@ fn char_advance_px(c: char) -> f32 {
 
 /// Convert a horizontal pixel offset (relative to code start) into the nearest char column.
 pub fn x_to_char_col(line: &str, rel_x: f32) -> usize {
+    x_to_char_col_sized(line, rel_x, 12.0)
+}
+
+pub fn x_to_char_col_sized(line: &str, rel_x: f32, font_size: f32) -> usize {
     if rel_x <= 0.0 {
         return 0;
     }
+    let scale = (font_size / 12.0).max(0.5);
     let mut acc = 0.0_f32;
     for (idx, ch) in line.chars().enumerate() {
-        let w = char_advance_px(ch);
+        let w = char_advance_px(ch) * scale;
         if rel_x < acc + w * 0.5 {
             return idx;
         }

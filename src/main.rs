@@ -26,14 +26,14 @@ use flow_runner::{execute_flow, FlowStep, FlowStepResult};
 use gpui::{
     canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds, BoxShadow,
     ClipboardItem, Context, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, Menu,
-    MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle,
-    SharedString, SpringAnimation, TitlebarOptions, UTF16Selection, Window, WindowAppearance,
-    WindowBounds, WindowOptions,
+    MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Render, ScrollHandle,
+    SharedString, SpringAnimation, TitlebarOptions, TouchPhase, UTF16Selection, Window,
+    WindowAppearance, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use highlight::{
     detect_body_lang, extract_json_fields, extract_json_key, render_highlighted_line,
-    render_highlighted_line_with_cursor, word_bounds_at, x_to_char_col,
+    render_highlighted_line_with_cursor, word_bounds_at, x_to_char_col_sized,
 };
 use http_engine::{
     build_curl_command, check_latest_release, execute_request, execute_request_with_options,
@@ -1310,6 +1310,32 @@ impl WePostApp {
         self.set_docs_lines(lines);
         self.set_active_field(ActiveField::DocsLine(idx));
         cx.notify();
+    }
+
+    fn handle_pinch_zoom(&mut self, ev: &PinchEvent, cx: &mut Context<Self>) {
+        if ev.delta.abs() > 0.0005 {
+            let cur = self.data.code_font_size.clamp(9.0, 28.0);
+            let next = (cur * (1.0 + ev.delta)).clamp(9.0, 28.0);
+            self.data.code_font_size = (next * 10.0).round() / 10.0;
+            cx.notify();
+        }
+        if matches!(ev.phase, TouchPhase::Ended) {
+            self.persist();
+        }
+    }
+
+    fn adjust_code_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (self.data.code_font_size + delta).clamp(9.0, 28.0);
+        self.data.code_font_size = (next * 10.0).round() / 10.0;
+        self.persist();
+        let pct = ((self.data.code_font_size / 12.0) * 100.0).round() as i32;
+        self.show_toast(format!("字体缩放: {pct}% ({:.0}px)", self.data.code_font_size), cx);
+    }
+
+    fn reset_code_zoom(&mut self, cx: &mut Context<Self>) {
+        self.data.code_font_size = 12.0;
+        self.persist();
+        self.show_toast("已重置字体缩放 (100%)", cx);
     }
 
     fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
@@ -2765,6 +2791,18 @@ impl WePostApp {
             } else {
                 self.undo_edit(cx);
             }
+            return;
+        }
+        if cmd && (ks.key == "=" || ks.key == "+") {
+            self.adjust_code_zoom(1.5, cx);
+            return;
+        }
+        if cmd && ks.key == "-" {
+            self.adjust_code_zoom(-1.5, cx);
+            return;
+        }
+        if cmd && ks.key == "0" {
+            self.reset_code_zoom(cx);
             return;
         }
         if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("l") {
@@ -7549,6 +7587,34 @@ impl WePostApp {
                                                     )
                                                 },
                                             )
+                                            .when((self.data.code_font_size - 12.0).abs() > 0.2, |d| {
+                                                let pct = ((self.data.code_font_size / 12.0)
+                                                    * 100.0)
+                                                    .round()
+                                                    as i32;
+                                                d.child(
+                                                    div()
+                                                        .id("btn-resp-zoom-reset")
+                                                        .px(px(5.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.5))
+                                                        .bg(theme.bg_subtle)
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .cursor_pointer()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_muted)
+                                                        .whitespace_nowrap()
+                                                        .child(format!("{pct}%"))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.reset_code_zoom(cx);
+                                                            }),
+                                                        ),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("btn-resp-wrap-toggle")
@@ -7768,8 +7834,12 @@ impl WePostApp {
                                             .py(px(8.0))
                                             .px(px(10.0))
                                             .overflow_y_scroll()
+                                            .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.handle_pinch_zoom(ev, cx);
+                                            }))
                                             .font_family("Menlo")
-                                            .text_size(px(11.5))
+                                            .text_size(px(self.data.code_font_size.clamp(9.0, 28.0)))
                                             .flex()
                                             .flex_col()
                                             .gap(px(1.5))
@@ -8014,6 +8084,8 @@ impl WePostApp {
                                     let needle_copy = self.resp_search.clone();
                                     let lang_copy = lang;
                                     let wrap_on = self.resp_wrap;
+                                    let code_fs = self.data.code_font_size.clamp(9.0, 28.0);
+                                    let code_lh = (code_fs * 1.58).round().max(16.0);
                                     let sel_bounds = self
                                         .resp_sel_anchor
                                         .zip(self.resp_sel_end)
@@ -8031,6 +8103,10 @@ impl WePostApp {
                                         .px(px(8.0))
                                         .flex()
                                         .flex_col()
+                                        .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.handle_pinch_zoom(ev, cx);
+                                        }))
                                         .child(
                                             // Invisible layout probe to capture exact code area left X
                                             canvas(
@@ -8102,7 +8178,7 @@ impl WePostApp {
                                                         .id(SharedString::from(format!(
                                                             "rline-{i}"
                                                         )))
-                                                        .min_h(px(19.0))
+                                                        .min_h(px(code_lh))
                                                         .w_full()
                                                         .flex_shrink_0()
                                                         .px(px(3.0))
@@ -8114,8 +8190,8 @@ impl WePostApp {
                                                         })
                                                         .cursor_text()
                                                         .font_family("Menlo")
-                                                        .text_size(px(12.0))
-                                                        .line_height(px(19.0))
+                                                        .text_size(px(code_fs))
+                                                        .line_height(px(code_lh))
                                                         .flex()
                                                         .items_start()
                                                         .gap(px(10.0))
@@ -8126,9 +8202,10 @@ impl WePostApp {
                                                                 let mx: f32 = ev.position.x.into();
                                                                 let rel_x = mx
                                                                     - (ox_down.get() + code_offset);
-                                                                let col = x_to_char_col(
+                                                                let col = x_to_char_col_sized(
                                                                     &line_owned,
                                                                     rel_x,
+                                                                    code_fs,
                                                                 );
                                                                 let click_cnt = ev.click_count;
                                                                 let shift = ev.modifiers.shift;
@@ -8199,9 +8276,10 @@ impl WePostApp {
                                                             let mx: f32 = ev.position.x.into();
                                                             let rel_x = mx
                                                                 - (ox_move.get() + code_offset);
-                                                            let col = x_to_char_col(
+                                                            let col = x_to_char_col_sized(
                                                                 &line_owned_mv,
                                                                 rel_x,
+                                                                code_fs,
                                                             );
                                                             ent_move.update(cx, |app, cx| {
                                                                 if app.resp_selecting
@@ -8328,7 +8406,7 @@ impl WePostApp {
                                                                 .id(SharedString::from(format!(
                                                                     "rline-{i}"
                                                                 )))
-                                                                .h(px(19.0))
+                                                                .h(px(code_lh))
                                                                 .w_full()
                                                                 .overflow_hidden()
                                                                 .px(px(3.0))
@@ -8340,8 +8418,8 @@ impl WePostApp {
                                                                 })
                                                                 .cursor_text()
                                                                 .font_family("Menlo")
-                                                                .text_size(px(12.0))
-                                                                .line_height(px(19.0))
+                                                                .text_size(px(code_fs))
+                                                                .line_height(px(code_lh))
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap(px(10.0))
@@ -8355,9 +8433,10 @@ impl WePostApp {
                                                                         let rel_x = mx
                                                                             - (ox_down.get()
                                                                                 + code_offset);
-                                                                        let col = x_to_char_col(
+                                                                        let col = x_to_char_col_sized(
                                                                             &line_owned,
                                                                             rel_x,
+                                                                            code_fs,
                                                                         );
                                                                         let click_cnt =
                                                                             ev.click_count;
@@ -8435,9 +8514,10 @@ impl WePostApp {
                                                                         let rel_x = mx
                                                                             - (ox_move.get()
                                                                                 + code_offset);
-                                                                        let col = x_to_char_col(
+                                                                        let col = x_to_char_col_sized(
                                                                             &line_owned_mv,
                                                                             rel_x,
+                                                                            code_fs,
                                                                         );
                                                                         ent_move.update(
                                                                             cx,
