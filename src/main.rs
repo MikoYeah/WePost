@@ -1331,14 +1331,14 @@ impl WePostApp {
         let seq = self.zoom_hud_seq;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
-            let _ = cx.update(|cx| {
-                let _ = this.update(cx, |app, cx| {
-                    if app.zoom_hud_seq == seq {
-                        app.zoom_hud_visible = false;
-                        cx.notify();
-                    }
-                });
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.zoom_hud_seq == seq {
+                    app.zoom_hud_visible = false;
+                    cx.notify();
+                }
             });
         })
         .detach();
