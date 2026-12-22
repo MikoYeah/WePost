@@ -5409,34 +5409,235 @@ impl WePostApp {
                             ),
                     ),
             )
-            .when(!inherited_jars.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .child(format!("JAR / API 依赖路径 ({})", inherited_jars.len())),
-                        )
-                        .children(inherited_jars.into_iter().map(|jar| {
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("JAR / API 依赖路径 ({})", inherited_jars.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-add-jar-path")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.bg_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.accent)
+                                    .child("+ 添加 JAR / 目录")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let rx = cx.prompt_for_paths(
+                                                gpui::PathPromptOptions {
+                                                    files: true,
+                                                    directories: true,
+                                                    multiple: true,
+                                                    prompt: Some(
+                                                        "选择 API 契约 .jar 文件或目录".into(),
+                                                    ),
+                                                },
+                                            );
+                                            cx.spawn(async move |this, cx| {
+                                                if let Ok(Ok(Some(paths))) = rx.await {
+                                                    let _ = cx.update(|cx| {
+                                                        let _ = this.update(cx, |app, cx| {
+                                                            let mut added = 0usize;
+                                                            if let Some(req) =
+                                                                app.active_request_mut()
+                                                            {
+                                                                let map = req
+                                                                    .plugin_payload
+                                                                    .get_or_insert_with(
+                                                                        HashMap::new,
+                                                                    );
+                                                                let entry = map
+                                                                    .entry("jarPaths".to_string())
+                                                                    .or_insert_with(|| {
+                                                                        serde_json::Value::Array(
+                                                                            Vec::new(),
+                                                                        )
+                                                                    });
+                                                                if let Some(arr) = entry.as_array_mut()
+                                                                {
+                                                                    for p in paths {
+                                                                        let s = p
+                                                                            .to_string_lossy()
+                                                                            .to_string();
+                                                                        let exists = arr.iter().any(
+                                                                            |v| {
+                                                                                v.as_str()
+                                                                                    == Some(
+                                                                                        s.as_str(),
+                                                                                    )
+                                                                            },
+                                                                        );
+                                                                        if !exists {
+                                                                            arr.push(
+                                                                                serde_json::Value::String(
+                                                                                    s,
+                                                                                ),
+                                                                            );
+                                                                            added += 1;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if added > 0 {
+                                                                app.mark_active_dirty();
+                                                                app.persist();
+                                                                app.show_toast(
+                                                                    format!(
+                                                                        "已添加 {added} 个 JAR 路径"
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .when(inherited_jars.is_empty(), |d| {
+                        d.child(
                             div()
                                 .px(px(8.0))
-                                .py(px(3.5))
+                                .py(px(5.0))
                                 .rounded(px(5.0))
                                 .bg(theme.bg_subtle)
-                                .font_family("Menlo")
                                 .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(jar)
-                        })),
-                )
-            })
+                                .text_color(theme.text_muted)
+                                .child("尚未配置 JAR 依赖，点击右上角「+ 添加 JAR / 目录」选择本地 API 契约包"),
+                        )
+                    })
+                    .children(inherited_jars.into_iter().enumerate().map(|(ji, jar)| {
+                        let jar_exists = std::path::Path::new(&jar).exists();
+                        let jar_del = jar.clone();
+                        div()
+                            .id(SharedString::from(format!("jar-item-{ji}")))
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(5.0))
+                            .bg(theme.bg_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.0))
+                                    .text_color(if jar_exists {
+                                        theme.text_secondary
+                                    } else {
+                                        theme.status_err
+                                    })
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(jar),
+                            )
+                            .when(!jar_exists, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.0))
+                                        .bg(theme.bg_surface)
+                                        .text_size(px(9.5))
+                                        .text_color(theme.status_err)
+                                        .child("不存在"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("jar-del-{ji}")))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .child(icon_svg("icons/x.svg", px(10.0), theme.text_muted))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let active_id = this.active_req_id.clone();
+                                            if let (Some(req_id), Some(ws)) =
+                                                (active_id, this.active_workspace_mut())
+                                            {
+                                                // Collect active node + ancestor chain IDs
+                                                let mut chain_ids = vec![req_id.clone()];
+                                                let mut cur_p = ws
+                                                    .nodes
+                                                    .iter()
+                                                    .find(|n| n.id == req_id)
+                                                    .and_then(|n| n.parent_id.clone());
+                                                let mut g = 0;
+                                                while let Some(pid) = cur_p {
+                                                    g += 1;
+                                                    if g > 12 {
+                                                        break;
+                                                    }
+                                                    chain_ids.push(pid.clone());
+                                                    cur_p = ws
+                                                        .nodes
+                                                        .iter()
+                                                        .find(|n| n.id == pid)
+                                                        .and_then(|n| n.parent_id.clone());
+                                                }
+                                                for node in ws.nodes.iter_mut() {
+                                                    if !chain_ids.contains(&node.id) {
+                                                        continue;
+                                                    }
+                                                    if let Some(map) = node.plugin_payload.as_mut()
+                                                    {
+                                                        if let Some(arr) = map
+                                                            .get_mut("jarPaths")
+                                                            .and_then(|v| v.as_array_mut())
+                                                        {
+                                                            arr.retain(|v| {
+                                                                v.as_str()
+                                                                    .map(|s| s.trim() != jar_del)
+                                                                    .unwrap_or(true)
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            this.mark_active_dirty();
+                                            this.persist();
+                                            this.show_toast("已移除该 JAR 路径", cx);
+                                        }),
+                                    ),
+                            )
+                    })),
+            )
             .child(
                 div()
                     .flex()
