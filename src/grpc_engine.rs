@@ -343,6 +343,7 @@ pub async fn execute_grpc_request(
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
+        leak_warnings: Vec::new(),
     }
     .with_caches())
 }

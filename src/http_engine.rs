@@ -4,28 +4,47 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{'
-            && let Some(end_rel) = input[i + 2..].find("}}") {
-                let key = input[i + 2..i + 2 + end_rel].trim();
-                if let Some(val) = vars.get(key) {
-                    out.push_str(val);
+    let mut current = input.to_string();
+    // Support up to 3 levels of nested {{var}} references (e.g. {{host}}/{{prefix}})
+    for _ in 0..3 {
+        let mut out = String::with_capacity(current.len());
+        let bytes = current.as_bytes();
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if i + 1 < bytes.len()
+                && bytes[i] == b'{'
+                && bytes[i + 1] == b'{'
+                && let Some(end_rel) = current[i + 2..].find("}}")
+            {
+                let key = current[i + 2..i + 2 + end_rel].trim();
+                let found = vars.get(key).cloned().or_else(|| {
+                    vars.iter()
+                        .find(|(k, _)| k.trim() == key)
+                        .map(|(_, v)| v.clone())
+                });
+                if let Some(val) = found {
+                    out.push_str(&val);
+                    changed = true;
                 } else if let Some(dyn_val) = resolve_dynamic_var(key) {
                     out.push_str(&dyn_val);
+                    changed = true;
                 } else {
-                    out.push_str(&input[i..i + 2 + end_rel + 2]);
+                    out.push_str(&current[i..i + 2 + end_rel + 2]);
                 }
                 i += 2 + end_rel + 2;
                 continue;
             }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+            let ch = current[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        current = out;
+        if !changed || !current.contains("{{") {
+            break;
+        }
     }
-    out
+    current
 }
 
 fn resolve_dynamic_var(key: &str) -> Option<String> {
@@ -531,6 +550,7 @@ pub async fn execute_request_with_options(
                     cached_pretty_lines: std::sync::Arc::new(Vec::new()),
                     cached_raw_lines: std::sync::Arc::new(Vec::new()),
                     cached_json: None,
+        leak_warnings: Vec::new(),
                 }
                 .with_caches(),
             );
@@ -582,6 +602,7 @@ pub async fn execute_request_with_options(
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
+        leak_warnings: Vec::new(),
     }
     .with_caches())
 }

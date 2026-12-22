@@ -491,6 +491,7 @@ pub struct HttpResponseData {
     pub cached_pretty_lines: std::sync::Arc<Vec<String>>,
     pub cached_raw_lines: std::sync::Arc<Vec<String>>,
     pub cached_json: Option<std::sync::Arc<serde_json::Value>>,
+    pub leak_warnings: Vec<&'static str>,
 }
 
 impl HttpResponseData {
@@ -502,6 +503,7 @@ impl HttpResponseData {
         self.cached_json = serde_json::from_str::<serde_json::Value>(self.body.trim())
             .ok()
             .map(std::sync::Arc::new);
+        self.leak_warnings = crate::security::audit_response_leaks(&self.body);
         self
     }
 }

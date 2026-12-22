@@ -382,6 +382,8 @@ pub fn method_short_label(method: &str) -> &'static str {
         "PUT" => "PUT",
         "DELETE" => "DEL",
         "PATCH" => "PAT",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPT",
         "GQL" => "GQL",
         "SSE" => "SSE",
         "GRPC" => "GRPC",
@@ -393,11 +395,11 @@ pub fn method_short_label(method: &str) -> &'static str {
 
 pub fn method_color(theme: &AppTheme, method: &str) -> Hsla {
     match method.to_uppercase().as_str() {
-        "GET" => theme.badge_get,
+        "GET" | "HEAD" => theme.badge_get,
         "POST" => theme.badge_post,
         "PUT" => theme.badge_put,
         "DELETE" => theme.badge_delete,
-        "PATCH" => theme.badge_patch,
+        "PATCH" | "OPTIONS" => theme.badge_patch,
         "GQL" => theme.badge_patch,
         "PLUGIN" => theme.badge_plugin,
         "GRPC" | "WS" | "SSE" => theme.badge_grpc,

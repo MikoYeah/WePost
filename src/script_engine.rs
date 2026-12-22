@@ -435,6 +435,7 @@ mod tests {
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,
+            leak_warnings: Vec::new(),
         };
         let post = r#"
             assertStatus(200);

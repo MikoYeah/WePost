@@ -87,8 +87,9 @@ use theme::{
 use toolbox::{base64_decode, base64_encode, decode_jwt, unescape_json_string};
 use wsdl::fetch_and_parse_wsdl;
 
-const ALL_METHODS: [&str; 10] = [
-    "GET", "POST", "PUT", "DELETE", "PATCH", "GQL", "WS", "SSE", "GRPC", "PLUGIN",
+const ALL_METHODS: [&str; 12] = [
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "GQL", "WS", "SSE", "GRPC",
+    "PLUGIN",
 ];
 const BODY_MODES: [(&str, &str); 6] = [
     ("none", "None"),
@@ -351,6 +352,7 @@ struct WePostApp {
     resp_folded_lines: HashSet<usize>,
     grpc_discovered_methods: Vec<grpc_engine::GrpcMethodDef>,
     resp_jsonpath: String,
+    resp_jsonpath_open: bool,
     model_gen_modal_open: bool,
     model_gen_lang: ModelLang,
     trash_modal_open: bool,
@@ -572,6 +574,7 @@ impl WePostApp {
             resp_folded_lines: HashSet::new(),
             grpc_discovered_methods: Vec::new(),
             resp_jsonpath: String::new(),
+            resp_jsonpath_open: false,
             model_gen_modal_open: false,
             model_gen_lang: ModelLang::Java,
             trash_modal_open: false,
@@ -944,15 +947,28 @@ impl WePostApp {
         }
         self.push_undo_snapshot();
         let pos = self.cursor_pos;
+        let is_code_field = matches!(self.active_field, ActiveField::Body | ActiveField::GqlVars);
         let mut removed = false;
         self.mutate_active_field(|s| {
-            let char_count = s.chars().count();
-            let clamped = pos.min(char_count);
-            if clamped > 0
-                && let Some((start, ch)) = s.char_indices().nth(clamped - 1) {
-                    s.drain(start..start + ch.len_utf8());
-                    removed = true;
-                }
+            let chars: Vec<(usize, char)> = s.char_indices().collect();
+            let clamped = pos.min(chars.len());
+            if clamped > 0 {
+                let (start, prev_ch) = chars[clamped - 1];
+                // Paired backspace for {}, [], "" in code editors (#13)
+                let pair_end = if is_code_field && clamped < chars.len() {
+                    let (next_b, next_ch) = chars[clamped];
+                    if matches!((prev_ch, next_ch), ('{', '}') | ('[', ']') | ('"', '"')) {
+                        Some(next_b + next_ch.len_utf8())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let end = pair_end.unwrap_or(start + prev_ch.len_utf8());
+                s.drain(start..end);
+                removed = true;
+            }
         });
         if removed {
             self.cursor_pos = pos.saturating_sub(1);
@@ -4263,7 +4279,23 @@ impl WePostApp {
             }
             "left" => {
                 let old = self.cursor_pos;
-                let new_pos = old.saturating_sub(1);
+                let new_pos = if ks.modifiers.alt {
+                    if let Some(text) = self.current_field_text() {
+                        let chars: Vec<char> = text.chars().collect();
+                        let mut p = old.min(chars.len());
+                        while p > 0 && !chars[p - 1].is_alphanumeric() && chars[p - 1] != '_' {
+                            p -= 1;
+                        }
+                        while p > 0 && (chars[p - 1].is_alphanumeric() || chars[p - 1] == '_') {
+                            p -= 1;
+                        }
+                        p
+                    } else {
+                        old.saturating_sub(1)
+                    }
+                } else {
+                    old.saturating_sub(1)
+                };
                 if self.active_field != ActiveField::None {
                     if ks.modifiers.shift {
                         if self.body_sel_anchor.is_none() {
@@ -4280,11 +4312,25 @@ impl WePostApp {
             }
             "right" => {
                 let old = self.cursor_pos;
-                let max_len = self
-                    .current_field_text()
-                    .map(|s| s.chars().count())
-                    .unwrap_or(0);
-                let new_pos = (old + 1).min(max_len);
+                let text_opt = self.current_field_text();
+                let max_len = text_opt.as_ref().map(|s| s.chars().count()).unwrap_or(0);
+                let new_pos = if ks.modifiers.alt {
+                    if let Some(text) = text_opt {
+                        let chars: Vec<char> = text.chars().collect();
+                        let mut p = old.min(chars.len());
+                        while p < chars.len() && !chars[p].is_alphanumeric() && chars[p] != '_' {
+                            p += 1;
+                        }
+                        while p < chars.len() && (chars[p].is_alphanumeric() || chars[p] == '_') {
+                            p += 1;
+                        }
+                        p
+                    } else {
+                        (old + 1).min(max_len)
+                    }
+                } else {
+                    (old + 1).min(max_len)
+                };
                 if self.active_field != ActiveField::None {
                     if ks.modifiers.shift {
                         if self.body_sel_anchor.is_none() {
@@ -6164,6 +6210,7 @@ impl WePostApp {
                             div()
                                 .id("btn-send")
                                 .h(px(36.0))
+                                .min_w(px(76.0))
                                 .px(px(16.0))
                                 .flex_shrink_0()
                                 .rounded(px(8.0))
@@ -10155,7 +10202,10 @@ impl WePostApp {
                                                         }),
                                                     ),
                                             )
-                                            .when(lang == "json", |d| {
+                                            .when(
+                                lang == "json"
+                                    && (self.resp_jsonpath_open || !self.resp_jsonpath.is_empty()),
+                                |d| {
                                                 d.child(
                                                     div()
                                                         .id("btn-resp-tree-toggle")
@@ -10215,7 +10265,7 @@ impl WePostApp {
                                                     ),
                                             )
                                             .when_some(
-                                                security::audit_response_leaks(&res.body).first().copied(),
+                                                res.leak_warnings.first().copied(),
                                                 |d, warn_txt| {
                                                     d.child(
                                                         div()
@@ -10231,6 +10281,48 @@ impl WePostApp {
                                                     )
                                                 },
                                             )
+                                            .when(lang == "json", |d| {
+                                                let jp_on = self.resp_jsonpath_open
+                                                    || !self.resp_jsonpath.is_empty();
+                                                d.child(
+                                                    div()
+                                                        .id("btn-resp-jp-toggle")
+                                                        .px(px(5.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.5))
+                                                        .bg(if jp_on {
+                                                            theme.accent_soft
+                                                        } else {
+                                                            theme.bg_subtle
+                                                        })
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.5))
+                                                        .text_color(if jp_on {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .whitespace_nowrap()
+                                                        .child("筛选")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.resp_jsonpath_open =
+                                                                    !this.resp_jsonpath_open;
+                                                                if this.resp_jsonpath_open {
+                                                                    this.set_active_field(
+                                                                        ActiveField::RespJsonPath,
+                                                                    );
+                                                                } else {
+                                                                    this.resp_jsonpath.clear();
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("btn-resp-model-gen")
@@ -10292,7 +10384,10 @@ impl WePostApp {
                                             )
                                     }),
                             )
-                            .when(lang == "json", |d| {
+                            .when(
+                                lang == "json"
+                                    && (self.resp_jsonpath_open || !self.resp_jsonpath.is_empty()),
+                                |d| {
                                 let jp_focused = self.active_field == ActiveField::RespJsonPath;
                                 let jp_res = if !self.resp_jsonpath.trim().is_empty() {
                                     res.cached_json
@@ -22311,8 +22406,17 @@ impl WePostApp {
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     if idx < this.data.trash.len() {
-                                                        let entry = this.data.trash.remove(idx);
+                                                        let mut entry = this.data.trash.remove(idx);
                                                         if let Some(ws) = this.active_workspace_mut() {
+                                                            if let Some(pid) = &entry.parent_id
+                                                                && !ws.nodes.iter().any(|n| &n.id == pid)
+                                                            {
+                                                                entry.parent_id = ws
+                                                                    .nodes
+                                                                    .iter()
+                                                                    .find(|n| !n.is_request())
+                                                                    .map(|n| n.id.clone());
+                                                            }
                                                             ws.nodes.push(entry);
                                                         }
                                                         this.persist();
@@ -22351,6 +22455,23 @@ fn open_main_window(cx: &mut App) {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = storage::app_data_dir().join("crash.log");
+        let _ = std::fs::create_dir_all(storage::app_data_dir());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let msg = format!("[{ts}] WePost panic: {info}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        }
+    }));
     let app = application().with_assets(WePostAssets);
     app.on_reopen(|cx: &mut App| {
         if cx.windows().is_empty() {
