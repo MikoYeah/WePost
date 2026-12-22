@@ -26,6 +26,7 @@ pub struct AppTheme {
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_soft: Hsla,
+    #[allow(dead_code)]
     pub accent_ring: Hsla,
     pub accent_fg: Hsla,
     // Overlay scrim

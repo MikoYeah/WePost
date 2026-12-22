@@ -33,7 +33,7 @@ use curl_import::{parse_curl_to_node, rebuild_url_with_params, split_url_query};
 use exporters::{export_markdown_docs, export_openapi_3, export_postman_v21};
 use flow_runner::{execute_flow, FlowStep, FlowStepResult};
 use gpui::{
-    canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds, BoxShadow,
+    canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds,
     ClipboardItem, Context, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, Menu,
     MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Render, ScrollHandle,
     SharedString, SpringAnimation, TitlebarOptions, TouchPhase, UTF16Selection, Window,
@@ -346,6 +346,8 @@ struct WePostApp {
     realtime_sessions: HashMap<String, realtime::RealtimeSession>,
     ws_draft_msg: String,
     body_code_left_x: Arc<std::sync::Mutex<f32>>,
+    url_left_x: Arc<std::sync::Mutex<f32>>,
+    pending_click_col: Option<usize>,
     body_sel_anchor: Option<usize>,
     body_sel_end: Option<usize>,
     body_selecting: bool,
@@ -568,6 +570,8 @@ impl WePostApp {
             realtime_sessions: HashMap::new(),
             ws_draft_msg: String::new(),
             body_code_left_x: Arc::new(std::sync::Mutex::new(0.0)),
+            url_left_x: Arc::new(std::sync::Mutex::new(0.0)),
+            pending_click_col: None,
             body_sel_anchor: None,
             body_sel_end: None,
             body_selecting: false,
@@ -711,7 +715,15 @@ impl WePostApp {
             .current_field_text()
             .map(|s| s.chars().count())
             .unwrap_or(0);
-        self.cursor_pos = len;
+        if let Some(col) = self.pending_click_col.take() {
+            let clamped = col.min(len);
+            self.cursor_pos = clamped;
+            self.body_sel_anchor = Some(clamped);
+            self.body_sel_end = Some(clamped);
+            self.body_selecting = true;
+        } else {
+            self.cursor_pos = len;
+        }
     }
 
     fn render_with_caret_el(
@@ -720,21 +732,54 @@ impl WePostApp {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        if !focused {
-            return div().child(text.to_string()).into_any_element();
-        }
         let chars: Vec<char> = text.chars().collect();
         let len = chars.len();
-        let sel = self
-            .body_selection_range()
-            .map(|(s, e)| (s.min(len), e.min(len)));
-        let pos = self.cursor_pos.min(len);
         let probe_arc = Arc::new(std::sync::Mutex::new(0.0f32));
         let probe_down = Arc::clone(&probe_arc);
         let probe_move = Arc::clone(&probe_arc);
         let text_down = text.to_string();
         let text_move = text.to_string();
         let is_single_line = !text.contains('\n');
+
+        if !focused {
+            if !is_single_line {
+                return div().child(text.to_string()).into_any_element();
+            }
+            return div()
+                .relative()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            let lx: f32 = bounds.origin.x.into();
+                            if let Ok(mut g) = probe_arc.lock() {
+                                *g = lx;
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, _| {
+                        let click_x: f32 = ev.position.x.into();
+                        let left_x = probe_down.lock().map(|g| *g).unwrap_or(0.0);
+                        let rel_x = (click_x - left_x).max(0.0);
+                        let col = x_to_char_col_sized(&text_down, rel_x, 12.2).min(len);
+                        this.pending_click_col = Some(col);
+                    }),
+                )
+                .child(text.to_string())
+                .into_any_element();
+        }
+        let sel = self
+            .body_selection_range()
+            .map(|(s, e)| (s.min(len), e.min(len)));
+        let pos = self.cursor_pos.min(len);
 
         let mut container = div()
             .relative()
@@ -6030,9 +6075,13 @@ impl WePostApp {
                                         }),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let url_probe = Arc::clone(&self.url_left_x);
+                                let url_probe_down = Arc::clone(&self.url_left_x);
+                                let raw_url_click = raw_url.clone();
                                 div()
                                     .id("input-url")
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
@@ -6043,20 +6092,44 @@ impl WePostApp {
                                     .cursor_text()
                                     .font_family("Menlo")
                                     .text_size(px(12.5))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                let lx: f32 = bounds.origin.x.into();
+                                                if let Ok(mut g) = url_probe.lock() {
+                                                    *g = lx;
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
                                             this.popup_menu = PopupMenu::None;
+                                            let click_x: f32 = ev.position.x.into();
+                                            let left_x = url_probe_down
+                                                .lock()
+                                                .map(|g| *g)
+                                                .unwrap_or(0.0);
+                                            let rel_x = (click_x - (left_x + 10.0)).max(0.0);
+                                            let len = raw_url_click.chars().count();
+                                            let col = x_to_char_col_sized(
+                                                &raw_url_click,
+                                                rel_x,
+                                                12.5,
+                                            )
+                                            .min(len);
+                                            this.pending_click_col = Some(col);
                                             this.set_active_field(ActiveField::Url);
                                             if ev.click_count >= 2 {
-                                                let len = this
-                                                    .current_field_text()
-                                                    .map(|s| s.chars().count())
-                                                    .unwrap_or(0);
                                                 this.body_sel_anchor = Some(0);
                                                 this.body_sel_end = Some(len);
                                                 this.cursor_pos = len;
+                                                this.body_selecting = false;
                                             }
                                             cx.notify();
                                         }),
@@ -6141,8 +6214,8 @@ impl WePostApp {
                                                     .bg(theme.border_focus),
                                             )
                                         })
-                                    }),
-                            )
+                                    })
+                            })
                             .child(
                                 div()
                                     .id("btn-copy-curl")
