@@ -5733,9 +5733,12 @@ impl WePostApp {
                     .child(
                         div()
                             .id("plg-input-params")
+                            .w_full()
+                            .min_w_0()
                             .min_h(px(140.0))
                             .p(px(10.0))
                             .rounded(px(8.0))
+                            .overflow_x_hidden()
                             .bg(if prm_focused {
                                 theme.bg_input
                             } else {
@@ -5768,7 +5771,11 @@ impl WePostApp {
                                     if prm_focused { "|" } else { "" }
                                 )
                                 .lines()
-                                .map(|line| render_highlighted_line(line, "json", theme, "")),
+                                .map(|line| {
+                                    render_highlighted_line_with_cursor(
+                                        line, "json", theme, "", None, None, true,
+                                    )
+                                }),
                             ),
                     ),
             )
@@ -7417,41 +7424,49 @@ impl WePostApp {
                                                         "jt-{}",
                                                         row.path
                                                     )))
+                                                    .relative()
                                                     .group("jt-row")
-                                                    .h(px(23.0))
-                                                    .pl(px((row.depth as f32) * 14.0 + 4.0))
-                                                    .pr(px(6.0))
+                                                    .w_full()
+                                                    .min_h(px(24.0))
+                                                    .flex_shrink_0()
+                                                    .pl(px((row.depth as f32) * 16.0 + 4.0))
+                                                    .pr(px(8.0))
+                                                    .py(px(2.0))
                                                     .rounded(px(4.0))
                                                     .hover(|s| s.bg(theme.bg_hover))
                                                     .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.0))
+                                                    .items_start()
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .flex()
-                                                            .items_center()
+                                                            .items_start()
                                                             .gap(px(5.0))
                                                             .cursor_pointer()
                                                             .when(row.is_expandable, |d| {
-                                                                d.child(icon_svg(
-                                                                    if row.is_collapsed {
-                                                                        "icons/chevron-right.svg"
-                                                                    } else {
-                                                                        "icons/chevron-down.svg"
-                                                                    },
-                                                                    px(11.0),
-                                                                    theme.text_muted,
-                                                                ))
+                                                                d.child(
+                                                                    div()
+                                                                        .pt(px(3.5))
+                                                                        .flex_shrink_0()
+                                                                        .child(icon_svg(
+                                                                            if row.is_collapsed {
+                                                                                "icons/chevron-right.svg"
+                                                                            } else {
+                                                                                "icons/chevron-down.svg"
+                                                                            },
+                                                                            px(11.0),
+                                                                            theme.text_muted,
+                                                                        )),
+                                                                )
                                                             })
                                                             .when(!row.is_expandable, |d| {
-                                                                d.child(div().w(px(11.0)))
+                                                                d.child(div().w(px(11.0)).flex_shrink_0())
                                                             })
                                                             .when_some(row.key, |d, k| {
                                                                 d.child(
                                                                     div()
+                                                                        .flex_shrink_0()
                                                                         .text_color(theme.accent)
                                                                         .whitespace_nowrap()
                                                                         .child(format!("{k}:")),
@@ -7459,20 +7474,19 @@ impl WePostApp {
                                                             })
                                                             .child(
                                                                 div()
+                                                                    .flex_1()
                                                                     .min_w_0()
                                                                     .text_color(val_color)
-                                                                    .whitespace_nowrap()
-                                                                    .truncate()
                                                                     .child(row.value_preview),
                                                             )
                                                             .when_some(inline_note, |d, note| {
                                                                 d.child(
                                                                     div()
                                                                         .ml(px(6.0))
+                                                                        .flex_shrink_0()
                                                                         .text_size(px(10.5))
                                                                         .text_color(theme.text_muted)
                                                                         .whitespace_nowrap()
-                                                                        .truncate()
                                                                         .child(format!("// {note}")),
                                                                 )
                                                             })
@@ -7493,7 +7507,16 @@ impl WePostApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .flex_shrink_0()
+                                                            .absolute()
+                                                            .right(px(4.0))
+                                                            .top(px(2.0))
+                                                            .px(px(4.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(theme.bg_elevated)
+                                                            .border_1()
+                                                            .border_color(theme.border_hairline)
+                                                            .shadow(shadow_sm(theme))
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(4.0))
