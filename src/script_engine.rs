@@ -1,8 +1,15 @@
 use crate::model::{HttpResponseData, KVItem};
+use hmac::{Hmac, Mac};
+use md5::{Digest as Md5Digest, Md5};
+use rhai::{Dynamic, Engine, Scope};
 use serde_json::Value;
+use sha2::Sha256;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone)]
 pub struct AssertionResult {
@@ -30,7 +37,6 @@ pub fn eval_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
         if seg.is_empty() {
             continue;
         }
-        // Handle segments like `items[0]` or `[0]`
         let mut rest = seg;
         if let Some(br) = rest.find('[') {
             let key = &rest[..br];
@@ -60,293 +66,324 @@ fn value_to_plain_string(v: &Value) -> String {
     }
 }
 
-fn eval_expr(
-    expr: &str,
-    env: &HashMap<String, String>,
-    resp: Option<&HttpResponseData>,
-    resp_json: Option<&Value>,
-) -> String {
-    let e = expr.trim();
-    // Quoted string literal
-    if (e.starts_with('"') && e.ends_with('"') && e.len() >= 2)
-        || (e.starts_with('\'') && e.ends_with('\'') && e.len() >= 2)
-    {
-        return e[1..e.len() - 1].to_string();
-    }
-    // Built-in functions
-    if e == "timestamp()" || e == "Date.now()" {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        return ms.to_string();
-    }
-    if e == "uuid()" {
-        return Uuid::new_v4().to_string();
-    }
-    if e == "pm.response.code" || e == "status" {
-        return resp.map(|r| r.status.to_string()).unwrap_or_default();
-    }
-    if e == "pm.response.time" || e == "duration" {
-        return resp.map(|r| r.duration_ms.to_string()).unwrap_or_default();
-    }
-    // pm.environment.get("key")
-    if let Some(inner) = strip_call(e, "pm.environment.get")
-        .or_else(|| strip_call(e, "pm.variables.get"))
-        .or_else(|| strip_call(e, "getEnv"))
-    {
-        let k = eval_expr(inner, env, resp, resp_json);
-        return env.get(&k).cloned().unwrap_or_default();
-    }
-    // pm.jsonPath("$.a.b") or jsonPath("$.a.b")
-    if let Some(inner) = strip_call(e, "pm.jsonPath").or_else(|| strip_call(e, "jsonPath")) {
-        let p = eval_expr(inner, env, resp, resp_json);
-        if let Some(root) = resp_json {
-            if let Some(v) = eval_json_path(root, &p) {
-                return value_to_plain_string(v);
-            }
-        }
-        return String::new();
-    }
-    // Bare JSON path starting with $.
-    if e.starts_with("$.") {
-        if let Some(root) = resp_json {
-            if let Some(v) = eval_json_path(root, e) {
-                return value_to_plain_string(v);
-            }
-        }
-        return String::new();
-    }
-    e.to_string()
+pub fn compute_md5(input: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
-fn strip_call<'a>(s: &'a str, fn_name: &str) -> Option<&'a str> {
-    let rest = s.strip_prefix(fn_name)?.trim_start();
-    let rest = rest.strip_prefix('(')?;
-    let rest = rest.trim_end().strip_suffix(';').unwrap_or(rest).trim_end();
-    rest.strip_suffix(')')
+pub fn compute_sha256(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
-/// Split top-level comma-separated arguments respecting quotes and nested parens.
-fn split_args(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut depth = 0usize;
-    let mut prev_escape = false;
+pub fn compute_hmac_sha256(secret: &str, message: &str) -> String {
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return String::new();
+    };
+    mac.update(message.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
 
-    for ch in raw.chars() {
-        if prev_escape {
-            cur.push(ch);
-            prev_escape = false;
-            continue;
+/// Normalize JS/Postman-style aliases into Rhai-compatible syntax while preserving full Rhai power.
+fn normalize_script_for_rhai(script: &str) -> String {
+    let mut out = String::with_capacity(script.len() + 64);
+    for raw_line in script.lines() {
+        let mut line = raw_line.to_string();
+        // Translate `const x = ...` / `var x = ...` at statement start to `let x = ...`
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let indent = &line[..indent_len];
+        if let Some(rest) = trimmed.strip_prefix("const ") {
+            line = format!("{indent}let {rest}");
+        } else if let Some(rest) = trimmed.strip_prefix("var ") {
+            line = format!("{indent}let {rest}");
         }
-        if ch == '\\' && (in_single || in_double) {
-            cur.push(ch);
-            prev_escape = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            cur.push(ch);
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            cur.push(ch);
-            continue;
-        }
-        if !in_single && !in_double {
-            if ch == '(' || ch == '[' || ch == '{' {
-                depth += 1;
-            } else if ch == ')' || ch == ']' || ch == '}' {
-                depth = depth.saturating_sub(1);
-            } else if ch == ',' && depth == 0 {
-                out.push(std::mem::take(&mut cur).trim().to_string());
-                continue;
-            }
-        }
-        cur.push(ch);
-    }
-    let tail = cur.trim().to_string();
-    if !tail.is_empty() {
-        out.push(tail);
+        // Normalize Postman / JS built-in aliases
+        let replaced = line
+            .replace("pm.environment.set(", "setEnv(")
+            .replace("pm.variables.set(", "setEnv(")
+            .replace("pm.environment.get(", "getEnv(")
+            .replace("pm.variables.get(", "getEnv(")
+            .replace("pm.environment.unset(", "unsetEnv(")
+            .replace("pm.request.headers.add(", "setHeader(")
+            .replace("pm.request.headers.upsert(", "setHeader(")
+            .replace("pm.jsonPath(", "jsonPath(")
+            .replace("console.log(", "log(")
+            .replace("Date.now()", "timestamp()")
+            .replace("pm.response.code", "resp_status")
+            .replace("pm.response.time", "resp_time")
+            .replace("pm.response.text()", "resp_body");
+        out.push_str(&replaced);
+        out.push('\n');
     }
     out
 }
 
-/// Run a Pre-request or Post-response script in pure Rust.
-/// Supports Postman/Vela-compatible calls:
-/// - `pm.environment.set("key", value)` / `pm.environment.unset("key")`
-/// - `setHeader("X-Trace", timestamp())`
-/// - `extract("token", "$.data.token")`
-/// - `assertStatus(200)` / `assertJson("$.code", "0000")` / `assertContains("ok")`
-/// - `console.log(...)`
+/// Execute a Pre-request or Post-response script using the embedded Rhai engine
+/// with full control flow (`if/else`, `for/while`, variables, functions) and built-in
+/// API helpers (`setEnv`, `getEnv`, `setHeader`, `extract`, `assertStatus`, `assertJson`,
+/// `md5`, `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`, `timestamp`, `uuid`, `log`).
 pub fn run_script(
     script: &str,
     env: &HashMap<String, String>,
     resp: Option<&HttpResponseData>,
 ) -> ScriptExecutionResult {
     let mut result = ScriptExecutionResult::default();
-    let trimmed = script.trim();
-    if trimmed.is_empty() {
+    if script.trim().is_empty() {
         return result;
     }
 
-    let mut working_env = env.clone();
-    let resp_json: Option<Value> = resp.and_then(|r| serde_json::from_str(&r.body).ok());
+    let resp_json: Option<Arc<Value>> = resp.and_then(|r| {
+        r.cached_json
+            .clone()
+            .or_else(|| serde_json::from_str::<Value>(r.body.trim()).ok().map(Arc::new))
+    });
+    let resp_status: i64 = resp.map(|r| r.status as i64).unwrap_or(0);
+    let resp_time: i64 = resp.map(|r| r.duration_ms as i64).unwrap_or(0);
+    let resp_body: String = resp.map(|r| r.body.clone()).unwrap_or_default();
 
-    for raw_line in trimmed.lines() {
-        let line = raw_line.trim().trim_end_matches(';').trim();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
-            continue;
-        }
+    let live_env = Arc::new(Mutex::new(env.clone()));
+    let state = Arc::new(Mutex::new(ScriptExecutionResult::default()));
 
-        // pm.environment.set(k, v) / pm.variables.set(k, v) / setEnv(k, v)
-        if let Some(inner) = strip_call(line, "pm.environment.set")
-            .or_else(|| strip_call(line, "pm.variables.set"))
-            .or_else(|| strip_call(line, "setEnv"))
-        {
-            let args = split_args(inner);
-            if args.len() >= 2 {
-                let k = eval_expr(&args[0], &working_env, resp, resp_json.as_ref());
-                let v = eval_expr(&args[1], &working_env, resp, resp_json.as_ref());
-                if !k.is_empty() {
-                    working_env.insert(k.clone(), v.clone());
-                    result.env_updates.insert(k.clone(), Some(v.clone()));
-                    result.logs.push(format!("[env] {k} = {v}"));
-                }
+    let mut engine = Engine::new();
+    engine.set_max_operations(100_000);
+
+    // Environment helpers
+    {
+        let e_ref = Arc::clone(&live_env);
+        engine.register_fn("getEnv", move |k: &str| -> String {
+            e_ref
+                .lock()
+                .ok()
+                .and_then(|m| m.get(k).cloned())
+                .unwrap_or_default()
+        });
+    }
+    {
+        let e_ref = Arc::clone(&live_env);
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("setEnv", move |k: &str, v: Dynamic| {
+            let val = v.to_string();
+            if let Ok(mut m) = e_ref.lock() {
+                m.insert(k.to_string(), val.clone());
             }
-            continue;
-        }
-
-        // pm.environment.unset(k)
-        if let Some(inner) = strip_call(line, "pm.environment.unset")
-            .or_else(|| strip_call(line, "unsetEnv"))
-        {
-            let k = eval_expr(inner, &working_env, resp, resp_json.as_ref());
-            if !k.is_empty() {
-                working_env.remove(&k);
-                result.env_updates.insert(k.clone(), None);
-                result.logs.push(format!("[env] unset {k}"));
+            if let Ok(mut st) = s_ref.lock() {
+                st.env_updates.insert(k.to_string(), Some(val.clone()));
+                st.logs.push(format!("env.{k} = {val}"));
             }
-            continue;
-        }
-
-        // setHeader(k, v)
-        if let Some(inner) = strip_call(line, "setHeader")
-            .or_else(|| strip_call(line, "pm.request.headers.upsert"))
-        {
-            let args = split_args(inner);
-            if args.len() >= 2 {
-                let k = eval_expr(&args[0], &working_env, resp, resp_json.as_ref());
-                let v = eval_expr(&args[1], &working_env, resp, resp_json.as_ref());
-                if !k.is_empty() {
-                    result.added_headers.push((k.clone(), v.clone()));
-                    result.logs.push(format!("[header] {k}: {v}"));
-                }
+        });
+    }
+    {
+        let e_ref = Arc::clone(&live_env);
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("unsetEnv", move |k: &str| {
+            if let Ok(mut m) = e_ref.lock() {
+                m.remove(k);
             }
-            continue;
-        }
+            if let Ok(mut st) = s_ref.lock() {
+                st.env_updates.insert(k.to_string(), None);
+                st.logs.push(format!("unset env.{k}"));
+            }
+        });
+    }
 
-        // extract("varName", "$.data.token")
-        if let Some(inner) = strip_call(line, "extract") {
-            let args = split_args(inner);
-            if args.len() >= 2 {
-                let var_name = eval_expr(&args[0], &working_env, resp, resp_json.as_ref());
-                let path = eval_expr(&args[1], &working_env, resp, resp_json.as_ref());
-                if let Some(root) = resp_json.as_ref() {
-                    if let Some(v) = eval_json_path(root, &path) {
-                        let val_s = value_to_plain_string(v);
-                        working_env.insert(var_name.clone(), val_s.clone());
-                        result.env_updates.insert(var_name.clone(), Some(val_s.clone()));
-                        result
-                            .logs
-                            .push(format!("[extract] {var_name} <= {path} ({val_s})"));
-                    } else {
-                        result
-                            .logs
-                            .push(format!("[extract] 未找到路径 {path}"));
+    // Request header helper
+    {
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("setHeader", move |k: &str, v: Dynamic| {
+            let val = v.to_string();
+            if let Ok(mut st) = s_ref.lock() {
+                st.added_headers.push((k.to_string(), val.clone()));
+                st.logs.push(format!("header[{k}] = {val}"));
+            }
+        });
+    }
+
+    // JSONPath & extract
+    {
+        let j_ref = resp_json.clone();
+        engine.register_fn("jsonPath", move |path: &str| -> String {
+            j_ref
+                .as_deref()
+                .and_then(|root| eval_json_path(root, path))
+                .map(value_to_plain_string)
+                .unwrap_or_default()
+        });
+    }
+    {
+        let j_ref = resp_json.clone();
+        let e_ref = Arc::clone(&live_env);
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("extract", move |var_name: &str, path: &str| -> String {
+            let extracted = j_ref
+                .as_deref()
+                .and_then(|root| eval_json_path(root, path))
+                .map(value_to_plain_string);
+            match extracted {
+                Some(val) => {
+                    if let Ok(mut m) = e_ref.lock() {
+                        m.insert(var_name.to_string(), val.clone());
                     }
+                    if let Ok(mut st) = s_ref.lock() {
+                        st.env_updates.insert(var_name.to_string(), Some(val.clone()));
+                        st.logs.push(format!("提取 {path} → env.{var_name} = {val}"));
+                    }
+                    val
+                }
+                None => {
+                    if let Ok(mut st) = s_ref.lock() {
+                        st.logs.push(format!("⚠ 未找到路径 {path}，跳过提取 {var_name}"));
+                    }
+                    String::new()
                 }
             }
-            continue;
-        }
+        });
+    }
 
-        // assertStatus(200)
-        if let Some(inner) = strip_call(line, "assertStatus") {
-            let expected = eval_expr(inner, &working_env, resp, resp_json.as_ref());
-            let actual = resp.map(|r| r.status.to_string()).unwrap_or_default();
-            let passed = actual == expected;
-            result.assertions.push(AssertionResult {
-                name: format!("状态码 == {expected}"),
-                passed,
-                message: if passed {
-                    format!("通过 (实际 {actual})")
-                } else {
-                    format!("期望 {expected}，实际 {actual}")
-                },
-            });
-            continue;
-        }
-
-        // assertJson("$.code", "0000")
-        if let Some(inner) = strip_call(line, "assertJson") {
-            let args = split_args(inner);
-            if args.len() >= 2 {
-                let path = eval_expr(&args[0], &working_env, resp, resp_json.as_ref());
-                let expected = eval_expr(&args[1], &working_env, resp, resp_json.as_ref());
-                let actual = resp_json
-                    .as_ref()
-                    .and_then(|root| eval_json_path(root, &path))
-                    .map(value_to_plain_string)
-                    .unwrap_or_else(|| "<undefined>".to_string());
-                let passed = actual == expected;
-                result.assertions.push(AssertionResult {
-                    name: format!("{path} == {expected}"),
+    // Assertions
+    {
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("assertStatus", move |expected: i64| {
+            let passed = resp_status == expected;
+            if let Ok(mut st) = s_ref.lock() {
+                st.assertions.push(AssertionResult {
+                    name: format!("状态码 == {expected}"),
                     passed,
                     message: if passed {
-                        "通过".to_string()
+                        format!("实际 {resp_status}")
                     } else {
-                        format!("期望 `{expected}`，实际 `{actual}`")
+                        format!("期望 {expected}，实际 {resp_status}")
                     },
                 });
             }
-            continue;
-        }
+        });
+    }
+    {
+        let j_ref = resp_json.clone();
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("assertJson", move |path: &str, expected: Dynamic| {
+            let exp_str = expected.to_string();
+            let actual = j_ref
+                .as_deref()
+                .and_then(|root| eval_json_path(root, path))
+                .map(value_to_plain_string);
+            let passed = actual.as_deref() == Some(exp_str.as_str());
+            if let Ok(mut st) = s_ref.lock() {
+                st.assertions.push(AssertionResult {
+                    name: format!("{path} == {exp_str}"),
+                    passed,
+                    message: match actual {
+                        Some(a) if passed => format!("匹配 ({a})"),
+                        Some(a) => format!("期望 {exp_str}，实际 {a}"),
+                        None => format!("字段 {path} 不存在"),
+                    },
+                });
+            }
+        });
+    }
+    {
+        let body_ref = resp_body.clone();
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("assertContains", move |needle: &str| {
+            let passed = body_ref.contains(needle);
+            if let Ok(mut st) = s_ref.lock() {
+                st.assertions.push(AssertionResult {
+                    name: format!("响应包含 \"{needle}\""),
+                    passed,
+                    message: if passed {
+                        "匹配".to_string()
+                    } else {
+                        format!("响应体中未找到 \"{needle}\"")
+                    },
+                });
+            }
+        });
+    }
+    {
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("assertTrue", move |name: &str, cond: bool| {
+            if let Ok(mut st) = s_ref.lock() {
+                st.assertions.push(AssertionResult {
+                    name: name.to_string(),
+                    passed: cond,
+                    message: if cond {
+                        "通过".to_string()
+                    } else {
+                        "断言条件为 false".to_string()
+                    },
+                });
+            }
+        });
+    }
 
-        // assertContains("success")
-        if let Some(inner) = strip_call(line, "assertContains") {
-            let needle = eval_expr(inner, &working_env, resp, resp_json.as_ref());
-            let passed = resp.is_some_and(|r| r.body.contains(&needle));
-            result.assertions.push(AssertionResult {
-                name: format!("响应包含 `{needle}`"),
-                passed,
-                message: if passed {
-                    "通过".to_string()
-                } else {
-                    "响应体未包含目标文本".to_string()
-                },
-            });
-            continue;
-        }
+    // Crypto, encoding, and utilities
+    engine.register_fn("md5", |s: &str| compute_md5(s));
+    engine.register_fn("sha256", |s: &str| compute_sha256(s));
+    engine.register_fn("hmacSha256", |secret: &str, msg: &str| {
+        compute_hmac_sha256(secret, msg)
+    });
+    engine.register_fn("base64Encode", |s: &str| {
+        crate::toolbox::base64_encode(s.as_bytes())
+    });
+    engine.register_fn("base64Decode", |s: &str| {
+        crate::toolbox::base64_decode(s)
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default()
+    });
+    engine.register_fn("timestamp", || -> String {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            .to_string()
+    });
+    engine.register_fn("timestampSec", || -> String {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .to_string()
+    });
+    engine.register_fn("uuid", || Uuid::new_v4().to_string());
 
-        // console.log(...)
-        if let Some(inner) = strip_call(line, "console.log").or_else(|| strip_call(line, "log")) {
-            let val = eval_expr(inner, &working_env, resp, resp_json.as_ref());
-            result.logs.push(val);
-            continue;
+    {
+        let s_ref = Arc::clone(&state);
+        engine.register_fn("log", move |v: Dynamic| {
+            if let Ok(mut st) = s_ref.lock() {
+                st.logs.push(v.to_string());
+            }
+        });
+    }
+
+    let mut scope = Scope::new();
+    scope.push("resp_status", resp_status);
+    scope.push("resp_time", resp_time);
+    scope.push("resp_body", resp_body);
+    scope.push("status", resp_status);
+    scope.push("duration", resp_time);
+
+    let normalized = normalize_script_for_rhai(script);
+    if let Err(err) = engine.eval_with_scope::<Dynamic>(&mut scope, &normalized) {
+        if let Ok(mut st) = state.lock() {
+            st.logs.push(format!("❌ 脚本执行错误: {err}"));
         }
     }
 
+    if let Ok(st) = state.lock() {
+        result = st.clone();
+    }
     result
 }
 
-/// Apply pre-request header additions onto a cloned header list.
+/// Apply added headers from a pre-request script onto a cloned node's header list.
 pub fn apply_added_headers(headers: &mut Vec<KVItem>, added: &[(String, String)]) {
     for (k, v) in added {
-        if let Some(existing) = headers.iter_mut().find(|h| h.key.eq_ignore_ascii_case(k)) {
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|h| h.key.eq_ignore_ascii_case(k))
+        {
             existing.value = v.clone();
             existing.enabled = true;
         } else {
@@ -367,9 +404,7 @@ mod tests {
 
     #[test]
     fn runs_pre_and_post_scripts_with_assertions_and_extract() {
-        let mut env = HashMap::new();
-        env.insert("baseUrl".into(), "https://api.test".into());
-
+        let env = HashMap::new();
         let pre = r#"
             pm.environment.set("traceId", "tr-001");
             setHeader("X-Trace", pm.environment.get("traceId"));
@@ -379,7 +414,10 @@ mod tests {
             pre_res.env_updates.get("traceId"),
             Some(&Some("tr-001".to_string()))
         );
-        assert_eq!(pre_res.added_headers, vec![("X-Trace".into(), "tr-001".into())]);
+        assert_eq!(
+            pre_res.added_headers,
+            vec![("X-Trace".into(), "tr-001".into())]
+        );
 
         let resp = HttpResponseData {
             status: 200,
@@ -408,5 +446,33 @@ mod tests {
             post_res.env_updates.get("hxToken"),
             Some(&Some("tok_xyz".to_string()))
         );
+    }
+
+    #[test]
+    fn rhai_crypto_signing_and_control_flow() {
+        let mut env = HashMap::new();
+        env.insert("appSecret".into(), "secret123".into());
+        let script = r#"
+            let ts = "1700000000";
+            let secret = getEnv("appSecret");
+            let sig = hmacSha256(secret, "GET:/api/orders:" + ts);
+            let h = sha256("hello");
+            let m = md5("hello");
+            if sig.len() == 64 {
+                setHeader("X-Signature", sig);
+                setEnv("lastHash", h);
+                setEnv("lastMd5", m);
+            }
+            assertTrue("sha256 length", h.len() == 64);
+        "#;
+        let res = run_script(script, &env, None);
+        assert_eq!(res.added_headers.len(), 1);
+        assert_eq!(res.added_headers[0].0, "X-Signature");
+        assert_eq!(res.added_headers[0].1.len(), 64);
+        assert_eq!(
+            res.env_updates.get("lastMd5"),
+            Some(&Some("5d41402abc4b2a76b9719d911017c592".to_string()))
+        );
+        assert!(res.assertions.iter().all(|a| a.passed));
     }
 }

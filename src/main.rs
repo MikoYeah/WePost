@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod curl_import;
+mod flow_runner;
 mod highlight;
 mod http_engine;
 mod i18n;
@@ -10,6 +11,7 @@ mod importers;
 mod json_tree;
 mod markdown;
 mod mcp_server;
+mod mock_server;
 mod model;
 mod motion;
 mod plugins;
@@ -20,6 +22,7 @@ mod toolbox;
 mod wsdl;
 
 use curl_import::{parse_curl_to_node, rebuild_url_with_params, split_url_query};
+use flow_runner::{execute_flow, FlowStep, FlowStepResult};
 use gpui::{
     canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds, BoxShadow,
     ClipboardItem, Context, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, Menu,
@@ -43,6 +46,7 @@ use importers::import_postman_or_openapi;
 use json_tree::{flatten_json_tree, JsonNodeKind};
 use markdown::render_markdown;
 use mcp_server::run_mcp_http_server;
+use mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
 use model::{
     new_id, AppData, AuthConfig, EnvConfig, HistoryEntry, KVItem, ProxyProfile, ResponseState,
     TreeNode, WorkspaceRecord,
@@ -128,6 +132,8 @@ enum PopupMenu {
 enum PowerTab {
     Bench,
     Runner,
+    Flow,
+    Mock,
     Wsdl,
 }
 
@@ -181,6 +187,7 @@ enum ActiveField {
     FieldNoteText,
     FieldNoteInline(String),
     NewWorkspaceName,
+    FlowCondition(usize),
 }
 
 struct WePostApp {
@@ -205,6 +212,13 @@ struct WePostApp {
     resp_ctx_menu: Option<(usize, Option<String>, Pixels, Pixels)>,
     sidebar_blank_ctx_menu: Option<(Pixels, Pixels)>,
     new_workspace_name: String,
+    mock_running: Option<Arc<AtomicBool>>,
+    mock_port: u16,
+    mock_routes: Arc<std::sync::RwLock<Vec<MockRoute>>>,
+    mock_logs: Arc<std::sync::Mutex<Vec<MockHitLog>>>,
+    flow_steps: Vec<FlowStep>,
+    flow_running: bool,
+    flow_results: Vec<FlowStepResult>,
     json_collapsed: HashSet<String>,
     expanded: HashSet<String>,
     open_tabs: Vec<String>,
@@ -386,6 +400,13 @@ impl WePostApp {
             resp_ctx_menu: None,
             sidebar_blank_ctx_menu: None,
             new_workspace_name: String::new(),
+            mock_running: None,
+            mock_port: 4525,
+            mock_routes: Arc::new(std::sync::RwLock::new(Vec::new())),
+            mock_logs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            flow_steps: Vec::new(),
+            flow_running: false,
+            flow_results: Vec::new(),
             json_collapsed: HashSet::new(),
             expanded,
             open_tabs,
@@ -1021,6 +1042,136 @@ impl WePostApp {
         cx.notify();
     }
 
+    fn sync_mock_routes(&self) {
+        let nodes = self
+            .active_workspace()
+            .map(|w| w.nodes.as_slice())
+            .unwrap_or(&[]);
+        let built = build_mock_routes(nodes);
+        if let Ok(mut guard) = self.mock_routes.write() {
+            *guard = built;
+        }
+    }
+
+    fn toggle_mock_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.mock_running.take() {
+            flag.store(false, Ordering::Relaxed);
+            self.show_toast("已停止本地 Mock 服务", cx);
+            return;
+        }
+        self.sync_mock_routes();
+        let flag = Arc::new(AtomicBool::new(true));
+        let flag_bg = Arc::clone(&flag);
+        let routes = Arc::clone(&self.mock_routes);
+        let logs = Arc::clone(&self.mock_logs);
+        let port = self.mock_port;
+        let rt = Arc::clone(&self.rt);
+        self.mock_running = Some(flag);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { run_mock_http_server(port, flag_bg, routes, logs).await })
+                .await;
+            let _ = cx.update(|cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.mock_running = None;
+                    if let Ok(Err(e)) = res {
+                        app.show_toast(e, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        self.show_toast(format!("Mock 服务已启动: http://127.0.0.1:{port}"), cx);
+    }
+
+    fn add_active_to_flow(&mut self, cx: &mut Context<Self>) {
+        let Some(req_id) = self.active_req_id.clone() else {
+            self.show_toast("请先选中一个接口", cx);
+            return;
+        };
+        let name = self
+            .active_request()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "Request".to_string());
+        self.flow_steps.push(FlowStep {
+            id: new_id(),
+            req_id,
+            enabled: true,
+            repeat: 1,
+            delay_ms: 0,
+            stop_on_fail: true,
+            condition: String::new(),
+        });
+        self.show_toast(format!("已将「{name}」加入流程编排"), cx);
+    }
+
+    fn run_flow_steps(&mut self, cx: &mut Context<Self>) {
+        if self.flow_running {
+            return;
+        }
+        if self.flow_steps.is_empty() {
+            self.show_toast("请先添加至少一个接口步骤", cx);
+            return;
+        }
+        let steps = self.flow_steps.clone();
+        let all_nodes = self
+            .active_workspace()
+            .map(|w| w.nodes.clone())
+            .unwrap_or_default();
+        let plugins = self.plugins.clone();
+        let env = self.active_env().cloned();
+        let proxy_mode = self.data.proxy_mode.clone();
+        let proxy_config = self.data.proxy_config.clone();
+        let cookies = self.data.cookies.clone();
+        let timeout_secs = self.data.timeout_secs;
+        let verify_ssl = self.data.verify_ssl;
+        let rt = Arc::clone(&self.rt);
+
+        self.flow_running = true;
+        self.flow_results.clear();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let joined = rt
+                .spawn(async move {
+                    execute_flow(
+                        steps,
+                        all_nodes,
+                        plugins,
+                        env,
+                        proxy_mode,
+                        proxy_config,
+                        cookies,
+                        timeout_secs,
+                        verify_ssl,
+                    )
+                    .await
+                })
+                .await;
+            let _ = cx.update(|cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.flow_running = false;
+                    if let Ok((results, updated_vars)) = joined {
+                        let ok_n = results.iter().filter(|r| r.passed && !r.skipped).count();
+                        let total_n = results.len();
+                        app.flow_results = results;
+                        if let Some(active_env) = app.active_env_mut() {
+                            active_env.vars = updated_vars;
+                        }
+                        app.persist();
+                        app.show_toast(
+                            format!("流程编排执行完成：{ok_n}/{total_n} 通过"),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
         let Some(req_id) = self.active_req_id.clone() else {
             return;
@@ -1033,6 +1184,7 @@ impl WePostApp {
             req.saved_example = Some(sample);
         }
         self.persist();
+        self.sync_mock_routes();
         self.req_tab = ReqTab::Example;
         self.show_toast("已保存到左侧「响应示例」，可对照右侧直接填写字段备注", cx);
     }
@@ -2090,6 +2242,9 @@ impl WePostApp {
                     .unwrap_or_default(),
             ),
             ActiveField::NewWorkspaceName => Some(self.new_workspace_name.clone()),
+            ActiveField::FlowCondition(idx) => {
+                self.flow_steps.get(*idx).map(|s| s.condition.clone())
+            }
         }
     }
 
@@ -2341,6 +2496,11 @@ impl WePostApp {
                 modified_req = true;
             }
             ActiveField::NewWorkspaceName => f(&mut self.new_workspace_name),
+            ActiveField::FlowCondition(idx) => {
+                if let Some(step) = self.flow_steps.get_mut(idx) {
+                    f(&mut step.condition);
+                }
+            }
         }
         if modified_req {
             self.mark_active_dirty();
@@ -8708,6 +8868,37 @@ impl WePostApp {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
+                    .when(self.mock_running.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("btn-status-mock")
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(theme.accent_soft)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .text_color(theme.accent)
+                                .whitespace_nowrap()
+                                .child(render_pulse_dot("sb-mock-dot", theme.status_ok, 5.0))
+                                .child(format!("Mock :{}", self.mock_port))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.sync_mock_routes();
+                                        this.power_tab = PowerTab::Mock;
+                                        this.power_modal_open = true;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-status-cmdk")
@@ -13230,8 +13421,8 @@ impl WePostApp {
             .child(animate_modal_card(
                 "anim-power-modal",
                 div()
-                    .w(px(620.0))
-                    .max_h(px(500.0))
+                    .w(px(760.0))
+                    .max_h(px(560.0))
                     .rounded(px(14.0))
                     .bg(theme.bg_elevated)
                     .border_1()
@@ -13257,9 +13448,11 @@ impl WePostApp {
                                     .gap(px(4.0))
                                     .children(
                                         [
-                                            (PowerTab::Bench, "Rust 并发压测"),
-                                            (PowerTab::Runner, "集合批量运行"),
-                                            (PowerTab::Wsdl, "WSDL / SOAP 导入"),
+                                            (PowerTab::Bench, "并发压测"),
+                                            (PowerTab::Runner, "集合运行"),
+                                            (PowerTab::Flow, "流程编排"),
+                                            (PowerTab::Mock, "Mock 服务"),
+                                            (PowerTab::Wsdl, "WSDL 导入"),
                                         ]
                                         .into_iter()
                                         .map(|(pt, label)| {
@@ -13602,6 +13795,8 @@ impl WePostApp {
                                 .into_any_element()
                         }
 
+                        PowerTab::Flow => self.render_flow_tab(theme, cx).into_any_element(),
+                        PowerTab::Mock => self.render_mock_tab(theme, cx).into_any_element(),
                         PowerTab::Wsdl => div()
                             .p(px(16.0))
                             .flex()
@@ -13701,6 +13896,863 @@ impl WePostApp {
                     }),
             ))
     }
+    fn render_flow_tab(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let all_nodes = self
+            .active_workspace()
+            .map(|w| w.nodes.as_slice())
+            .unwrap_or(&[]);
+        let steps_len = self.flow_steps.len();
+
+        div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("跨接口链路编排：支持条件分支、单步循环、前置/后置 Rhai 脚本变量自动串联到下一步"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("btn-flow-add-active")
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .whitespace_nowrap()
+                                    .child("+ 添加当前接口")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.add_active_to_flow(cx);
+                                        }),
+                                    ),
+                            )
+                            .when(steps_len > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-flow-clear")
+                                        .px(px(8.0))
+                                        .py(px(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .whitespace_nowrap()
+                                        .child("清空")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.flow_steps.clear();
+                                                this.flow_results.clear();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-flow-run")
+                                    .px(px(12.0))
+                                    .py(px(4.5))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_fg)
+                                    .whitespace_nowrap()
+                                    .child(if self.flow_running {
+                                        "执行中..."
+                                    } else {
+                                        "▶ 运行编排"
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.run_flow_steps(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.0))
+                    .h(px(380.0))
+                    // Left: Steps editor
+                    .child(
+                        div()
+                            .id("flow-steps-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .when(self.flow_steps.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .p(px(16.0))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child("暂无步骤。选中任意接口后点右上角「+ 添加当前接口」，可跨集合串行编排（如：登录取 token → 查订单 → 提交审批）。"),
+                                )
+                            })
+                            .children(self.flow_steps.iter().enumerate().map(|(idx, step)| {
+                                let node = all_nodes.iter().find(|n| n.id == step.req_id);
+                                let name = node
+                                    .map(|n| n.name.clone())
+                                    .unwrap_or_else(|| "(已删除)".to_string());
+                                let method = node
+                                    .map(|n| n.method_str().to_uppercase())
+                                    .unwrap_or_else(|| "GET".to_string());
+                                let m_col = method_color(theme, &method);
+                                let m_bg = method_tint_bg(theme, &method);
+                                let cond_focused =
+                                    self.active_field == ActiveField::FlowCondition(idx);
+                                let cond_val = step.condition.clone();
+                                div()
+                                    .id(SharedString::from(format!("flow-step-{idx}")))
+                                    .flex_shrink_0()
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .font_family("Menlo")
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child(format!("#{}", idx + 1)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(4.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(3.5))
+                                                            .bg(m_bg)
+                                                            .font_family("Menlo")
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(m_col)
+                                                            .child(method_short_label(&method)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.text_primary)
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .child(name),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "fs-rep-{idx}"
+                                                            )))
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.bg_subtle)
+                                                            .hover(|s| s.bg(theme.bg_hover))
+                                                            .cursor_pointer()
+                                                            .font_family("Menlo")
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .child(format!("×{}", step.repeat))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if let Some(s) =
+                                                                        this.flow_steps.get_mut(idx)
+                                                                    {
+                                                                        s.repeat = match s.repeat {
+                                                                            1 => 2,
+                                                                            2 => 3,
+                                                                            3 => 5,
+                                                                            _ => 1,
+                                                                        };
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "fs-stop-{idx}"
+                                                            )))
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(if step.stop_on_fail {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                theme.bg_subtle
+                                                            })
+                                                            .hover(|s| s.bg(theme.bg_hover))
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.0))
+                                                            .text_color(if step.stop_on_fail {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_muted
+                                                            })
+                                                            .child(if step.stop_on_fail {
+                                                                "错停"
+                                                            } else {
+                                                                "续跑"
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if let Some(s) =
+                                                                        this.flow_steps.get_mut(idx)
+                                                                    {
+                                                                        s.stop_on_fail =
+                                                                            !s.stop_on_fail;
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .when(idx > 0, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "fs-up-{idx}"
+                                                                )))
+                                                                .w(px(18.0))
+                                                                .h(px(18.0))
+                                                                .rounded(px(4.0))
+                                                                .hover(|s| s.bg(theme.bg_hover))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .text_size(px(10.0))
+                                                                .text_color(theme.text_muted)
+                                                                .child("↑")
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if idx > 0
+                                                                                && idx
+                                                                                    < this
+                                                                                        .flow_steps
+                                                                                        .len()
+                                                                            {
+                                                                                this.flow_steps
+                                                                                    .swap(
+                                                                                        idx - 1,
+                                                                                        idx,
+                                                                                    );
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "fs-del-{idx}"
+                                                            )))
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(4.0))
+                                                            .hover(|s| s.bg(theme.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .child(icon_svg(
+                                                                "icons/x.svg",
+                                                                px(10.0),
+                                                                theme.text_muted,
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if idx < this.flow_steps.len() {
+                                                                        this.flow_steps.remove(idx);
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fs-cond-{idx}")))
+                                            .h(px(22.0))
+                                            .px(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.bg_input)
+                                            .border_1()
+                                            .border_color(if cond_focused {
+                                                theme.border_focus
+                                            } else {
+                                                theme.border_hairline
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.5))
+                                            .text_color(if cond_val.is_empty() && !cond_focused {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .child(if cond_val.is_empty() && !cond_focused {
+                                                "分支条件 (可选，如 {{token}} != \"\")".to_string()
+                                            } else {
+                                                format!(
+                                                    "{cond_val}{}",
+                                                    if cond_focused { "|" } else { "" }
+                                                )
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_active_field(
+                                                        ActiveField::FlowCondition(idx),
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                            })),
+                    )
+                    // Right: Execution Results Timeline
+                    .child(
+                        div()
+                            .id("flow-results-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .when(self.flow_results.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .p(px(16.0))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child("点击「▶ 运行编排」后，这里将按顺序展示每一步的状态码、耗时、断言结果及提取出的串联变量。"),
+                                )
+                            })
+                            .children(self.flow_results.iter().enumerate().map(|(i, r)| {
+                                let badge_col = if r.skipped {
+                                    theme.text_muted
+                                } else if r.passed {
+                                    theme.status_ok
+                                } else {
+                                    theme.status_err
+                                };
+                                let badge_txt = if r.skipped {
+                                    "SKIP"
+                                } else if r.passed {
+                                    "PASS"
+                                } else {
+                                    "FAIL"
+                                };
+                                div()
+                                    .id(SharedString::from(format!("fres-{i}")))
+                                    .flex_shrink_0()
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .font_family("Menlo")
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(badge_col)
+                                                            .child(badge_txt),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme.text_primary)
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "#{} {} (第{}次)",
+                                                                r.step_index + 1,
+                                                                r.req_name,
+                                                                r.iteration
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!(
+                                                        "{} · {}ms",
+                                                        r.status, r.duration_ms
+                                                    )),
+                                            ),
+                                    )
+                                    .when(r.assertions_total > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(if r.assertions_passed == r.assertions_total {
+                                                    theme.status_ok
+                                                } else {
+                                                    theme.status_err
+                                                })
+                                                .child(format!(
+                                                    "断言 {}/{} 通过",
+                                                    r.assertions_passed, r.assertions_total
+                                                )),
+                                        )
+                                    })
+                                    .when(!r.extracted_vars.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent)
+                                                .child(
+                                                    r.extracted_vars
+                                                        .iter()
+                                                        .map(|(k, v)| format!("→ {k}={v}"))
+                                                        .collect::<Vec<_>>()
+                                                        .join("  "),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(r.error.clone(), |d, err| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(if r.skipped {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.status_err
+                                                })
+                                                .child(err),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+    }
+
+    fn render_mock_tab(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_running = self.mock_running.is_some();
+        let port = self.mock_port;
+        let routes: Vec<MockRoute> = self
+            .active_workspace()
+            .map(|w| build_mock_routes(&w.nodes))
+            .unwrap_or_default();
+        let with_example_count = routes.iter().filter(|r| r.body.is_some()).count();
+        let logs: Vec<MockHitLog> = self
+            .mock_logs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_subtle)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(format!("本地 Mock 服务 — http://127.0.0.1:{port}")),
+                                    )
+                                    .when(is_running, |d| {
+                                        d.child(render_pulse_dot("mock-run-dot", theme.status_ok, 6.0))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "自动将当前工作区 {} 个接口（其中 {} 个已保存响应示例）映射为本地 Mock 路由，自带 CORS 支持",
+                                        routes.len(),
+                                        with_example_count
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-toggle-mock-srv")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(if is_running {
+                                theme.status_err
+                            } else {
+                                theme.accent
+                            })
+                            .hover(|s| s.opacity(0.9))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_fg)
+                            .whitespace_nowrap()
+                            .child(if is_running { "停止 Mock" } else { "启动 Mock" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_mock_server(cx);
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.0))
+                    .h(px(350.0))
+                    // Left: Mock routes
+                    .child(
+                        div()
+                            .id("mock-routes-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_secondary)
+                                    .pb(px(4.0))
+                                    .child("已注册 Mock 路由（点击复制地址）"),
+                            )
+                            .children(routes.into_iter().take(60).enumerate().map(|(i, r)| {
+                                let m_col = method_color(theme, &r.method);
+                                let m_bg = method_tint_bg(theme, &r.method);
+                                let full_mock_url = format!("http://127.0.0.1:{port}{}", r.path);
+                                let has_ex = r.body.is_some();
+                                div()
+                                    .id(SharedString::from(format!("mroute-{i}")))
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_surface)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                full_mock_url.clone(),
+                                            ));
+                                            this.show_toast(
+                                                format!("已复制 Mock 地址: {full_mock_url}"),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.5))
+                                                    .bg(m_bg)
+                                                    .font_family("Menlo")
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(m_col)
+                                                    .child(method_short_label(&r.method)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(r.path),
+                                            ),
+                                    )
+                                    .when(has_ex, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(4.5))
+                                                .py(px(1.0))
+                                                .rounded(px(3.5))
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(9.5))
+                                                .text_color(theme.accent)
+                                                .child("示例"),
+                                        )
+                                    })
+                            })),
+                    )
+                    // Right: Live hit logs
+                    .child(
+                        div()
+                            .id("mock-logs-scroll")
+                            .w(px(280.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pb(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_secondary)
+                                            .child(format!("命中日志 ({})", logs.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-refresh-mock-logs")
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.bg_surface)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("刷新")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .when(logs.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("启动后向 http://127.0.0.1:4525 发请求，命中记录将显示在此处。"),
+                                )
+                            })
+                            .children(logs.into_iter().enumerate().map(|(i, l)| {
+                                let st_col = if l.status < 400 {
+                                    theme.status_ok
+                                } else {
+                                    theme.status_err
+                                };
+                                div()
+                                    .id(SharedString::from(format!("mlog-{i}")))
+                                    .flex_shrink_0()
+                                    .p(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.bg_surface)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.0))
+                                            .child(
+                                                div()
+                                                    .text_color(st_col)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(format!("{} {}", l.status, l.method)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_muted)
+                                                    .child(l.time),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_primary)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(l.path),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(l.matched_name),
+                                    )
+                            })),
+                    ),
+            )
+    }
+
     fn render_find_replace_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let f_foc = self.active_field == ActiveField::FindQuery;
         let r_foc = self.active_field == ActiveField::ReplaceQuery;
