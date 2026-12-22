@@ -56,8 +56,9 @@ use motion::{
     render_loading_sweep_bar, render_pulse_dot, render_spring_switch, SPRING_GENTLE,
 };
 use plugins::{
-    execute_plugin_node, list_plugins, open_plugins_dir, resolve_inherited_jar_paths,
-    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field, InstalledPlugin,
+    execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
+    resolve_inherited_jar_paths, toggle_plugin_enabled, uninstall_plugin,
+    update_plugin_config_field, InstalledPlugin,
 };
 use script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
 use std::collections::{HashMap, HashSet};
@@ -11400,6 +11401,63 @@ impl WePostApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("btn-install-plugin")
+                                        .h(px(24.0))
+                                        .px(px(9.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.accent)
+                                        .hover(|s| s.bg(theme.accent_hover))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.accent_fg)
+                                        .child("+ 安装插件")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let rx = cx.prompt_for_paths(
+                                                    gpui::PathPromptOptions {
+                                                        files: true,
+                                                        directories: true,
+                                                        multiple: false,
+                                                        prompt: Some(
+                                                            "选择插件 .zip 压缩包或插件目录".into(),
+                                                        ),
+                                                    },
+                                                );
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Ok(Ok(Some(paths))) = rx.await {
+                                                        if let Some(p) = paths.first() {
+                                                            let res = install_plugin_from_path(p);
+                                                            let _ = cx.update(|cx| {
+                                                                let _ = this.update(cx, |app, cx| {
+                                                                    match res {
+                                                                        Ok(label) => {
+                                                                            app.plugins = list_plugins();
+                                                                            app.show_toast(
+                                                                                format!("已安装插件「{label}」"),
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        Err(e) => {
+                                                                            app.show_toast(e, cx);
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            });
+                                                        }
+                                                    }
+                                                })
+                                                .detach();
+                                            }),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .id("btn-open-plugins-dir")

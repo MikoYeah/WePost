@@ -264,6 +264,110 @@ pub fn open_plugins_dir() -> Result<(), String> {
     Ok(())
 }
 
+/// Install a WePost plugin from a `.zip` archive, a plugin folder, or a `plugin.json` file.
+pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
+    let root = plugins_root_dir();
+    let _ = fs::create_dir_all(&root);
+    let _ = fs::write(root.join(".legacy_synced"), "1");
+
+    // 1. Determine source directory containing plugin.json (extracting .zip if needed)
+    let mut temp_dir_to_clean: Option<PathBuf> = None;
+    let plugin_src_dir: PathBuf = if src.is_file() {
+        let is_zip = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if is_zip {
+            let tmp = std::env::temp_dir().join(format!("wepost_plg_{}", crate::model::new_id()));
+            fs::create_dir_all(&tmp).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            let status = std::process::Command::new("unzip")
+                .args(["-oq", &src.to_string_lossy(), "-d", &tmp.to_string_lossy()])
+                .status()
+                .map_err(|e| format!("调用 unzip 解压失败: {e}"))?;
+            if !status.success() {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err("解压插件 .zip 失败，请确认压缩包有效".to_string());
+            }
+            temp_dir_to_clean = Some(tmp.clone());
+            // Find plugin.json at root or one level down
+            if tmp.join("plugin.json").is_file() {
+                tmp
+            } else {
+                let nested = fs::read_dir(&tmp)
+                    .ok()
+                    .and_then(|rd| {
+                        rd.flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.is_dir() && p.join("plugin.json").is_file())
+                    });
+                match nested {
+                    Some(d) => d,
+                    None => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Err("压缩包中未找到有效的 plugin.json".to_string());
+                    }
+                }
+            }
+        } else if src.file_name().and_then(|n| n.to_str()) == Some("plugin.json") {
+            src.parent()
+                .ok_or_else(|| "无法识别 plugin.json 所在目录".to_string())?
+                .to_path_buf()
+        } else {
+            return Err("请选择插件目录、.zip 压缩包或 plugin.json 文件".to_string());
+        }
+    } else if src.is_dir() {
+        if src.join("plugin.json").is_file() {
+            src.to_path_buf()
+        } else {
+            return Err("所选目录中未找到 plugin.json".to_string());
+        }
+    } else {
+        return Err("所选路径不存在".to_string());
+    };
+
+    // 2. Parse & validate plugin.json
+    let raw = fs::read_to_string(plugin_src_dir.join("plugin.json"))
+        .map_err(|e| format!("读取 plugin.json 失败: {e}"))?;
+    let manifest: PluginManifest = serde_json::from_str(&raw).map_err(|e| {
+        if let Some(t) = &temp_dir_to_clean {
+            let _ = fs::remove_dir_all(t);
+        }
+        format!("解析 plugin.json 失败: {e}")
+    })?;
+
+    // 3. Copy into WePost plugins directory
+    let safe_folder = manifest
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let target_dir = root.join(if safe_folder.is_empty() {
+        "custom-plugin".to_string()
+    } else {
+        safe_folder
+    });
+    if target_dir.exists() && target_dir != plugin_src_dir {
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+    if target_dir != plugin_src_dir {
+        copy_dir_recursive(&plugin_src_dir, &target_dir).map_err(|e| format!("拷贝插件文件失败: {e}"))?;
+    }
+
+    if let Some(t) = temp_dir_to_clean {
+        let _ = fs::remove_dir_all(t);
+    }
+
+    // 4. Enable plugin in registry
+    let _ = toggle_plugin_enabled(&manifest.id, true);
+    Ok(format!("{} v{}", manifest.name, manifest.version))
+}
+
 pub fn update_plugin_config_field(
     plugin_id: &str,
     field_key: &str,
