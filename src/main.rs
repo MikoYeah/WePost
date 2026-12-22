@@ -95,6 +95,7 @@ enum ReqTab {
     Plugin,
     Scripts,
     Docs,
+    Example,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +104,6 @@ enum RespTab {
     Headers,
     Timeline,
     Scripts,
-    Example,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -872,8 +872,8 @@ impl WePostApp {
             req.saved_example = Some(sample);
         }
         self.persist();
-        self.resp_tab = RespTab::Example;
-        self.show_toast("已保存到「示例与注释」，可直接在字段表中填写备注", cx);
+        self.req_tab = ReqTab::Example;
+        self.show_toast("已保存到左侧「响应示例」，可对照右侧直接填写字段备注", cx);
     }
 
     fn open_field_note_modal(&mut self, field_key: String, cx: &mut Context<Self>) {
@@ -5965,6 +5965,9 @@ impl WePostApp {
                     })
                     .into_any_element()
             }
+            ReqTab::Example => self
+                .render_example_and_notes_pane(theme, cx)
+                .into_any_element(),
         };
 
         let mut tabs: Vec<(ReqTab, String, bool)> = Vec::new();
@@ -5994,6 +5997,17 @@ impl WePostApp {
         tabs.push((ReqTab::Auth, "认证".to_string(), has_auth));
         tabs.push((ReqTab::Scripts, "脚本".to_string(), has_scripts));
         tabs.push((ReqTab::Docs, "文档".to_string(), has_docs));
+        let has_example = req.saved_example.is_some();
+        let note_count = req.response_notes.len();
+        tabs.push((
+            ReqTab::Example,
+            if note_count > 0 {
+                format!("响应示例 ({note_count})")
+            } else {
+                "响应示例".to_string()
+            },
+            has_example,
+        ));
 
         let mut pane = div()
             .flex_1()
@@ -6106,7 +6120,7 @@ impl WePostApp {
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(16.0))
+                            .gap(px(13.0))
                             .children(
                                 [
                                     (RespTab::Body, "响应体".to_string()),
@@ -6138,27 +6152,7 @@ impl WePostApp {
                                                 Some(r) if !r.logs.is_empty() => {
                                                     format!("控制台 ({})", r.logs.len())
                                                 }
-                                                _ => "断言/脚本".to_string(),
-                                            }
-                                        },
-                                    ),
-                                    (
-                                        RespTab::Example,
-                                        {
-                                            let has_ex = self
-                                                .active_request()
-                                                .and_then(|r| r.saved_example.as_ref())
-                                                .is_some();
-                                            let note_n = self
-                                                .active_request()
-                                                .map(|r| r.response_notes.len())
-                                                .unwrap_or(0);
-                                            if note_n > 0 {
-                                                format!("示例与注释 ({note_n})")
-                                            } else if has_ex {
-                                                "示例与注释 ●".to_string()
-                                            } else {
-                                                "示例与注释".to_string()
+                                                _ => "断言".to_string(),
                                             }
                                         },
                                     ),
@@ -6214,19 +6208,15 @@ impl WePostApp {
                             };
                             let mut st_bg = st_col;
                             st_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
-                            let copy_body = if self.resp_raw_mode {
-                                res.body.clone()
-                            } else {
-                                res.formatted_body.clone()
-                            };
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(7.0))
+                                .gap(px(6.0))
+                                .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .child(
                                     div()
-                                        .px(px(8.0))
+                                        .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded_full()
                                         .bg(st_bg)
@@ -6267,116 +6257,12 @@ impl WePostApp {
                                             }),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .id("btn-resp-wrap-toggle")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(if self.resp_wrap {
-                                            theme.accent_soft
-                                        } else {
-                                            theme.bg_subtle
-                                        })
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .text_color(if self.resp_wrap {
-                                            theme.accent
-                                        } else {
-                                            theme.text_secondary
-                                        })
-                                        .whitespace_nowrap()
-                                        .child("换行")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.resp_wrap = !this.resp_wrap;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-resp-raw-toggle")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.bg_subtle)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .text_color(theme.text_secondary)
-                                        .whitespace_nowrap()
-                                        .child(if self.resp_raw_mode { "美化" } else { "原始" })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.resp_raw_mode = !this.resp_raw_mode;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-save-resp-example")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.bg_subtle)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .text_color(theme.text_secondary)
-                                        .whitespace_nowrap()
-                                        .child("存为示例")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.save_active_response_example(cx);
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-copy-resp")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.bg_subtle)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .cursor_pointer()
-                                        .text_color(theme.text_secondary)
-                                        .whitespace_nowrap()
-                                        .child(icon_svg(
-                                            "icons/copy.svg",
-                                            px(11.5),
-                                            theme.text_secondary,
-                                        ))
-                                        .child("复制")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_body.clone(),
-                                                ));
-                                                this.show_toast("已复制响应体到剪贴板", cx);
-                                            }),
-                                        ),
-                                )
                                 .into_any_element()
                         }
                         _ => div().into_any_element(),
                     }),
             )
-            .child(if self.resp_tab == RespTab::Example {
-                self.render_example_and_notes_pane(theme, cx).into_any_element()
-            } else {
-                match state {
+            .child(match state {
                 ResponseState::Idle => {
                     let has_example = self
                         .active_request()
@@ -6450,7 +6336,7 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.resp_tab = RespTab::Example;
+                                            this.req_tab = ReqTab::Example;
                                             cx.notify();
                                         }),
                                     ),
@@ -6637,35 +6523,38 @@ impl WePostApp {
                                                 )
                                             }),
                                     )
-                                    .child(
+                                    .child({
+                                        let copy_body_bar = content.to_string();
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(4.0))
+                                            .flex_shrink_0()
                                             .when_some(
                                                 self.resp_sel_anchor.zip(self.resp_sel_end),
                                                 |d, (a, b)| {
                                                     let label = if a == b {
-                                                        format!("第 {} 行 · 第 {} 列", b.0 + 1, b.1 + 1)
+                                                        format!("{}:{}", b.0 + 1, b.1 + 1)
                                                     } else if a.0 == b.0 {
                                                         let chars = a.1.abs_diff(b.1);
-                                                        format!("已选 {chars} 字 · 复制")
+                                                        format!("已选{chars}字")
                                                     } else {
                                                         let rows = a.0.abs_diff(b.0) + 1;
-                                                        format!("已选 {rows} 行 · 复制")
+                                                        format!("已选{rows}行")
                                                     };
                                                     d.child(
                                                         div()
                                                             .id("btn-copy-sel-lines")
-                                                            .px(px(6.0))
+                                                            .px(px(5.0))
                                                             .py(px(1.5))
                                                             .rounded(px(4.5))
                                                             .bg(theme.accent_soft)
                                                             .hover(|s| s.bg(theme.bg_hover))
                                                             .cursor_pointer()
-                                                            .text_size(px(10.5))
+                                                            .text_size(px(10.0))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(theme.accent)
+                                                            .whitespace_nowrap()
                                                             .child(label)
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
@@ -6679,8 +6568,38 @@ impl WePostApp {
                                             )
                                             .child(
                                                 div()
-                                                    .id("btn-resp-unescape")
-                                                    .px(px(6.0))
+                                                    .id("btn-resp-wrap-toggle")
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(if self.resp_wrap {
+                                                        theme.accent_soft
+                                                    } else {
+                                                        theme.bg_subtle
+                                                    })
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(if self.resp_wrap {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .child("换行")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.resp_wrap = !this.resp_wrap;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-resp-raw-toggle")
+                                                    .px(px(5.0))
                                                     .py(px(1.5))
                                                     .rounded(px(4.5))
                                                     .bg(theme.bg_subtle)
@@ -6688,6 +6607,29 @@ impl WePostApp {
                                                     .cursor_pointer()
                                                     .text_size(px(10.5))
                                                     .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .child(if self.resp_raw_mode { "美化" } else { "原始" })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.resp_raw_mode = !this.resp_raw_mode;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-resp-unescape")
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(theme.bg_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
                                                     .child("反转义")
                                                     .on_mouse_down(
                                                         MouseButton::Left,
@@ -6716,7 +6658,7 @@ impl WePostApp {
                                                 d.child(
                                                     div()
                                                         .id("btn-resp-tree-toggle")
-                                                        .px(px(6.0))
+                                                        .px(px(5.0))
                                                         .py(px(1.5))
                                                         .rounded(px(4.5))
                                                         .bg(if self.resp_tree_mode {
@@ -6733,10 +6675,11 @@ impl WePostApp {
                                                         } else {
                                                             theme.text_secondary
                                                         })
+                                                        .whitespace_nowrap()
                                                         .child(if self.resp_tree_mode {
-                                                            "代码视图"
+                                                            "代码"
                                                         } else {
-                                                            "树形视图"
+                                                            "树形"
                                                         })
                                                         .on_mouse_down(
                                                             MouseButton::Left,
@@ -6751,12 +6694,63 @@ impl WePostApp {
                                             })
                                             .child(
                                                 div()
+                                                    .id("btn-save-resp-example")
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(theme.bg_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
                                                     .text_size(px(10.5))
-                                                    .font_family("Menlo")
-                                                    .text_color(theme.text_muted)
-                                                    .child(lang.to_uppercase()),
-                                            ),
-                                    ),
+                                                    .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .child("存示例")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.save_active_response_example(cx);
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-copy-resp")
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(theme.bg_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .child(icon_svg(
+                                                        "icons/copy.svg",
+                                                        px(11.0),
+                                                        theme.text_secondary,
+                                                    ))
+                                                    .child("复制")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy_body_bar.clone(),
+                                                                ),
+                                                            );
+                                                            this.show_toast(
+                                                                "已复制响应体到剪贴板",
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            )
+                                    }),
                             )
                             .child({
                                 let mut merged_notes: HashMap<String, String> = self
@@ -7520,7 +7514,6 @@ impl WePostApp {
                             })
                             .into_any_element()
                     }
-                    RespTab::Example => div().into_any_element(),
                     };
                     div()
                         .flex_1()
@@ -7529,7 +7522,6 @@ impl WePostApp {
                         .flex_col()
                         .child(animate_reveal(reveal_id, inner))
                         .into_any_element()
-                }
                 }
             })
     }
@@ -13949,13 +13941,13 @@ impl WePostApp {
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .text_color(theme.text_secondary)
-                            .child("打开「示例与注释」")
+                            .child("打开左侧「响应示例」")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.resp_ctx_menu = None;
-                                    this.resp_tab = RespTab::Example;
+                                    this.req_tab = ReqTab::Example;
                                     cx.notify();
                                 }),
                             ),
