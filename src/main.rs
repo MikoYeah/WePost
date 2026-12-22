@@ -5040,7 +5040,10 @@ impl WePostApp {
                                     } else {
                                         theme.text_muted
                                     })
-                                    .child(format!("集合 {req_count}"))
+                                    .child(format!(
+                                        "{} {req_count}",
+                                        tr(&self.data.language, "集合", "Collections")
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -5077,9 +5080,12 @@ impl WePostApp {
                                         theme.text_muted
                                     })
                                     .child(if hist_count > 0 {
-                                        format!("历史 {hist_count}")
+                                        format!(
+                                            "{} {hist_count}",
+                                            tr(&self.data.language, "历史", "History")
+                                        )
                                     } else {
-                                        "历史".to_string()
+                                        tr(&self.data.language, "历史", "History").to_string()
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -6304,10 +6310,19 @@ impl WePostApp {
                                 .whitespace_nowrap()
                                 .when(is_stop, |d| {
                                     d.child(render_loading_dots("send-dots", theme.accent_fg, 4.0))
-                                        .child(if is_rt_conn { "断开" } else { "取消" })
+                                        .child(if is_rt_conn {
+                                            tr(&self.data.language, "断开", "Disconnect")
+                                        } else {
+                                            tr(&self.data.language, "取消", "Cancel")
+                                        })
                                 })
                                 .when(!is_stop, |d| {
-                                    d.child(if is_rt_proto { "连接" } else { "发送" }).child(
+                                    d.child(if is_rt_proto {
+                                        tr(&self.data.language, "连接", "Connect")
+                                    } else {
+                                        tr(&self.data.language, "发送", "Send")
+                                    })
+                                    .child(
                                         icon_svg(
                                             "icons/arrow-up.svg",
                                             px(13.5),
@@ -9414,29 +9429,35 @@ impl WePostApp {
                 .into_any_element(),
         };
 
+        let lang = &self.data.language;
         let mut tabs: Vec<(ReqTab, &'static str, Option<String>, bool)> = Vec::new();
         tabs.push((
             ReqTab::Params,
-            "参数",
+            tr(lang, "参数", "Params"),
             (active_params > 0).then(|| active_params.to_string()),
             false,
         ));
         if is_plugin {
-            tabs.push((ReqTab::Plugin, "插件参数", None, false));
+            tabs.push((ReqTab::Plugin, tr(lang, "插件参数", "Plugin"), None, false));
         } else {
-            tabs.push((ReqTab::Body, "请求体", None, false));
+            tabs.push((ReqTab::Body, tr(lang, "请求体", "Body"), None, false));
         }
         tabs.push((
             ReqTab::Headers,
-            "请求头",
+            tr(lang, "请求头", "Headers"),
             (active_headers > 0).then(|| active_headers.to_string()),
             false,
         ));
-        tabs.push((ReqTab::Auth, "认证", None, has_auth));
-        tabs.push((ReqTab::Scripts, "脚本", None, has_scripts));
-        tabs.push((ReqTab::Docs, "文档", None, has_docs));
+        tabs.push((ReqTab::Auth, tr(lang, "认证", "Auth"), None, has_auth));
+        tabs.push((ReqTab::Scripts, tr(lang, "脚本", "Scripts"), None, has_scripts));
+        tabs.push((ReqTab::Docs, tr(lang, "文档", "Docs"), None, has_docs));
         let has_example = req.saved_example.is_some() || !req.response_notes.is_empty();
-        tabs.push((ReqTab::Example, "响应示例", None, has_example));
+        tabs.push((
+            ReqTab::Example,
+            tr(lang, "响应示例", "Example"),
+            None,
+            has_example,
+        ));
 
         let mut pane = div()
             .flex_1()
@@ -9636,13 +9657,17 @@ impl WePostApp {
                             .gap(px(13.0))
                             .children(
                                 [
-                                    (RespTab::Body, "响应体", None),
+                                    (RespTab::Body, tr(&self.data.language, "响应体", "Body"), None),
                                     (
                                         RespTab::Headers,
-                                        "响应头",
+                                        tr(&self.data.language, "响应头", "Headers"),
                                         (resp_hdr_count > 0).then(|| resp_hdr_count.to_string()),
                                     ),
-                                    (RespTab::Timeline, "时间线", None),
+                                    (
+                                        RespTab::Timeline,
+                                        tr(&self.data.language, "时间线", "Timeline"),
+                                        None,
+                                    ),
                                     {
                                         let sr = self
                                             .active_req_id
@@ -9657,16 +9682,20 @@ impl WePostApp {
                                                     .count();
                                                 (
                                                     RespTab::Scripts,
-                                                    "断言",
+                                                    tr(&self.data.language, "断言", "Tests"),
                                                     Some(format!("{ok_n}/{}", r.assertions.len())),
                                                 )
                                             }
                                             Some(r) if !r.logs.is_empty() => (
                                                 RespTab::Scripts,
-                                                "控制台",
+                                                tr(&self.data.language, "控制台", "Console"),
                                                 Some(r.logs.len().to_string()),
                                             ),
-                                            _ => (RespTab::Scripts, "断言", None),
+                                            _ => (
+                                                RespTab::Scripts,
+                                                tr(&self.data.language, "断言", "Tests"),
+                                                None,
+                                            ),
                                         }
                                     },
                                 ]
@@ -12782,19 +12811,19 @@ impl WePostApp {
             .map(|e| e.name.clone())
             .unwrap_or_else(|| "No Env".to_string());
         let proxy_label = match self.data.proxy_mode.as_str() {
-            "direct" => "直连".to_string(),
+            "direct" => tr(&self.data.language, "直连", "Direct").to_string(),
             "manual" => {
                 let h = self.data.proxy_config.host.trim();
                 let p = self.data.proxy_config.port.trim();
                 if h.is_empty() {
-                    "手动代理 (未配置)".to_string()
+                    tr(&self.data.language, "手动代理 (未配置)", "Manual Proxy (Unset)").to_string()
                 } else if p.is_empty() {
-                    format!("代理 {h}")
+                    format!("{} {h}", tr(&self.data.language, "代理", "Proxy"))
                 } else {
-                    format!("代理 {h}:{p}")
+                    format!("{} {h}:{p}", tr(&self.data.language, "代理", "Proxy"))
                 }
             }
-            _ => "系统代理".to_string(),
+            _ => tr(&self.data.language, "系统代理", "System Proxy").to_string(),
         };
         let is_manual_proxy = self.data.proxy_mode == "manual";
 
@@ -12891,7 +12920,7 @@ impl WePostApp {
                             .text_size(px(10.5))
                             .text_color(theme.text_muted)
                             .whitespace_nowrap()
-                            .child("⌘K 命令")
+                            .child(tr(&self.data.language, "⌘K 命令", "⌘K Command"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -12964,9 +12993,9 @@ impl WePostApp {
                             })
                             .whitespace_nowrap()
                             .child(if self.privacy_mask_mode {
-                                "脱敏中"
+                                tr(&self.data.language, "脱敏中", "Masked")
                             } else {
-                                "脱敏"
+                                tr(&self.data.language, "脱敏", "Mask")
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -13033,7 +13062,10 @@ impl WePostApp {
                                 theme.text_secondary
                             })
                             .whitespace_nowrap()
-                            .child(format!("网络: {proxy_label}"))
+                            .child(format!(
+                                "{}: {proxy_label}",
+                                tr(&self.data.language, "网络", "Net")
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -13063,7 +13095,10 @@ impl WePostApp {
                             .cursor_pointer()
                             .text_color(theme.text_primary)
                             .whitespace_nowrap()
-                            .child(format!("环境: {env_name}"))
+                            .child(format!(
+                                "{}: {env_name}",
+                                tr(&self.data.language, "环境", "Env")
+                            ))
                             .child(icon_svg("icons/chevron-down.svg", px(10.5), theme.text_muted))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -14135,12 +14170,13 @@ impl WePostApp {
     }
 
     fn render_settings_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = &self.data.language;
         let nav_items: [(SettingsTab, &'static str, &'static str); 5] = [
-            (SettingsTab::General, "外观", "icons/sun.svg"),
-            (SettingsTab::Network, "网络", "icons/globe.svg"),
-            (SettingsTab::Plugins, "插件", "icons/plug.svg"),
-            (SettingsTab::Migration, "数据迁移", "icons/download.svg"),
-            (SettingsTab::About, "关于", "icons/layers.svg"),
+            (SettingsTab::General, tr(lang, "外观", "Appearance"), "icons/sun.svg"),
+            (SettingsTab::Network, tr(lang, "网络", "Network"), "icons/globe.svg"),
+            (SettingsTab::Plugins, tr(lang, "插件", "Plugins"), "icons/plug.svg"),
+            (SettingsTab::Migration, tr(lang, "数据迁移", "Data & Export"), "icons/download.svg"),
+            (SettingsTab::About, tr(lang, "关于", "About"), "icons/layers.svg"),
         ];
 
         let right_content = match self.settings_tab {
@@ -14163,13 +14199,17 @@ impl WePostApp {
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text_primary)
-                                        .child("明暗模式"),
+                                        .child(tr(lang, "明暗模式", "Theme Mode")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(theme.text_muted)
-                                        .child("切换浅色 / 深色原生 GPU 主题"),
+                                        .child(tr(
+                                            lang,
+                                            "切换浅色 / 深色原生 GPU 主题",
+                                            "Switch Light / Dark native GPU theme",
+                                        )),
                                 ),
                         )
                         .child(
@@ -14184,9 +14224,9 @@ impl WePostApp {
                                 .border_color(theme.border_hairline)
                                 .children(
                                     [
-                                        ("system", "跟随系统"),
-                                        ("light", "浅色"),
-                                        ("dark", "深色"),
+                                        ("system", tr(lang, "跟随系统", "System")),
+                                        ("light", tr(lang, "浅色", "Light")),
+                                        ("dark", tr(lang, "深色", "Dark")),
                                     ]
                                     .into_iter()
                                     .map(|(mode_id, label)| {
@@ -14320,13 +14360,21 @@ impl WePostApp {
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text_primary)
-                                        .child("参数 / 请求头显示「备注」列"),
+                                        .child(tr(
+                                            lang,
+                                            "参数 / 请求头显示「备注」列",
+                                            "Show Description Column",
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(theme.text_muted)
-                                        .child("默认隐藏以保持表格简洁，开启后可为每条参数和请求头填写说明"),
+                                        .child(tr(
+                                            lang,
+                                            "默认隐藏以保持表格简洁，开启后可为每条参数和请求头填写说明",
+                                            "Hidden by default; enable to add notes for each param/header",
+                                        )),
                                 ),
                         )
                         .child(
@@ -14337,7 +14385,10 @@ impl WePostApp {
                                 .p(px(2.5))
                                 .rounded(px(8.0))
                                 .bg(theme.bg_subtle)
-                                .children([(false, "隐藏"), (true, "显示")].into_iter().map(
+                                .children(
+                                    [(false, tr(lang, "隐藏", "Hide")), (true, tr(lang, "显示", "Show"))]
+                                        .into_iter()
+                                        .map(
                                     |(val, lbl)| {
                                         let sel = self.data.show_kv_description == val;
                                         div()
@@ -14382,7 +14433,7 @@ impl WePostApp {
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
-                                .child("主题风格预设"),
+                                .child(tr(lang, "主题风格预设", "Theme Preset")),
                         )
                         .child(
                             div()
