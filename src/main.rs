@@ -215,6 +215,7 @@ struct WePostApp {
     split_horizontal: bool,
     resizing_sidebar: bool,
     resizing_split: bool,
+    split_bounds: std::rc::Rc<std::cell::Cell<(f32, f32, f32, f32)>>,
     topbar_drag_origin: Option<gpui::Point<Pixels>>,
     search_query: String,
     resp_search: String,
@@ -409,6 +410,7 @@ impl WePostApp {
             split_horizontal: true,
             resizing_sidebar: false,
             resizing_split: false,
+            split_bounds: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0, 1000.0, 600.0))),
             topbar_drag_origin: None,
             search_query: String::new(),
             resp_search: String::new(),
@@ -17442,6 +17444,18 @@ impl Render for WePostApp {
                     this.data.sidebar_width = x.clamp(180.0, 480.0);
                     cx.notify();
                 }
+                if this.resizing_split {
+                    let (ox, oy, bw, bh) = this.split_bounds.get();
+                    if this.split_horizontal && bw > 200.0 {
+                        let mx: f32 = ev.position.x.into();
+                        this.data.split_ratio = ((mx - ox) / bw).clamp(0.20, 0.80);
+                        cx.notify();
+                    } else if !this.split_horizontal && bh > 200.0 {
+                        let my: f32 = ev.position.y.into();
+                        this.data.split_ratio = ((my - oy) / bh).clamp(0.20, 0.80);
+                        cx.notify();
+                    }
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -17565,8 +17579,105 @@ impl Render for WePostApp {
                                 let show_req = self.split_focus != SplitFocus::ResponseOnly;
                                 let show_resp = self.split_focus != SplitFocus::RequestOnly
                                     && !(self.req_tab == ReqTab::Docs && self.docs_expanded);
+                                let both = show_req && show_resp;
+                                let ratio = self.data.split_ratio.clamp(0.20, 0.80);
+                                let sb_paint = self.split_bounds.clone();
+                                let req_wrap = if both {
+                                    if self.split_horizontal {
+                                        div()
+                                            .w(gpui::relative(ratio))
+                                            .h_full()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .flex()
+                                            .flex_col()
+                                    } else {
+                                        div()
+                                            .h(gpui::relative(ratio))
+                                            .w_full()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .flex()
+                                            .flex_col()
+                                    }
+                                } else {
+                                    div().flex_1().min_w_0().min_h_0().flex().flex_col()
+                                };
+                                let handle = if self.split_horizontal {
+                                    div()
+                                        .id("split-resize-handle")
+                                        .w(px(5.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .cursor_col_resize()
+                                        .bg(if self.resizing_split {
+                                            theme.accent_soft
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.accent_soft))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                if ev.click_count >= 2 {
+                                                    this.data.split_ratio = 0.50;
+                                                    this.resizing_split = false;
+                                                    this.persist();
+                                                } else {
+                                                    this.resizing_split = true;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                } else {
+                                    div()
+                                        .id("split-resize-handle")
+                                        .h(px(5.0))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .cursor_row_resize()
+                                        .bg(if self.resizing_split {
+                                            theme.accent_soft
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.accent_soft))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                if ev.click_count >= 2 {
+                                                    this.data.split_ratio = 0.50;
+                                                    this.resizing_split = false;
+                                                    this.persist();
+                                                } else {
+                                                    this.resizing_split = true;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                };
                                 split_container
-                                    .when(show_req, |d| d.child(self.render_request_pane(&theme, cx)))
+                                    .relative()
+                                    .child(
+                                        canvas(
+                                            move |bounds, _window, _cx| {
+                                                let ox: f32 = bounds.origin.x.into();
+                                                let oy: f32 = bounds.origin.y.into();
+                                                let bw: f32 = bounds.size.width.into();
+                                                let bh: f32 = bounds.size.height.into();
+                                                sb_paint.set((ox, oy, bw, bh));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .when(show_req, |d| {
+                                        d.child(req_wrap.child(self.render_request_pane(&theme, cx)))
+                                    })
+                                    .when(both, |d| d.child(handle))
                                     .when(show_resp, |d| {
                                         d.child(self.render_response_pane(&theme, cx))
                                     })
