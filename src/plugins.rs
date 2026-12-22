@@ -217,6 +217,45 @@ pub fn toggle_plugin_enabled(plugin_id: &str, enabled: bool) -> Result<(), Strin
     save_registry(&root, &reg)
 }
 
+pub fn uninstall_plugin(plugin_id: &str, plugin_dir: &Path) -> Result<(), String> {
+    let root = plugins_root_dir();
+    if plugin_dir.exists() {
+        std::fs::remove_dir_all(plugin_dir)
+            .map_err(|e| format!("删除插件目录失败: {e}"))?;
+    }
+    let mut reg = load_registry(&root);
+    reg.plugins.remove(plugin_id);
+    let _ = save_registry(&root, &reg);
+    Ok(())
+}
+
+pub fn open_plugins_dir() -> Result<(), String> {
+    let root = plugins_root_dir();
+    let _ = std::fs::create_dir_all(&root);
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&root)
+            .spawn()
+            .map_err(|e| format!("打开插件目录失败: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&root)
+            .spawn()
+            .map_err(|e| format!("打开插件目录失败: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&root)
+            .spawn()
+            .map_err(|e| format!("打开插件目录失败: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn update_plugin_config_field(
     plugin_id: &str,
     field_key: &str,

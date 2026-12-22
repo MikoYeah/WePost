@@ -56,8 +56,8 @@ use motion::{
     render_loading_sweep_bar, render_pulse_dot, render_spring_switch, SPRING_GENTLE,
 };
 use plugins::{
-    execute_plugin_node, list_plugins, resolve_inherited_jar_paths, toggle_plugin_enabled,
-    update_plugin_config_field, InstalledPlugin,
+    execute_plugin_node, list_plugins, open_plugins_dir, resolve_inherited_jar_paths,
+    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field, InstalledPlugin,
 };
 use script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
 use std::collections::{HashMap, HashSet};
@@ -219,6 +219,7 @@ struct WePostApp {
     flow_steps: Vec<FlowStep>,
     flow_running: bool,
     flow_results: Vec<FlowStepResult>,
+    confirm_uninstall_plugin_id: Option<String>,
     json_collapsed: HashSet<String>,
     expanded: HashSet<String>,
     open_tabs: Vec<String>,
@@ -408,6 +409,7 @@ impl WePostApp {
             flow_steps: Vec::new(),
             flow_running: false,
             flow_results: Vec::new(),
+            confirm_uninstall_plugin_id: None,
             json_collapsed: HashSet::new(),
             expanded,
             open_tabs,
@@ -11395,28 +11397,59 @@ impl WePostApp {
                         )
                         .child(
                             div()
-                                .id("btn-reload-plugins")
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .rounded(px(5.0))
-                                .bg(theme.bg_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
                                 .flex()
                                 .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .child("重新扫描")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.plugins = list_plugins();
-                                        this.status_toast = Some(format!(
-                                            "已加载 {} 个插件",
-                                            this.plugins.len()
-                                        ));
-                                        cx.notify();
-                                    }),
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("btn-open-plugins-dir")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("打开插件目录")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                match open_plugins_dir() {
+                                                    Ok(_) => this.show_toast("已在系统文件管理器打开插件目录", cx),
+                                                    Err(e) => this.show_toast(e, cx),
+                                                }
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-reload-plugins")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("重新扫描")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.confirm_uninstall_plugin_id = None;
+                                                this.plugins = list_plugins();
+                                                this.show_toast(
+                                                    format!("已加载 {} 个插件", this.plugins.len()),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                 ),
                         ),
                 )
@@ -11485,7 +11518,14 @@ impl WePostApp {
                 })
                 .children(self.plugins.iter().map(|p| {
                     let pid = p.manifest.id.clone();
+                    let pid_del = p.manifest.id.clone();
+                    let pname_del = p.manifest.name.clone();
+                    let pdir_del = p.plugin_dir.clone();
                     let next_enabled = !p.enabled;
+                    let is_confirming_del = self
+                        .confirm_uninstall_plugin_id
+                        .as_deref()
+                        .is_some_and(|id| id == pid);
                     div()
                         .p(px(12.0))
                         .rounded(px(8.0))
@@ -11535,35 +11575,121 @@ impl WePostApp {
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("toggle-plg-{pid}")))
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(8.0))
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
-                                                .text_color(if p.enabled {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_muted
-                                                })
-                                                .child(if p.enabled { "已启用" } else { "已禁用" }),
+                                                .id(SharedString::from(format!(
+                                                    "toggle-plg-{pid}"
+                                                )))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(if p.enabled {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .child(if p.enabled {
+                                                            "已启用"
+                                                        } else {
+                                                            "已禁用"
+                                                        }),
+                                                )
+                                                .child(render_spring_switch(
+                                                    SharedString::from(format!("sw-plg-{pid}")),
+                                                    p.enabled,
+                                                    theme.accent,
+                                                    theme.border_subtle,
+                                                    theme.accent_fg,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = toggle_plugin_enabled(
+                                                            &pid,
+                                                            next_enabled,
+                                                        );
+                                                        this.plugins = list_plugins();
+                                                        cx.notify();
+                                                    }),
+                                                ),
                                         )
-                                        .child(render_spring_switch(
-                                            SharedString::from(format!("sw-plg-{pid}")),
-                                            p.enabled,
-                                            theme.accent,
-                                            theme.border_subtle,
-                                            theme.accent_fg,
-                                        ))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let _ = toggle_plugin_enabled(&pid, next_enabled);
-                                                this.plugins = list_plugins();
-                                                cx.notify();
-                                            }),
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "del-plg-{pid_del}"
+                                                )))
+                                                .h(px(22.0))
+                                                .px(px(6.0))
+                                                .rounded(px(5.0))
+                                                .bg(if is_confirming_del {
+                                                    theme.status_err
+                                                } else {
+                                                    theme.bg_subtle
+                                                })
+                                                .hover(|s| {
+                                                    if is_confirming_del {
+                                                        s.opacity(0.9)
+                                                    } else {
+                                                        s.bg(theme.bg_hover)
+                                                    }
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .text_color(if is_confirming_del {
+                                                    theme.accent_fg
+                                                } else {
+                                                    theme.status_err
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(if is_confirming_del {
+                                                    "确认卸载?"
+                                                } else {
+                                                    "卸载"
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if this
+                                                            .confirm_uninstall_plugin_id
+                                                            .as_deref()
+                                                            == Some(pid_del.as_str())
+                                                        {
+                                                            this.confirm_uninstall_plugin_id = None;
+                                                            match uninstall_plugin(
+                                                                &pid_del, &pdir_del,
+                                                            ) {
+                                                                Ok(_) => {
+                                                                    this.plugins = list_plugins();
+                                                                    this.show_toast(
+                                                                        format!(
+                                                                            "已卸载插件「{pname_del}」"
+                                                                        ),
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                Err(e) => {
+                                                                    this.show_toast(e, cx);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            this.confirm_uninstall_plugin_id =
+                                                                Some(pid_del.clone());
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                ),
                                         ),
                                 ),
                         )
