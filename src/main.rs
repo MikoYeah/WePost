@@ -12,10 +12,12 @@ mod icons;
 mod ime;
 mod importers;
 mod json_tree;
+mod jsonpath;
 mod markdown;
 mod mcp_server;
 mod mock_server;
 mod model;
+mod model_gen;
 mod motion;
 mod plugins;
 mod realtime;
@@ -51,6 +53,7 @@ use icons::{icon_svg, WePostAssets};
 use ime::{char_idx_to_utf16, utf16_to_utf8_offset, utf8_byte_to_char_idx, ImeBridge};
 use importers::import_postman_or_openapi;
 use json_tree::{flatten_json_tree, JsonNodeKind};
+use jsonpath::eval_jsonpath_pretty;
 use markdown::{render_markdown, render_markdown_source_line};
 use mcp_server::run_mcp_http_server;
 use mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
@@ -58,6 +61,7 @@ use model::{
     new_id, AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, KVItem, ProxyProfile,
     ResponseState, TreeNode, WorkspaceRecord,
 };
+use model_gen::{generate_model, ModelLang};
 use motion::{
     animate_modal_card, animate_popover, animate_reveal, animate_toast, render_loading_dots,
     render_loading_sweep_bar, render_pulse_dot, render_spring_switch, SPRING_GENTLE,
@@ -223,6 +227,7 @@ enum ActiveField {
     CookieName,
     CookieValue,
     GrpcMethod,
+    RespJsonPath,
 }
 
 struct WePostApp {
@@ -340,6 +345,10 @@ struct WePostApp {
     body_selecting: bool,
     resp_folded_lines: HashSet<usize>,
     grpc_discovered_methods: Vec<grpc_engine::GrpcMethodDef>,
+    resp_jsonpath: String,
+    model_gen_modal_open: bool,
+    model_gen_lang: ModelLang,
+    trash_modal_open: bool,
     responses: HashMap<String, ResponseState>,
     status_toast: Option<String>,
     toast_seq: u64,
@@ -555,6 +564,10 @@ impl WePostApp {
             body_selecting: false,
             resp_folded_lines: HashSet::new(),
             grpc_discovered_methods: Vec::new(),
+            resp_jsonpath: String::new(),
+            model_gen_modal_open: false,
+            model_gen_lang: ModelLang::Java,
+            trash_modal_open: false,
             responses: HashMap::new(),
             status_toast: None,
             toast_seq: 0,
@@ -2640,21 +2653,14 @@ impl WePostApp {
     }
 
     fn load_proto_file_for_active(&mut self, cx: &mut Context<Self>) {
-        let output = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose file with prompt \"选择 .proto 接口定义文件\" of type {\"proto\", \"public.plain-text\"})",
-            ])
-            .output();
-        let path = match output {
-            Ok(out) if out.status.success() => {
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
-            }
-            _ => return,
-        };
-        if path.is_empty() {
+        let Some(picked) = rfd::FileDialog::new()
+            .set_title("选择 .proto 接口定义文件")
+            .add_filter("Protobuf", &["proto"])
+            .pick_file()
+        else {
             return;
-        }
+        };
+        let path = picked.display().to_string();
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 let methods = grpc_engine::parse_proto_content(&content);
@@ -3195,6 +3201,7 @@ impl WePostApp {
                     .unwrap_or("")
                     .to_string(),
             ),
+            ActiveField::RespJsonPath => Some(self.resp_jsonpath.clone()),
         }
     }
 
@@ -3514,6 +3521,7 @@ impl WePostApp {
                     modified_req = true;
                 }
             }
+            ActiveField::RespJsonPath => f(&mut self.resp_jsonpath),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -3676,6 +3684,16 @@ impl WePostApp {
             cx.notify();
             return;
         }
+        if self.model_gen_modal_open && ks.key == "escape" {
+            self.model_gen_modal_open = false;
+            cx.notify();
+            return;
+        }
+        if self.trash_modal_open && ks.key == "escape" {
+            self.trash_modal_open = false;
+            cx.notify();
+            return;
+        }
         if self.codegen_modal_open && ks.key == "escape" {
             self.codegen_modal_open = false;
             cx.notify();
@@ -3766,10 +3784,30 @@ impl WePostApp {
         if cmd && ks.key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard() {
                 if let Some(text) = item.text() {
-                    if self.active_field == ActiveField::None
-                        && text.trim_start().starts_with("curl ")
+                    if text.trim_start().starts_with("curl ")
+                        && matches!(self.active_field, ActiveField::None | ActiveField::Url)
                     {
-                        self.import_curl_from_clipboard(cx);
+                        if self.active_field == ActiveField::Url {
+                            if let Ok(parsed) = parse_curl_to_node(&text, None) {
+                                if let Some(req) = self.active_request_mut() {
+                                    req.method = parsed.method;
+                                    req.url = parsed.url;
+                                    req.headers = parsed.headers;
+                                    req.params = parsed.params;
+                                    req.body = parsed.body;
+                                    req.body_type = parsed.body_type;
+                                    req.auth = parsed.auth;
+                                }
+                                self.mark_active_dirty();
+                                self.show_toast("已自动解析 cURL 并填充当前请求", cx);
+                                cx.notify();
+                            } else {
+                                self.insert_at_cursor(&text);
+                                cx.notify();
+                            }
+                        } else {
+                            self.import_curl_from_clipboard(cx);
+                        }
                     } else {
                         self.insert_at_cursor(&text);
                         cx.notify();
@@ -3926,6 +3964,42 @@ impl WePostApp {
                 if self.cmd_palette_open {
                     self.cmd_selected_idx = self.cmd_selected_idx.saturating_sub(1);
                     cx.notify();
+                } else if self.active_field == ActiveField::Body {
+                    if let Some(text) = self.current_field_text() {
+                        let old = self.cursor_pos;
+                        let lines: Vec<&str> = text.split('\n').collect();
+                        let mut acc = 0usize;
+                        let mut cur_r = 0usize;
+                        let mut cur_c = 0usize;
+                        for (r, l) in lines.iter().enumerate() {
+                            let len = l.chars().count();
+                            if old <= acc + len {
+                                cur_r = r;
+                                cur_c = old.saturating_sub(acc);
+                                break;
+                            }
+                            acc += len + 1;
+                        }
+                        if cur_r > 0 {
+                            let prev_start: usize = lines[..cur_r - 1]
+                                .iter()
+                                .map(|l| l.chars().count() + 1)
+                                .sum();
+                            let new_pos =
+                                prev_start + cur_c.min(lines[cur_r - 1].chars().count());
+                            if ks.modifiers.shift {
+                                if self.body_sel_anchor.is_none() {
+                                    self.body_sel_anchor = Some(old);
+                                }
+                                self.body_sel_end = Some(new_pos);
+                            } else {
+                                self.body_sel_anchor = None;
+                                self.body_sel_end = None;
+                            }
+                            self.cursor_pos = new_pos;
+                            cx.notify();
+                        }
+                    }
                 } else if let ActiveField::DocsLine(idx) = self.active_field {
                     if idx > 0 {
                         let col = self.cursor_pos;
@@ -3945,6 +4019,42 @@ impl WePostApp {
                 if self.cmd_palette_open {
                     self.cmd_selected_idx = (self.cmd_selected_idx + 1).min(11);
                     cx.notify();
+                } else if self.active_field == ActiveField::Body {
+                    if let Some(text) = self.current_field_text() {
+                        let old = self.cursor_pos;
+                        let lines: Vec<&str> = text.split('\n').collect();
+                        let mut acc = 0usize;
+                        let mut cur_r = 0usize;
+                        let mut cur_c = 0usize;
+                        for (r, l) in lines.iter().enumerate() {
+                            let len = l.chars().count();
+                            if old <= acc + len {
+                                cur_r = r;
+                                cur_c = old.saturating_sub(acc);
+                                break;
+                            }
+                            acc += len + 1;
+                        }
+                        if cur_r + 1 < lines.len() {
+                            let next_start: usize = lines[..=cur_r]
+                                .iter()
+                                .map(|l| l.chars().count() + 1)
+                                .sum();
+                            let new_pos =
+                                next_start + cur_c.min(lines[cur_r + 1].chars().count());
+                            if ks.modifiers.shift {
+                                if self.body_sel_anchor.is_none() {
+                                    self.body_sel_anchor = Some(old);
+                                }
+                                self.body_sel_end = Some(new_pos);
+                            } else {
+                                self.body_sel_anchor = None;
+                                self.body_sel_end = None;
+                            }
+                            self.cursor_pos = new_pos;
+                            cx.notify();
+                        }
+                    }
                 } else if let ActiveField::DocsLine(idx) = self.active_field {
                     let lines = self.docs_lines();
                     if idx + 1 < lines.len() {
@@ -3958,15 +4068,41 @@ impl WePostApp {
                 }
             }
             "left" => {
-                self.cursor_pos = self.cursor_pos.saturating_sub(1);
+                let old = self.cursor_pos;
+                let new_pos = old.saturating_sub(1);
+                if self.active_field == ActiveField::Body {
+                    if ks.modifiers.shift {
+                        if self.body_sel_anchor.is_none() {
+                            self.body_sel_anchor = Some(old);
+                        }
+                        self.body_sel_end = Some(new_pos);
+                    } else {
+                        self.body_sel_anchor = None;
+                        self.body_sel_end = None;
+                    }
+                }
+                self.cursor_pos = new_pos;
                 cx.notify();
             }
             "right" => {
+                let old = self.cursor_pos;
                 let max_len = self
                     .current_field_text()
                     .map(|s| s.chars().count())
                     .unwrap_or(0);
-                self.cursor_pos = (self.cursor_pos + 1).min(max_len);
+                let new_pos = (old + 1).min(max_len);
+                if self.active_field == ActiveField::Body {
+                    if ks.modifiers.shift {
+                        if self.body_sel_anchor.is_none() {
+                            self.body_sel_anchor = Some(old);
+                        }
+                        self.body_sel_end = Some(new_pos);
+                    } else {
+                        self.body_sel_anchor = None;
+                        self.body_sel_end = None;
+                    }
+                }
+                self.cursor_pos = new_pos;
                 cx.notify();
             }
             "home" => {
@@ -9699,6 +9835,28 @@ impl WePostApp {
                                             )
                                             .child(
                                                 div()
+                                                    .id("btn-resp-model-gen")
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .bg(theme.bg_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .child("实体")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.model_gen_modal_open = true;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
                                                     .id("btn-copy-resp")
                                                     .px(px(5.0))
                                                     .py(px(1.5))
@@ -9736,6 +9894,141 @@ impl WePostApp {
                                             )
                                     }),
                             )
+                            .when(lang == "json", |d| {
+                                let jp_focused = self.active_field == ActiveField::RespJsonPath;
+                                let jp_res = if !self.resp_jsonpath.trim().is_empty() {
+                                    res.cached_json
+                                        .as_deref()
+                                        .map(|v| eval_jsonpath_pretty(v, &self.resp_jsonpath))
+                                } else {
+                                    None
+                                };
+                                let jp_res_copy = jp_res.clone().unwrap_or_default();
+                                d.child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .bg(theme.bg_window)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent)
+                                                        .child("JSONPath"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("resp-jsonpath-input")
+                                                        .flex_1()
+                                                        .h(px(22.0))
+                                                        .px(px(7.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(theme.bg_surface)
+                                                        .border_1()
+                                                        .border_color(if jp_focused {
+                                                            theme.border_focus
+                                                        } else {
+                                                            theme.border_hairline
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_text()
+                                                        .font_family("Menlo")
+                                                        .text_size(px(11.0))
+                                                        .text_color(
+                                                            if self.resp_jsonpath.is_empty()
+                                                                && !jp_focused
+                                                            {
+                                                                theme.text_muted
+                                                            } else {
+                                                                theme.text_primary
+                                                            },
+                                                        )
+                                                        .child(
+                                                            if self.resp_jsonpath.is_empty()
+                                                                && !jp_focused
+                                                            {
+                                                                "如 $.data.list[*].name 实时提取..."
+                                                                    .to_string()
+                                                            } else {
+                                                                self.render_with_caret(
+                                                                    &self.resp_jsonpath,
+                                                                    jp_focused,
+                                                                )
+                                                            },
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.set_active_field(
+                                                                    ActiveField::RespJsonPath,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .when(jp_res.is_some(), |d2| {
+                                                    d2.child(
+                                                        div()
+                                                            .id("btn-jp-copy")
+                                                            .h(px(22.0))
+                                                            .px(px(7.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(theme.accent_soft)
+                                                            .hover(|s| s.bg(theme.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.accent)
+                                                            .child("复制提取结果")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            jp_res_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                    this.show_toast(
+                                                                        "已复制 JSONPath 提取结果",
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(jp_res, |d2, out_txt| {
+                                            d2.child(
+                                                div()
+                                                    .id("jp-preview-box")
+                                                    .max_h(px(110.0))
+                                                    .overflow_y_scroll()
+                                                    .p(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.bg_surface)
+                                                    .font_family("Menlo")
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(out_txt),
+                                            )
+                                        }),
+                                )
+                            })
                             .child({
                                 let mut merged_notes: HashMap<String, String> = self
                                     .active_workspace()
@@ -15080,6 +15373,31 @@ impl WePostApp {
                         )
                         .child(
                             div()
+                                .id("btn-open-trash")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child(format!("回收站 ({})", self.data.trash.len()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.trash_modal_open = true;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
                                 .id("btn-clear-cookies")
                                 .h(px(30.0))
                                 .px(px(12.0))
@@ -20012,6 +20330,74 @@ impl Render for WePostApp {
                             }),
                     ),
             )
+            .when_some(self.var_autocomplete_candidates(), |d, (prefix_len, items)| {
+                d.child(
+                    div()
+                        .h(px(30.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .bg(theme.bg_elevated)
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .overflow_x_hidden()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .whitespace_nowrap()
+                                .child("环境变量补全:"),
+                        )
+                        .children(items.into_iter().take(8).enumerate().map(
+                            |(vi, (k, v_preview))| {
+                                let k_ins = k.clone();
+                                div()
+                                    .id(SharedString::from(format!("vac-{vi}")))
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.bg_subtle)
+                                    .hover(|s| s.bg(theme.accent_soft))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child(format!("{{{{{k}}}}}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(120.0))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .truncate()
+                                            .child(v_preview),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            for _ in 0..prefix_len {
+                                                this.backspace_at_cursor();
+                                            }
+                                            this.insert_at_cursor(&format!("{k_ins}}}}}"));
+                                            cx.notify();
+                                        }),
+                                    )
+                            },
+                        )),
+                )
+            })
             .child(self.render_statusbar(&theme, cx))
             .when(self.popup_menu != PopupMenu::None, |d| {
                 d.child(self.render_popup_menu(&theme, cx))
@@ -20063,6 +20449,12 @@ impl Render for WePostApp {
             })
             .when(self.cookies_modal_open, |d| {
                 d.child(self.render_cookies_modal(&theme, cx))
+            })
+            .when(self.model_gen_modal_open, |d| {
+                d.child(self.render_model_gen_modal(&theme, cx))
+            })
+            .when(self.trash_modal_open, |d| {
+                d.child(self.render_trash_modal(&theme, cx))
             })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings_modal(&theme, cx))
@@ -20830,6 +21222,453 @@ impl WePostApp {
                                                     this.data.cookies.retain(|c| c.id != ck_id);
                                                     this.persist();
                                                     cx.notify();
+                                                }),
+                                            ),
+                                    )
+                            })),
+                    ),
+            ))
+    }
+
+    fn var_autocomplete_candidates(&self) -> Option<(usize, Vec<(String, String)>)> {
+        let supported = matches!(
+            self.active_field,
+            ActiveField::Url
+                | ActiveField::Body
+                | ActiveField::GqlVars
+                | ActiveField::ParamVal(_)
+                | ActiveField::HeaderVal(_)
+                | ActiveField::AuthToken
+                | ActiveField::AuthApiKeyVal
+        );
+        if !supported {
+            return None;
+        }
+        let text = self.current_field_text()?;
+        let before: String = text.chars().take(self.cursor_pos).collect();
+        let open_pos = before.rfind("{{")?;
+        let after_open = &before[open_pos + 2..];
+        if after_open.contains("}}") || after_open.contains('\n') {
+            return None;
+        }
+        let needle = after_open.to_lowercase();
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(env) = self.active_env() {
+            let mut pairs: Vec<(&String, &String)> = env.vars.iter().collect();
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in pairs {
+                if needle.is_empty() || k.to_lowercase().contains(&needle) {
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        for (bk, bv) in [
+            ("$uuid", "随机 UUID v4"),
+            ("$timestamp", "当前秒级时间戳"),
+            ("$isoTimestamp", "ISO 8601 时间"),
+            ("$randomInt", "随机整数"),
+        ] {
+            if needle.is_empty() || bk.to_lowercase().contains(&needle) {
+                out.push((bk.to_string(), bv.to_string()));
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some((after_open.chars().count(), out))
+        }
+    }
+
+    fn render_model_gen_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut merged_notes: HashMap<String, String> = self
+            .active_workspace()
+            .map(|w| w.shared_field_notes.clone())
+            .unwrap_or_default();
+        let req_name = self
+            .active_request()
+            .map(|r| {
+                for (k, v) in &r.response_notes {
+                    merged_notes.insert(k.clone(), v.clone());
+                }
+                r.name.clone()
+            })
+            .unwrap_or_else(|| "ResponseModel".to_string());
+        let resp_body = self
+            .active_req_id
+            .as_deref()
+            .and_then(|id| self.responses.get(id))
+            .and_then(|st| match st {
+                ResponseState::Success(r) => Some(r.body.as_str()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.active_request()
+                    .and_then(|r| r.saved_example.as_deref())
+            })
+            .unwrap_or("");
+        let generated = if resp_body.trim().is_empty() {
+            "// 当前暂无 JSON 响应或响应示例，请先发送一次请求".to_string()
+        } else {
+            generate_model(&req_name, resp_body, &merged_notes, self.model_gen_lang)
+                .unwrap_or_else(|e| format!("// {e}"))
+        };
+        let gen_copy = generated.clone();
+
+        div()
+            .id("model-gen-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.model_gen_modal_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-model-gen",
+                div()
+                    .w(px(660.0))
+                    .max_h(px(540.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("生成数据实体模型（自动附带字段注释）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("btn-mg-copy")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_fg)
+                                            .child("复制实体代码")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(gen_copy.clone()),
+                                                    );
+                                                    this.show_toast(
+                                                        format!(
+                                                            "已复制 {} 实体代码",
+                                                            this.model_gen_lang.label()
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-close-mg")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.model_gen_modal_open = false;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(ModelLang::ALL.iter().copied().map(|lang| {
+                                let active = self.model_gen_lang == lang;
+                                div()
+                                    .id(SharedString::from(format!("mlang-{lang:?}")))
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.bg_subtle
+                                    })
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .child(lang.label())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.model_gen_lang = lang;
+                                            cx.notify();
+                                        }),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("mg-body-scroll")
+                            .flex_1()
+                            .min_h(px(280.0))
+                            .max_h(px(380.0))
+                            .overflow_y_scroll()
+                            .p(px(14.0))
+                            .bg(theme.bg_window)
+                            .font_family("Menlo")
+                            .text_size(px(12.0))
+                            .line_height(px(19.0))
+                            .text_color(theme.text_primary)
+                            .child(generated),
+                    ),
+            ))
+    }
+
+    fn render_trash_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("trash-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.trash_modal_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-trash-modal",
+                div()
+                    .w(px(540.0))
+                    .max_h(px(480.0))
+                    .rounded(px(14.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(format!("回收站 ({} 项)", self.data.trash.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(!self.data.trash.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("btn-trash-empty")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.bg_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.status_err)
+                                                .child("清空回收站")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.trash.clear();
+                                                        this.persist();
+                                                        this.show_toast("已清空回收站", cx);
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("btn-close-trash")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.trash_modal_open = false;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("trash-list-scroll")
+                            .flex_1()
+                            .min_h(px(200.0))
+                            .max_h(px(360.0))
+                            .overflow_y_scroll()
+                            .p(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .when(self.data.trash.is_empty(), |d| {
+                                d.items_center().justify_center().child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("回收站为空"),
+                                )
+                            })
+                            .children(self.data.trash.iter().enumerate().map(|(idx, item)| {
+                                let name = item.name.clone();
+                                let kind_lbl = if item.is_request() {
+                                    item.method_str().to_string()
+                                } else {
+                                    "文件夹".to_string()
+                                };
+                                div()
+                                    .id(SharedString::from(format!("tr-row-{idx}")))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.bg_window)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent)
+                                                    .child(kind_lbl),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child(name),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("tr-restore-{idx}")))
+                                            .h(px(24.0))
+                                            .px(px(9.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.accent_soft)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent)
+                                            .child("还原")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if idx < this.data.trash.len() {
+                                                        let entry = this.data.trash.remove(idx);
+                                                        if let Some(ws) = this.active_workspace_mut() {
+                                                            ws.nodes.push(entry);
+                                                        }
+                                                        this.persist();
+                                                        this.show_toast("已从回收站还原", cx);
+                                                    }
                                                 }),
                                             ),
                                     )
