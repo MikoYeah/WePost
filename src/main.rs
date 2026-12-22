@@ -711,6 +711,53 @@ impl WePostApp {
         self.cursor_pos = len;
     }
 
+    fn render_with_caret_el(&self, text: &str, focused: bool) -> gpui::AnyElement {
+        if !focused {
+            return div().child(text.to_string()).into_any_element();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        if let Some((s, e)) = self.body_selection_range() {
+            let s = s.min(len);
+            let e = e.min(len);
+            if s < e {
+                let before: String = chars[..s].iter().collect();
+                let selected: String = chars[s..e].iter().collect();
+                let after: String = chars[e..].iter().collect();
+                return div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .when(!before.is_empty(), |d| d.child(before))
+                    .child(
+                        div()
+                            .rounded(px(2.5))
+                            .bg(gpui::rgba(0x6366f148))
+                            .child(selected),
+                    )
+                    .when(!after.is_empty(), |d| d.child(after))
+                    .into_any_element();
+            }
+        }
+        let pos = self.cursor_pos.min(len);
+        let before: String = chars[..pos].iter().collect();
+        let after: String = chars[pos..].iter().collect();
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .when(!before.is_empty(), |d| d.child(before))
+            .child(
+                div()
+                    .w(px(1.5))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .bg(gpui::rgba(0x6366f1ff)),
+            )
+            .when(!after.is_empty(), |d| d.child(after))
+            .into_any_element()
+    }
+
     fn render_with_caret(&self, text: &str, focused: bool) -> String {
         if !focused {
             return text.to_string();
@@ -845,6 +892,9 @@ impl WePostApp {
     }
 
     fn delete_at_cursor(&mut self) {
+        if self.delete_body_selection_if_any() {
+            return;
+        }
         self.push_undo_snapshot();
         let pos = self.cursor_pos;
         self.mutate_active_field(|s| {
@@ -1002,6 +1052,9 @@ impl WePostApp {
     }
 
     fn select_request(&mut self, id: String, cx: &mut Context<Self>) {
+        self.body_sel_anchor = None;
+        self.body_sel_end = None;
+        self.body_selecting = false;
         if !self.open_tabs.contains(&id) {
             self.open_tabs.push(id.clone());
         }
@@ -3867,7 +3920,8 @@ impl WePostApp {
                             self.import_curl_from_clipboard(cx);
                         }
                     } else {
-                        self.insert_at_cursor(&text);
+                        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                        self.insert_at_cursor(&normalized);
                         cx.notify();
                     }
                 }
@@ -5878,12 +5932,27 @@ impl WePostApp {
                                     .text_size(px(12.5))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
                                             this.popup_menu = PopupMenu::None;
-                                            this.active_field = ActiveField::Url;
+                                            this.set_active_field(ActiveField::Url);
+                                            if ev.click_count >= 2 {
+                                                let len = this
+                                                    .current_field_text()
+                                                    .map(|s| s.chars().count())
+                                                    .unwrap_or(0);
+                                                this.body_sel_anchor = Some(0);
+                                                this.body_sel_end = Some(len);
+                                                this.cursor_pos = len;
+                                            }
                                             cx.notify();
                                         }),
+                                    )
+                                    .when(
+                                        url_focused
+                                            && self.body_selection_range().is_some()
+                                            && !raw_url.is_empty(),
+                                        |d| d.bg(gpui::rgba(0x6366f12e)).rounded(px(4.0)),
                                     )
                                     .when(raw_url.is_empty(), |d| {
                                         d.text_color(theme.text_muted)
@@ -6566,17 +6635,19 @@ impl WePostApp {
                                         .whitespace_nowrap()
                                         .truncate()
                                         .child(if key_str.is_empty() && !k_focus {
-                                            if is_ghost {
-                                                if is_header {
-                                                    "输入新请求头名...".to_string()
+                                            div()
+                                                .child(if is_ghost {
+                                                    if is_header {
+                                                        "输入新请求头名..."
+                                                    } else {
+                                                        "输入新参数名..."
+                                                    }
                                                 } else {
-                                                    "输入新参数名...".to_string()
-                                                }
-                                            } else {
-                                                "Key".to_string()
-                                            }
+                                                    "Key"
+                                                })
+                                                .into_any_element()
                                         } else {
-                                            self.render_with_caret(&key_str, k_focus)
+                                            self.render_with_caret_el(&key_str, k_focus)
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -6622,9 +6693,9 @@ impl WePostApp {
                                         .whitespace_nowrap()
                                         .truncate()
                                         .child(if val_str.is_empty() && !v_focus {
-                                            "Value".to_string()
+                                            div().child("Value").into_any_element()
                                         } else {
-                                            self.render_with_caret(&val_str, v_focus)
+                                            self.render_with_caret_el(&val_str, v_focus)
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -6665,7 +6736,7 @@ impl WePostApp {
                                             .text_color(theme.text_secondary)
                                             .whitespace_nowrap()
                                             .truncate()
-                                            .child(self.render_with_caret(&desc_str, d_focus))
+                                            .child(self.render_with_caret_el(&desc_str, d_focus))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -7781,13 +7852,15 @@ impl WePostApp {
                                 theme.text_primary
                             })
                             .child(if active_text.is_empty() && !focused {
-                                if is_post {
-                                    "// 点击此处编写后置脚本或点上方快捷片段，例如:\n// assertStatus(200);\n// extract(\"hxToken\", \"$.data.token\");".to_string()
-                                } else {
-                                    "// 点击此处编写前置脚本或点上方快捷片段，例如:\n// setHeader(\"X-Trace-Id\", uuid());\n// pm.environment.set(\"ts\", timestamp());".to_string()
-                                }
+                                div()
+                                    .child(if is_post {
+                                        "// 点击此处编写后置脚本或点上方快捷片段，例如:\n// assertStatus(200);\n// extract(\"hxToken\", \"$.data.token\");"
+                                    } else {
+                                        "// 点击此处编写前置脚本或点上方快捷片段，例如:\n// setHeader(\"X-Trace-Id\", uuid());\n// pm.environment.set(\"ts\", timestamp());"
+                                    })
+                                    .into_any_element()
                             } else {
-                                self.render_with_caret(&active_text, focused)
+                                self.render_with_caret_el(&active_text, focused)
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -8189,9 +8262,11 @@ impl WePostApp {
                                         theme.text_primary
                                     })
                                     .child(if self.ws_draft_msg.is_empty() && !ws_focused {
-                                        "输入要发送的 WebSocket 文本或 JSON 消息...".to_string()
+                                        div()
+                                            .child("输入要发送的 WebSocket 文本或 JSON 消息...")
+                                            .into_any_element()
                                     } else {
-                                        self.render_with_caret(&self.ws_draft_msg, ws_focused)
+                                        self.render_with_caret_el(&self.ws_draft_msg, ws_focused)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8248,10 +8323,11 @@ impl WePostApp {
                                         theme.text_primary
                                     })
                                     .child(if body_text.is_empty() && !body_focused {
-                                        "query {\n  user(id: $id) {\n    id\n    name\n  }\n}"
-                                            .to_string()
+                                        div()
+                                            .child("query {\n  user(id: $id) {\n    id\n    name\n  }\n}")
+                                            .into_any_element()
                                     } else {
-                                        self.render_with_caret(&body_text, body_focused)
+                                        self.render_with_caret_el(&body_text, body_focused)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8293,9 +8369,9 @@ impl WePostApp {
                                         theme.text_primary
                                     })
                                     .child(if gql_vars.is_empty() && !vars_focused {
-                                        "{\n  \"id\": 1\n}".to_string()
+                                        div().child("{\n  \"id\": 1\n}").into_any_element()
                                     } else {
-                                        self.render_with_caret(&gql_vars, vars_focused)
+                                        self.render_with_caret_el(&gql_vars, vars_focused)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -17317,7 +17393,7 @@ impl WePostApp {
                                             .cursor_text()
                                             .text_size(px(12.5))
                                             .text_color(theme.text_primary)
-                                            .child(self.render_with_caret(
+                                            .child(self.render_with_caret_el(
                                                 &self.save_req_name,
                                                 name_focused,
                                             ))
@@ -19622,6 +19698,7 @@ impl EntityInputHandler for WePostApp {
         if self.active_field == ActiveField::None {
             return;
         }
+        self.delete_body_selection_if_any();
         self.push_undo_snapshot();
         let replace_u16 = range_utf16.or_else(|| self.marked_range.take());
         let mut next_cursor = self.cursor_pos;

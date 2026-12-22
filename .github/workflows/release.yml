@@ -18,6 +18,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
       - name: Build Windows NSIS Installer (.exe)
         shell: pwsh
         run: |
@@ -65,7 +68,9 @@ jobs:
           SectionEnd
           "@
           Set-Content -Path "installer.nsi" -Value $nsi -Encoding UTF8
-          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          & $makensis installer.nsi
       - uses: actions/upload-artifact@v4
         with:
           name: wepost-windows-x64-setup

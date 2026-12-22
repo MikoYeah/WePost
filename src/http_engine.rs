@@ -262,11 +262,13 @@ pub async fn execute_request_with_options(
     };
 
     let pool_key = format!(
-        "{proxy_mode}|{}|{}|{}|{}|{verify_ssl}|{timeout_secs}",
+        "{proxy_mode}|{}|{}|{}|{}|{}|{}|{verify_ssl}|{timeout_secs}",
         proxy_config.scheme,
         proxy_config.host,
         proxy_config.port,
-        proxy_config.username
+        proxy_config.username,
+        proxy_config.password,
+        proxy_config.no_proxy
     );
     static CLIENT_POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, reqwest::Client>>> =
         std::sync::OnceLock::new();

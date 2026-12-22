@@ -147,7 +147,13 @@ fn emit_struct(
                 if let Some(note) = notes.get(k) {
                     buf.push_str(&format!("    /// {note}\n"));
                 }
-                let rust_field = to_snake(k);
+                let raw_rust_field = to_snake(k);
+                let rust_field = match raw_rust_field.as_str() {
+                    "type" | "match" | "ref" | "mod" | "fn" | "in" | "loop" | "move" | "use" => {
+                        format!("r#{raw_rust_field}")
+                    }
+                    _ => raw_rust_field,
+                };
                 let ty = infer_type(k, v, lang, &mut nested);
                 if rust_field != *k && !k.contains('_') {
                     // camelCase handled by rename_all
