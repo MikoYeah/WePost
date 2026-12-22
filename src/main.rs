@@ -180,6 +180,7 @@ enum ActiveField {
     ReplaceQuery,
     FieldNoteText,
     FieldNoteInline(String),
+    NewWorkspaceName,
 }
 
 struct WePostApp {
@@ -202,6 +203,8 @@ struct WePostApp {
     resp_selecting: bool,
     resp_code_origin_x: std::rc::Rc<std::cell::Cell<f32>>,
     resp_ctx_menu: Option<(usize, Option<String>, Pixels, Pixels)>,
+    sidebar_blank_ctx_menu: Option<(Pixels, Pixels)>,
+    new_workspace_name: String,
     json_collapsed: HashSet<String>,
     expanded: HashSet<String>,
     open_tabs: Vec<String>,
@@ -381,6 +384,8 @@ impl WePostApp {
             resp_selecting: false,
             resp_code_origin_x: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             resp_ctx_menu: None,
+            sidebar_blank_ctx_menu: None,
+            new_workspace_name: String::new(),
             json_collapsed: HashSet::new(),
             expanded,
             open_tabs,
@@ -858,6 +863,162 @@ impl WePostApp {
         self.open_tabs.clear();
         self.active_req_id = None;
         self.show_toast("已关闭全部标签页", cx);
+    }
+
+    fn create_workspace(&mut self, cx: &mut Context<Self>) {
+        let name = self.new_workspace_name.trim().to_string();
+        let ws_name = if name.is_empty() {
+            format!("Workspace {}", self.data.workspaces.len() + 1)
+        } else {
+            name
+        };
+        let ws_id = format!("ws_{}", new_id());
+        let col_id = format!("col_{}", new_id());
+        let req_id = format!("req_{}", new_id());
+        let starter_col = TreeNode {
+            id: col_id.clone(),
+            name: "默认集合".to_string(),
+            node_type: "collection".to_string(),
+            parent_id: None,
+            method: None,
+            url: None,
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: None,
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            is_draft: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+        };
+        let starter_req = TreeNode {
+            id: req_id.clone(),
+            name: "New Request".to_string(),
+            node_type: "request".to_string(),
+            parent_id: Some(col_id.clone()),
+            method: Some("GET".to_string()),
+            url: Some("https://httpbin.org/get".to_string()),
+            headers: vec![],
+            params: vec![],
+            body: Some(String::new()),
+            body_type: Some("none".to_string()),
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            is_draft: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+        };
+        let ws = WorkspaceRecord {
+            id: ws_id.clone(),
+            name: ws_name.clone(),
+            disk_path: None,
+            nodes: vec![starter_col, starter_req],
+            envs: vec![EnvConfig {
+                id: format!("env_{}", new_id()),
+                name: "Local".to_string(),
+                vars: HashMap::new(),
+            }],
+            active_env_id: String::new(),
+            shared_field_notes: HashMap::new(),
+        };
+        let env_id = ws.envs[0].id.clone();
+        let mut ws = ws;
+        ws.active_env_id = env_id;
+        self.data.workspaces.push(ws);
+        self.new_workspace_name.clear();
+        self.active_field = ActiveField::None;
+        self.expanded.insert(col_id);
+        self.select_workspace(ws_id, cx);
+        self.show_toast(format!("已新建工作区「{ws_name}」"), cx);
+    }
+
+    fn delete_workspace(&mut self, ws_id: &str, cx: &mut Context<Self>) {
+        if self.data.workspaces.len() <= 1 {
+            self.show_toast("至少保留一个工作区", cx);
+            return;
+        }
+        let name = self
+            .data
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_id)
+            .map(|w| w.name.clone())
+            .unwrap_or_default();
+        self.data.workspaces.retain(|w| w.id != ws_id);
+        if self.data.active_workspace_id == ws_id {
+            if let Some(first) = self.data.workspaces.first().map(|w| w.id.clone()) {
+                self.select_workspace(first, cx);
+            }
+        } else {
+            self.persist();
+            cx.notify();
+        }
+        self.show_toast(format!("已删除工作区「{name}」"), cx);
+    }
+
+    fn create_new_collection(&mut self, cx: &mut Context<Self>) {
+        let col_id = format!("col_{}", new_id());
+        let col = TreeNode {
+            id: col_id.clone(),
+            name: "新建集合".to_string(),
+            node_type: "collection".to_string(),
+            parent_id: None,
+            method: None,
+            url: None,
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: None,
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            is_draft: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+        };
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.nodes.push(col);
+        }
+        self.expanded.insert(col_id);
+        self.persist();
+        self.show_toast("已新建集合", cx);
+    }
+
+    fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        self.persist();
+        cx.notify();
+    }
+
+    fn expand_all_folders(&mut self, cx: &mut Context<Self>) {
+        if let Some(ws) = self.active_workspace() {
+            let ids: Vec<String> = ws
+                .nodes
+                .iter()
+                .filter(|n| !n.is_request())
+                .map(|n| n.id.clone())
+                .collect();
+            for id in ids {
+                self.expanded.insert(id);
+            }
+        }
+        self.persist();
+        cx.notify();
     }
 
     fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
@@ -1928,6 +2089,7 @@ impl WePostApp {
                     })
                     .unwrap_or_default(),
             ),
+            ActiveField::NewWorkspaceName => Some(self.new_workspace_name.clone()),
         }
     }
 
@@ -2178,6 +2340,7 @@ impl WePostApp {
                 }
                 modified_req = true;
             }
+            ActiveField::NewWorkspaceName => f(&mut self.new_workspace_name),
         }
         if modified_req {
             self.mark_active_dirty();
@@ -2598,7 +2761,9 @@ impl WePostApp {
                 cx.notify();
             }
             "enter" => {
-                if self.active_field == ActiveField::FieldNoteText {
+                if self.active_field == ActiveField::NewWorkspaceName {
+                    self.create_workspace(cx);
+                } else if self.active_field == ActiveField::FieldNoteText {
                     self.commit_field_note_modal(cx);
                 } else if matches!(self.active_field, ActiveField::FieldNoteInline(_)) {
                     self.active_field = ActiveField::None;
@@ -3596,6 +3761,18 @@ impl WePostApp {
                     .flex()
                     .flex_col()
                     .gap(px(1.5))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.popup_menu = PopupMenu::None;
+                            this.ctx_menu = None;
+                            this.tab_ctx_menu = None;
+                            this.resp_ctx_menu = None;
+                            this.sidebar_blank_ctx_menu = Some((ev.position.x, ev.position.y));
+                            cx.notify();
+                        }),
+                    )
                     .children(rows.into_iter().map(|(node, depth)| {
                         let is_req = node.is_request();
                         let is_active = self.active_req_id.as_deref() == Some(&node.id);
@@ -5997,17 +6174,8 @@ impl WePostApp {
         tabs.push((ReqTab::Auth, "认证".to_string(), has_auth));
         tabs.push((ReqTab::Scripts, "脚本".to_string(), has_scripts));
         tabs.push((ReqTab::Docs, "文档".to_string(), has_docs));
-        let has_example = req.saved_example.is_some();
-        let note_count = req.response_notes.len();
-        tabs.push((
-            ReqTab::Example,
-            if note_count > 0 {
-                format!("响应示例 ({note_count})")
-            } else {
-                "响应示例".to_string()
-            },
-            has_example,
-        ));
+        let has_example = req.saved_example.is_some() || !req.response_notes.is_empty();
+        tabs.push((ReqTab::Example, "响应示例".to_string(), has_example));
 
         let mut pane = div()
             .flex_1()
@@ -7581,6 +7749,7 @@ impl WePostApp {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .p(px(10.0))
                     .rounded(px(8.0))
                     .bg(theme.bg_subtle)
@@ -7707,6 +7876,7 @@ impl WePostApp {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(theme.border_hairline)
@@ -7748,9 +7918,8 @@ impl WePostApp {
                             .children(phases.into_iter().map(|(label, ms, offset, color)| {
                                 let left_pct = ((offset as f32) / scale_total * 100.0).clamp(0.0, 96.0);
                                 let width_pct = ((ms as f32) / scale_total * 100.0)
-                                    .max(if ms > 0 { 2.5 } else { 1.0 })
+                                    .max(if ms > 0 { 2.0 } else { 0.8 })
                                     .min(100.0 - left_pct);
-                                let right_pct = (100.0 - left_pct - width_pct).max(0.0);
                                 div()
                                     .w_full()
                                     .flex()
@@ -7781,23 +7950,23 @@ impl WePostApp {
                                     )
                                     .child(
                                         div()
+                                            .relative()
                                             .flex_1()
-                                            .h(px(10.0))
-                                            .rounded(px(5.0))
+                                            .h(px(8.0))
+                                            .rounded(px(4.0))
                                             .bg(theme.bg_subtle)
                                             .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .child(div().h_full().w(gpui::relative(left_pct / 100.0)))
                                             .child(
                                                 div()
-                                                    .h_full()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(gpui::relative(left_pct / 100.0))
                                                     .w(gpui::relative(width_pct / 100.0))
-                                                    .min_w(px(4.0))
+                                                    .min_w(px(3.0))
                                                     .rounded(px(4.0))
                                                     .bg(color),
-                                            )
-                                            .child(div().h_full().w(gpui::relative(right_pct / 100.0))),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -7816,6 +7985,7 @@ impl WePostApp {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -7856,9 +8026,11 @@ impl WePostApp {
             )
             // 4. Sent Request Headers
             .when(!req_headers.is_empty(), |d| {
+                let hdr_len = req_headers.len();
                 d.child(
                     div()
                         .w_full()
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(theme.border_hairline)
@@ -7877,16 +8049,18 @@ impl WePostApp {
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_secondary)
-                                .child(format!("实际发送请求头 ({})", req_headers.len())),
+                                .child(format!("实际发送请求头 ({hdr_len})")),
                         )
                         .children(req_headers.into_iter().enumerate().map(|(i, (k, v))| {
                             let val_copy = v.clone();
+                            let is_last = i + 1 == hdr_len;
                             div()
                                 .id(SharedString::from(format!("tl-hdr-{i}")))
                                 .px(px(10.0))
                                 .py(px(5.0))
-                                .border_b_1()
-                                .border_color(theme.border_hairline)
+                                .when(!is_last, |d| {
+                                    d.border_b_1().border_color(theme.border_hairline)
+                                })
                                 .hover(|s| s.bg(theme.bg_hover))
                                 .cursor_pointer()
                                 .flex()
@@ -7929,6 +8103,7 @@ impl WePostApp {
                 d.child(
                     div()
                         .w_full()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
@@ -8848,18 +9023,20 @@ impl WePostApp {
 
             PopupMenu::Workspace => {
                 let active_ws = self.data.active_workspace_id.clone();
+                let ws_count = self.data.workspaces.len();
+                let new_ws_focused = self.active_field == ActiveField::NewWorkspaceName;
                 div()
                     .id("popup-ws")
                     .occlude()
                     .absolute()
-                    .top(px(40.0))
-                    .left(px(78.0))
+                    .top(px(38.0))
+                    .left(px(74.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(animate_popover(
                         "anim-popup-ws",
                         div()
-                            .w(px(228.0))
-                            .p(px(5.0))
+                            .w(px(248.0))
+                            .p(px(6.0))
                             .rounded(px(10.0))
                             .bg(theme.bg_elevated)
                             .border_1()
@@ -8871,9 +9048,11 @@ impl WePostApp {
                             .children(self.data.workspaces.iter().map(|ws| {
                                 let sel = ws.id == active_ws;
                                 let ws_id = ws.id.clone();
+                                let ws_id_del = ws.id.clone();
                                 let count = ws.nodes.iter().filter(|n| n.is_request()).count();
                                 div()
                                     .id(SharedString::from(format!("pick-ws-{}", ws.id)))
+                                    .group("ws-item")
                                     .h(px(28.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
@@ -8886,6 +9065,7 @@ impl WePostApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(6.0))
                                     .cursor_pointer()
                                     .child(
                                         div()
@@ -8902,6 +9082,7 @@ impl WePostApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(5.0))
+                                            .flex_shrink_0()
                                             .child(
                                                 div()
                                                     .font_family("Menlo")
@@ -8915,6 +9096,39 @@ impl WePostApp {
                                                     px(12.0),
                                                     theme.accent,
                                                 ))
+                                            })
+                                            .when(ws_count > 1, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "del-ws-{}",
+                                                            ws.id
+                                                        )))
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .opacity(0.0)
+                                                        .group_hover("ws-item", |s| s.opacity(1.0))
+                                                        .hover(|s| s.bg(theme.bg_active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .child(icon_svg(
+                                                            "icons/x.svg",
+                                                            px(10.5),
+                                                            theme.text_muted,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.delete_workspace(
+                                                                    &ws_id_del, cx,
+                                                                );
+                                                            }),
+                                                        ),
+                                                )
                                             }),
                                     )
                                     .on_mouse_down(
@@ -8924,7 +9138,94 @@ impl WePostApp {
                                             this.select_workspace(ws_id.clone(), cx);
                                         }),
                                     )
-                            })),
+                            }))
+                            .child(div().h(px(1.0)).my(px(4.0)).bg(theme.border_hairline))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("input-new-ws-name")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(26.0))
+                                            .px(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_input)
+                                            .border_1()
+                                            .border_color(if new_ws_focused {
+                                                theme.border_focus
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .text_size(px(11.5))
+                                            .text_color(
+                                                if self.new_workspace_name.is_empty()
+                                                    && !new_ws_focused
+                                                {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                },
+                                            )
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(
+                                                if self.new_workspace_name.is_empty()
+                                                    && !new_ws_focused
+                                                {
+                                                    "新工作区名称...".to_string()
+                                                } else {
+                                                    format!(
+                                                        "{}{}",
+                                                        self.new_workspace_name,
+                                                        if new_ws_focused { "|" } else { "" }
+                                                    )
+                                                },
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_active_field(
+                                                        ActiveField::NewWorkspaceName,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-create-ws")
+                                            .h(px(26.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent_fg)
+                                            .whitespace_nowrap()
+                                            .child("+ 新建")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.create_workspace(cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
                     ))
                     .into_any_element()
             }
@@ -14095,6 +14396,30 @@ impl WePostApp {
                     .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
                     .child(
                         div()
+                            .id("tctx-rename")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("重命名接口")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tab_ctx_menu = None;
+                                    this.select_request(tab_id.clone(), cx);
+                                    this.set_active_field(ActiveField::ReqName);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("tctx-dup")
                             .h(px(26.0))
                             .px(px(8.0))
@@ -14144,6 +14469,187 @@ impl WePostApp {
                                         cx.write_to_clipboard(ClipboardItem::new_string(curl));
                                         this.show_toast("已复制 cURL 命令", cx);
                                     }
+                                }),
+                            ),
+                    ),
+            ))
+            .into_any_element()
+    }
+
+    fn render_sidebar_blank_menu(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((raw_x, raw_y)) = self.sidebar_blank_ctx_menu else {
+            return div().into_any_element();
+        };
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 186.0_f32;
+        let menu_h = 196.0_f32;
+        let rx: f32 = raw_x.into();
+        let ry: f32 = raw_y.into();
+        let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = if ry + menu_h + 12.0 > vp_h {
+            (ry - menu_h).max(44.0)
+        } else {
+            ry.max(44.0)
+        };
+
+        div()
+            .id("sidebar-blank-ctx-wrap")
+            .occlude()
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(animate_popover(
+                "anim-sb-blank-ctx",
+                div()
+                    .w(px(182.0))
+                    .p(px(5.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_popover(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("sbctx-new-req")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("新建接口")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.create_new_request(cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sbctx-new-col")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("新建集合")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.create_new_collection(cx);
+                                }),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .id("sbctx-import-curl")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("从剪贴板导入 cURL")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.import_curl_from_clipboard(cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sbctx-import-spec")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("导入 Postman / OpenAPI")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.import_postman_or_openapi_from_clipboard(cx);
+                                }),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .id("sbctx-expand-all")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child("展开全部目录")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.expand_all_folders(cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sbctx-collapse-all")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child("折叠全部目录")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.collapse_all_folders(cx);
                                 }),
                             ),
                     ),
@@ -14494,6 +15000,10 @@ impl Render for WePostApp {
                         this.resp_ctx_menu = None;
                         changed = true;
                     }
+                    if this.sidebar_blank_ctx_menu.is_some() {
+                        this.sidebar_blank_ctx_menu = None;
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -14583,6 +15093,9 @@ impl Render for WePostApp {
             })
             .when(self.resp_ctx_menu.is_some(), |d| {
                 d.child(self.render_resp_context_menu(&theme, window, cx))
+            })
+            .when(self.sidebar_blank_ctx_menu.is_some(), |d| {
+                d.child(self.render_sidebar_blank_menu(&theme, window, cx))
             })
             .when(self.field_note_modal.is_some(), |d| {
                 d.child(self.render_field_note_modal(&theme, cx))
