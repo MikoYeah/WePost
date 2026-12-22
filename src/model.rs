@@ -266,6 +266,8 @@ pub struct AppData {
     #[serde(default)]
     pub compact_mode: bool,
     #[serde(default)]
+    pub show_kv_description: bool,
+    #[serde(default)]
     pub trash: Vec<TreeNode>,
 }
 
@@ -444,6 +446,7 @@ impl Default for AppData {
             verify_ssl: false,
             code_font_size: 12.0,
             compact_mode: false,
+            show_kv_description: false,
             trash: Vec::new(),
         }
     }

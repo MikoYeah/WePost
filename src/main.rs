@@ -179,8 +179,11 @@ enum ActiveField {
     AuthApiKeyVal,
     ParamKey(usize),
     ParamVal(usize),
+    ParamDesc(usize),
     HeaderKey(usize),
     HeaderVal(usize),
+    HeaderDesc(usize),
+    KvBulk(bool),
     EnvVarVal(String),
     NewEnvKey,
     NewEnvVal,
@@ -247,6 +250,9 @@ struct WePostApp {
     split_focus: SplitFocus,
     zoom_hud_visible: bool,
     zoom_hud_seq: u64,
+    kv_bulk_params: bool,
+    kv_bulk_headers: bool,
+    kv_bulk_text: String,
     resp_tab: RespTab,
     resp_raw_mode: bool,
     active_field: ActiveField,
@@ -442,6 +448,9 @@ impl WePostApp {
             split_focus: SplitFocus::Both,
             zoom_hud_visible: false,
             zoom_hud_seq: 0,
+            kv_bulk_params: false,
+            kv_bulk_headers: false,
+            kv_bulk_text: String::new(),
             resp_tab: RespTab::Body,
             resp_raw_mode: false,
             active_field: ActiveField::None,
@@ -1369,6 +1378,157 @@ impl WePostApp {
         self.data.code_font_size = 12.0;
         self.persist();
         self.show_zoom_hud(cx);
+    }
+
+    fn format_kv_bulk(items: &[KVItem], is_header: bool) -> String {
+        let sep = if is_header { ": " } else { "=" };
+        items
+            .iter()
+            .filter(|i| !i.key.trim().is_empty() || !i.value.trim().is_empty())
+            .map(|i| {
+                let prefix = if i.enabled { "" } else { "// " };
+                format!("{prefix}{}{sep}{}", i.key, i.value)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn parse_kv_bulk(raw: &str, is_header: bool) -> Vec<KVItem> {
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (enabled, body) = if let Some(rest) = trimmed
+                .strip_prefix("//")
+                .or_else(|| trimmed.strip_prefix('#'))
+            {
+                (false, rest.trim())
+            } else {
+                (true, trimmed)
+            };
+            if body.is_empty() {
+                continue;
+            }
+            let pair = if is_header {
+                body.split_once(':')
+                    .or_else(|| body.split_once('\t'))
+                    .or_else(|| body.split_once('='))
+            } else {
+                body.split_once('=')
+                    .or_else(|| body.split_once(':'))
+                    .or_else(|| body.split_once('\t'))
+            };
+            if let Some((k, v)) = pair {
+                let key = k.trim().to_string();
+                let value = v.trim().to_string();
+                if !key.is_empty() {
+                    out.push(KVItem {
+                        id: new_id(),
+                        key,
+                        value,
+                        enabled,
+                        description: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn toggle_kv_bulk(&mut self, is_header: bool, cx: &mut Context<Self>) {
+        let currently_bulk = if is_header {
+            self.kv_bulk_headers
+        } else {
+            self.kv_bulk_params
+        };
+        if currently_bulk {
+            let parsed = Self::parse_kv_bulk(&self.kv_bulk_text, is_header);
+            if let Some(req) = self.active_request_mut() {
+                if is_header {
+                    req.headers = parsed;
+                } else {
+                    req.params = parsed;
+                    let rebuilt = rebuild_url_with_params(req.url_str(), &req.params);
+                    req.url = Some(rebuilt);
+                }
+            }
+            if is_header {
+                self.kv_bulk_headers = false;
+            } else {
+                self.kv_bulk_params = false;
+            }
+            self.active_field = ActiveField::None;
+            self.mark_active_dirty();
+            self.persist();
+            cx.notify();
+        } else {
+            let text = self
+                .active_request()
+                .map(|r| {
+                    let list = if is_header { &r.headers } else { &r.params };
+                    Self::format_kv_bulk(list, is_header)
+                })
+                .unwrap_or_default();
+            self.kv_bulk_text = text;
+            if is_header {
+                self.kv_bulk_headers = true;
+            } else {
+                self.kv_bulk_params = true;
+            }
+            self.set_active_field(ActiveField::KvBulk(is_header));
+            cx.notify();
+        }
+    }
+
+    fn paste_kv_bulk_from_clipboard(&mut self, is_header: bool, cx: &mut Context<Self>) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.show_toast("剪贴板为空", cx);
+            return;
+        };
+        let parsed = Self::parse_kv_bulk(&raw, is_header);
+        if parsed.is_empty() {
+            self.show_toast(
+                if is_header {
+                    "未识别到有效请求头（支持 Key: Value 多行粘贴）"
+                } else {
+                    "未识别到有效参数（支持 key=value 或 key: value 多行粘贴）"
+                },
+                cx,
+            );
+            return;
+        }
+        let added = parsed.len();
+        if let Some(req) = self.active_request_mut() {
+            let list = if is_header {
+                &mut req.headers
+            } else {
+                &mut req.params
+            };
+            for item in parsed {
+                if let Some(existing) = list.iter_mut().find(|x| x.key == item.key) {
+                    existing.value = item.value;
+                    existing.enabled = item.enabled;
+                } else {
+                    list.push(item);
+                }
+            }
+            if !is_header {
+                let rebuilt = rebuild_url_with_params(req.url_str(), &req.params);
+                req.url = Some(rebuilt);
+            }
+        }
+        self.mark_active_dirty();
+        self.persist();
+        self.show_toast(
+            format!(
+                "已批量导入 {} 条{}",
+                added,
+                if is_header { "请求头" } else { "参数" }
+            ),
+            cx,
+        );
     }
 
     fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
@@ -2371,6 +2531,10 @@ impl WePostApp {
                 .active_request()
                 .and_then(|r| r.params.get(*i))
                 .map(|p| p.value.clone()),
+            ActiveField::ParamDesc(i) => self
+                .active_request()
+                .and_then(|r| r.params.get(*i))
+                .map(|p| p.description.clone().unwrap_or_default()),
             ActiveField::HeaderKey(i) => self
                 .active_request()
                 .and_then(|r| r.headers.get(*i))
@@ -2379,6 +2543,11 @@ impl WePostApp {
                 .active_request()
                 .and_then(|r| r.headers.get(*i))
                 .map(|h| h.value.clone()),
+            ActiveField::HeaderDesc(i) => self
+                .active_request()
+                .and_then(|r| r.headers.get(*i))
+                .map(|h| h.description.clone().unwrap_or_default()),
+            ActiveField::KvBulk(_) => Some(self.kv_bulk_text.clone()),
             ActiveField::EnvVarVal(k) => self
                 .active_env()
                 .and_then(|e| e.vars.get(k))
@@ -2567,6 +2736,14 @@ impl WePostApp {
                     modified_req = true;
                 }
             }
+            ActiveField::ParamDesc(i) => {
+                if let Some(req) = self.active_request_mut() {
+                    Self::ensure_kv_row(&mut req.params, i);
+                    let d = req.params[i].description.get_or_insert_with(String::new);
+                    f(d);
+                    modified_req = true;
+                }
+            }
             ActiveField::HeaderKey(i) => {
                 if let Some(req) = self.active_request_mut() {
                     Self::ensure_kv_row(&mut req.headers, i);
@@ -2581,6 +2758,15 @@ impl WePostApp {
                     modified_req = true;
                 }
             }
+            ActiveField::HeaderDesc(i) => {
+                if let Some(req) = self.active_request_mut() {
+                    Self::ensure_kv_row(&mut req.headers, i);
+                    let d = req.headers[i].description.get_or_insert_with(String::new);
+                    f(d);
+                    modified_req = true;
+                }
+            }
+            ActiveField::KvBulk(_) => f(&mut self.kv_bulk_text),
             ActiveField::EnvVarVal(k) => {
                 if let Some(env) = self.active_env_mut() {
                     let val = env.vars.entry(k).or_default();
@@ -3251,6 +3437,7 @@ impl WePostApp {
                         | ActiveField::PreScript
                         | ActiveField::PostScript
                         | ActiveField::ToolboxInput
+                        | ActiveField::KvBulk(_)
                 ) {
                     self.insert_at_cursor("\n");
                     cx.notify();
@@ -5012,6 +5199,13 @@ impl WePostApp {
         } else {
             "req-params-scroll"
         };
+        let is_bulk = if is_header {
+            self.kv_bulk_headers
+        } else {
+            self.kv_bulk_params
+        };
+        let show_desc = self.data.show_kv_description;
+        let bulk_focused = self.active_field == ActiveField::KvBulk(is_header);
 
         // Always append one ghost row at the bottom if the last row is non-empty (or list is empty)
         let need_ghost = items
@@ -5021,218 +5215,454 @@ impl WePostApp {
         let row_count = items.len() + if need_ghost { 1 } else { 0 };
 
         div()
-            .id(scroll_id)
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .p(px(12.0))
+            .flex()
+            .flex_col()
             .child(
+                // Compact toolbar for Bulk Paste & Bulk Edit
                 div()
-                    .w_full()
-                    .rounded(px(8.0))
-                    .border_1()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .border_b_1()
                     .border_color(theme.border_hairline)
-                    .overflow_hidden()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .bg(theme.bg_subtle)
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_muted)
-                            .child(div().w(px(20.0)).flex_shrink_0())
-                            .child(div().flex_1().child(key_col_title))
-                            .child(div().flex_1().child("值"))
-                            .child(div().w(px(24.0)).flex_shrink_0()),
+                            .child(if is_bulk {
+                                if is_header {
+                                    "每行一条 Key: Value（// 开头表示禁用）"
+                                } else {
+                                    "每行一条 key=value 或 key: value（// 开头表示禁用）"
+                                }
+                            } else if is_header {
+                                "HTTP 请求头"
+                            } else {
+                                "Query 查询参数"
+                            }),
                     )
-                    .children((0..row_count).map(|idx| {
-                        let is_ghost = idx >= items.len();
-                        let (key_str, val_str, enabled) = if let Some(item) = items.get(idx) {
-                            (item.key.clone(), item.value.clone(), item.enabled)
-                        } else {
-                            (String::new(), String::new(), true)
-                        };
-                        let k_field = if is_header {
-                            ActiveField::HeaderKey(idx)
-                        } else {
-                            ActiveField::ParamKey(idx)
-                        };
-                        let v_field = if is_header {
-                            ActiveField::HeaderVal(idx)
-                        } else {
-                            ActiveField::ParamVal(idx)
-                        };
-                        let k_focus = self.active_field == k_field;
-                        let v_focus = self.active_field == v_field;
-                        let is_last = idx + 1 == row_count;
-
-                        let mut row = div()
-                            .h(px(32.0))
-                            .px(px(8.0))
+                    .child(
+                        div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .opacity(if enabled { 1.0 } else { 0.45 });
-                        if !is_last {
-                            row = row.border_b_1().border_color(theme.border_hairline);
-                        }
-
-                        row.child(if is_ghost {
-                            div().w(px(20.0)).flex_shrink_0().into_any_element()
-                        } else {
-                            div()
-                                .id(SharedString::from(format!("kv-chk-{}-{}", is_header, idx)))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .mx(px(2.0))
-                                .rounded(px(4.0))
-                                .flex_shrink_0()
-                                .border_1()
-                                .border_color(if enabled {
-                                    theme.accent
-                                } else {
-                                    theme.border_subtle
-                                })
-                                .bg(if enabled {
-                                    theme.accent
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .when(enabled, |d| {
-                                    d.child(icon_svg("icons/check.svg", px(11.0), theme.accent_fg))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(req) = this.active_request_mut() {
-                                            let list = if is_header {
-                                                &mut req.headers
-                                            } else {
-                                                &mut req.params
-                                            };
-                                            if let Some(r) = list.get_mut(idx) {
-                                                r.enabled = !r.enabled;
-                                                this.mark_active_dirty();
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
+                            .gap(px(5.0))
+                            .when(!is_bulk, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-kv-paste-{is_header}")))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
+                                        .child("批量粘贴")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.paste_kv_bulk_from_clipboard(is_header, cx);
+                                            }),
+                                        ),
                                 )
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("kv-k-{}-{}", is_header, idx)))
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(24.0))
-                                .px(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(if k_focus {
-                                    theme.bg_input
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .border_1()
-                                .border_color(if k_focus {
-                                    theme.border_focus
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .flex()
-                                .items_center()
-                                .cursor_text()
-                                .text_size(px(12.0))
-                                .font_family("Menlo")
-                                .text_color(if key_str.is_empty() && !k_focus {
-                                    theme.text_muted
-                                } else {
-                                    theme.text_primary
-                                })
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(if key_str.is_empty() && !k_focus {
-                                    if is_ghost {
-                                        if is_header {
-                                            "输入新请求头名...".to_string()
-                                        } else {
-                                            "输入新参数名...".to_string()
-                                        }
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-kv-bulk-{is_header}")))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(if is_bulk {
+                                        theme.accent
                                     } else {
-                                        "Key".to_string()
-                                    }
-                                } else {
-                                    format!("{}{}", key_str, if k_focus { "|" } else { "" })
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.active_field = k_field.clone();
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(
+                                        theme.bg_subtle
+                                    })
+                                    .hover(|s| {
+                                        if is_bulk {
+                                            s.bg(theme.accent_hover)
+                                        } else {
+                                            s.bg(theme.bg_hover)
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_bulk {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_bulk {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(if is_bulk { "完成编辑" } else { "批量编辑" })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_kv_bulk(is_header, cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(if is_bulk {
+                let caret_text = if bulk_focused {
+                    self.render_with_caret(&self.kv_bulk_text, true)
+                } else {
+                    self.kv_bulk_text.clone()
+                };
+                let bulk_lines: Vec<String> = caret_text.split('\n').map(str::to_string).collect();
+                div()
+                    .id(SharedString::from(format!("kv-bulk-ed-{is_header}")))
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .bg(theme.bg_surface)
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .cursor_text()
+                    .font_family("Menlo")
+                    .text_size(px(12.0))
+                    .line_height(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_active_field(ActiveField::KvBulk(is_header));
+                            cx.notify();
+                        }),
+                    )
+                    .when(self.kv_bulk_text.is_empty() && !bulk_focused, |d| {
+                        d.text_color(theme.text_muted).child(if is_header {
+                            "Authorization: Bearer xxx\nContent-Type: application/json"
+                        } else {
+                            "page=1\npageSize=20"
+                        })
+                    })
+                    .when(!self.kv_bulk_text.is_empty() || bulk_focused, |d| {
+                        d.children(bulk_lines.into_iter().enumerate().map(|(li, l)| {
                             div()
-                                .id(SharedString::from(format!("kv-v-{}-{}", is_header, idx)))
-                                .flex_1()
+                                .w_full()
                                 .min_w_0()
-                                .h(px(24.0))
-                                .px(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(if v_focus {
-                                    theme.bg_input
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .border_1()
-                                .border_color(if v_focus {
-                                    theme.border_focus
-                                } else {
-                                    gpui::transparent_black()
-                                })
                                 .flex()
-                                .items_center()
-                                .cursor_text()
-                                .text_size(px(12.0))
-                                .font_family("Menlo")
-                                .text_color(if val_str.is_empty() && !v_focus {
-                                    theme.text_muted
+                                .items_start()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w(px(24.0))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child(format!("{}", li + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(theme.text_primary)
+                                        .child(if l.is_empty() { " ".to_string() } else { l }),
+                                )
+                        }))
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id(scroll_id)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(12.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(div().w(px(20.0)).flex_shrink_0())
+                                    .child(div().flex_1().child(key_col_title))
+                                    .child(div().flex_1().child("值"))
+                                    .when(show_desc, |d| d.child(div().flex_1().child("备注")))
+                                    .child(div().w(px(24.0)).flex_shrink_0()),
+                            )
+                            .children((0..row_count).map(|idx| {
+                                let is_ghost = idx >= items.len();
+                                let (key_str, val_str, desc_str, enabled) =
+                                    if let Some(item) = items.get(idx) {
+                                        (
+                                            item.key.clone(),
+                                            item.value.clone(),
+                                            item.description.clone().unwrap_or_default(),
+                                            item.enabled,
+                                        )
+                                    } else {
+                                        (String::new(), String::new(), String::new(), true)
+                                    };
+                                let k_field = if is_header {
+                                    ActiveField::HeaderKey(idx)
                                 } else {
-                                    theme.text_primary
-                                })
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(if val_str.is_empty() && !v_focus {
-                                    "Value".to_string()
+                                    ActiveField::ParamKey(idx)
+                                };
+                                let v_field = if is_header {
+                                    ActiveField::HeaderVal(idx)
                                 } else {
-                                    format!("{}{}", val_str, if v_focus { "|" } else { "" })
+                                    ActiveField::ParamVal(idx)
+                                };
+                                let d_field = if is_header {
+                                    ActiveField::HeaderDesc(idx)
+                                } else {
+                                    ActiveField::ParamDesc(idx)
+                                };
+                                let k_focus = self.active_field == k_field;
+                                let v_focus = self.active_field == v_field;
+                                let d_focus = self.active_field == d_field;
+                                let is_last = idx + 1 == row_count;
+
+                                let mut row = div()
+                                    .h(px(32.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .opacity(if enabled { 1.0 } else { 0.45 });
+                                if !is_last {
+                                    row = row.border_b_1().border_color(theme.border_hairline);
+                                }
+
+                                row.child(if is_ghost {
+                                    div().w(px(20.0)).flex_shrink_0().into_any_element()
+                                } else {
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "kv-chk-{}-{}",
+                                            is_header, idx
+                                        )))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .mx(px(2.0))
+                                        .rounded(px(4.0))
+                                        .flex_shrink_0()
+                                        .border_1()
+                                        .border_color(if enabled {
+                                            theme.accent
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .bg(if enabled {
+                                            theme.accent
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(enabled, |d| {
+                                            d.child(icon_svg(
+                                                "icons/check.svg",
+                                                px(11.0),
+                                                theme.accent_fg,
+                                            ))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(req) = this.active_request_mut() {
+                                                    let list = if is_header {
+                                                        &mut req.headers
+                                                    } else {
+                                                        &mut req.params
+                                                    };
+                                                    if let Some(r) = list.get_mut(idx) {
+                                                        r.enabled = !r.enabled;
+                                                        this.mark_active_dirty();
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .into_any_element()
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.active_field = v_field.clone();
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(if is_ghost {
-                            div().w(px(22.0)).flex_shrink_0().into_any_element()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "kv-k-{}-{}",
+                                            is_header, idx
+                                        )))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(if k_focus {
+                                            theme.bg_input
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .border_1()
+                                        .border_color(if k_focus {
+                                            theme.border_focus
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .cursor_text()
+                                        .text_size(px(12.0))
+                                        .font_family("Menlo")
+                                        .text_color(if key_str.is_empty() && !k_focus {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(if key_str.is_empty() && !k_focus {
+                                            if is_ghost {
+                                                if is_header {
+                                                    "输入新请求头名...".to_string()
+                                                } else {
+                                                    "输入新参数名...".to_string()
+                                                }
+                                            } else {
+                                                "Key".to_string()
+                                            }
+                                        } else {
+                                            self.render_with_caret(&key_str, k_focus)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_active_field(k_field.clone());
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "kv-v-{}-{}",
+                                            is_header, idx
+                                        )))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(if v_focus {
+                                            theme.bg_input
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .border_1()
+                                        .border_color(if v_focus {
+                                            theme.border_focus
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .cursor_text()
+                                        .text_size(px(12.0))
+                                        .font_family("Menlo")
+                                        .text_color(if val_str.is_empty() && !v_focus {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(if val_str.is_empty() && !v_focus {
+                                            "Value".to_string()
+                                        } else {
+                                            self.render_with_caret(&val_str, v_focus)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_active_field(v_field.clone());
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .when(show_desc, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "kv-d-{}-{}",
+                                                is_header, idx
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(24.0))
+                                            .px(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(if d_focus {
+                                                theme.bg_input
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .border_1()
+                                            .border_color(if d_focus {
+                                                theme.border_focus
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_secondary)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(self.render_with_caret(&desc_str, d_focus))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_active_field(d_field.clone());
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                })
+                                .child(if is_ghost {
+                                    div().w(px(22.0)).flex_shrink_0().into_any_element()
                         } else {
                             div()
                                 .id(SharedString::from(format!("kv-del-{}-{}", is_header, idx)))
@@ -5267,8 +5697,9 @@ impl WePostApp {
                                 )
                                 .into_any_element()
                         })
-                    })),
-            )
+                    })))
+                    .into_any_element()
+            })
     }
 
     fn render_auth_panel(&self, theme: &AppTheme, req: &TreeNode, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6629,29 +7060,29 @@ impl WePostApp {
                             )
                             .into_any_element()
                     } else {
+                        let code_fs = self.data.code_font_size.clamp(9.0, 28.0);
+                        let code_lh = (code_fs * 1.58).round();
+                        let gutter_w = (code_fs * 2.5).max(30.0);
                         div()
                             .id("req-body-editor")
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .m(px(12.0))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(theme.bg_input)
-                            .border_1()
-                            .border_color(if body_focused {
-                                theme.border_focus
-                            } else {
-                                theme.border_subtle
-                            })
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .bg(theme.bg_surface)
                             .overflow_y_scroll()
                             .overflow_x_hidden()
                             .cursor_text()
                             .font_family("Menlo")
-                            .text_size(px(12.0))
-                            .line_height(px(19.0))
+                            .text_size(px(code_fs))
+                            .line_height(px(code_lh))
                             .flex()
                             .flex_col()
+                            .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.handle_pinch_zoom(ev, cx);
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -6661,12 +7092,36 @@ impl WePostApp {
                                 }),
                             )
                             .when(body_text.is_empty(), |d| {
-                                d.text_color(theme.text_muted)
-                                    .child("点击此处输入或粘贴 JSON / XML 请求体...")
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w(px(gutter_w))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_size(px((code_fs - 1.0).max(9.0)))
+                                                .text_color(theme.text_muted)
+                                                .child("1"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(theme.text_muted)
+                                                .child(if body_focused {
+                                                    "| 点击此处输入或粘贴 JSON / XML 请求体..."
+                                                } else {
+                                                    "点击此处输入或粘贴 JSON / XML 请求体..."
+                                                }),
+                                        ),
+                                )
                             })
                             .when(!body_text.is_empty(), |d| {
                                 let lines: Vec<String> =
-                                    body_text.lines().map(str::to_string).collect();
+                                    body_text.split('\n').map(str::to_string).collect();
                                 let last_idx = lines.len().saturating_sub(1);
                                 d.children(lines.into_iter().enumerate().map(|(i, line)| {
                                     let display_line = if body_focused && i == last_idx {
@@ -6674,15 +7129,34 @@ impl WePostApp {
                                     } else {
                                         line
                                     };
-                                    render_highlighted_line_with_cursor(
-                                        &display_line,
-                                        lang,
-                                        theme,
-                                        "",
-                                        None,
-                                        None,
-                                        true,
-                                    )
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w(px(gutter_w))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_size(px((code_fs - 1.0).max(9.0)))
+                                                .text_color(theme.text_muted)
+                                                .child(format!("{}", i + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(render_highlighted_line_with_cursor(
+                                                    &display_line,
+                                                    lang,
+                                                    theme,
+                                                    "",
+                                                    None,
+                                                    None,
+                                                    true,
+                                                )),
+                                        )
                                 }))
                             })
                             .into_any_element()
@@ -7033,35 +7507,29 @@ impl WePostApp {
                 .into_any_element(),
         };
 
-        let mut tabs: Vec<(ReqTab, String, bool)> = Vec::new();
+        let mut tabs: Vec<(ReqTab, &'static str, Option<String>, bool)> = Vec::new();
         tabs.push((
             ReqTab::Params,
-            if active_params > 0 {
-                format!("参数 ({active_params})")
-            } else {
-                "参数".to_string()
-            },
+            "参数",
+            (active_params > 0).then(|| active_params.to_string()),
             false,
         ));
         if is_plugin {
-            tabs.push((ReqTab::Plugin, "插件参数".to_string(), false));
+            tabs.push((ReqTab::Plugin, "插件参数", None, false));
         } else {
-            tabs.push((ReqTab::Body, "请求体".to_string(), false));
+            tabs.push((ReqTab::Body, "请求体", None, false));
         }
         tabs.push((
             ReqTab::Headers,
-            if active_headers > 0 {
-                format!("请求头 ({active_headers})")
-            } else {
-                "请求头".to_string()
-            },
+            "请求头",
+            (active_headers > 0).then(|| active_headers.to_string()),
             false,
         ));
-        tabs.push((ReqTab::Auth, "认证".to_string(), has_auth));
-        tabs.push((ReqTab::Scripts, "脚本".to_string(), has_scripts));
-        tabs.push((ReqTab::Docs, "文档".to_string(), has_docs));
+        tabs.push((ReqTab::Auth, "认证", None, has_auth));
+        tabs.push((ReqTab::Scripts, "脚本", None, has_scripts));
+        tabs.push((ReqTab::Docs, "文档", None, has_docs));
         let has_example = req.saved_example.is_some() || !req.response_notes.is_empty();
-        tabs.push((ReqTab::Example, "响应示例".to_string(), has_example));
+        tabs.push((ReqTab::Example, "响应示例", None, has_example));
 
         let mut pane = div()
             .flex_1()
@@ -7094,7 +7562,7 @@ impl WePostApp {
                         .flex()
                         .items_center()
                         .gap(px(14.0))
-                        .children(tabs.into_iter().map(|(tab, label, show_dot)| {
+                        .children(tabs.into_iter().map(|(tab, label, badge, show_dot)| {
                             let active = self.req_tab == tab;
                             div()
                                 .id(SharedString::from(format!("req-tab-{tab:?}")))
@@ -7122,6 +7590,27 @@ impl WePostApp {
                                 })
                                 .whitespace_nowrap()
                                 .child(label)
+                                .when_some(badge, |d, b| {
+                                    d.child(
+                                        div()
+                                            .h(px(16.0))
+                                            .min_w(px(16.0))
+                                            .px(px(5.0))
+                                            .rounded_full()
+                                            .bg(theme.bg_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(b),
+                                    )
+                                })
                                 .when(show_dot, |d| {
                                     d.child(
                                         div()
@@ -7232,48 +7721,49 @@ impl WePostApp {
                             .gap(px(13.0))
                             .children(
                                 [
-                                    (RespTab::Body, "响应体".to_string()),
+                                    (RespTab::Body, "响应体", None),
                                     (
                                         RespTab::Headers,
-                                        if resp_hdr_count > 0 {
-                                            format!("响应头 ({resp_hdr_count})")
-                                        } else {
-                                            "响应头".to_string()
-                                        },
+                                        "响应头",
+                                        (resp_hdr_count > 0).then(|| resp_hdr_count.to_string()),
                                     ),
-                                    (RespTab::Timeline, "时间线".to_string()),
-                                    (
-                                        RespTab::Scripts,
-                                        {
-                                            let sr = self
-                                                .active_req_id
-                                                .as_ref()
-                                                .and_then(|id| self.script_results.get(id));
-                                            match sr {
-                                                Some(r) if !r.assertions.is_empty() => {
-                                                    let ok_n = r
-                                                        .assertions
-                                                        .iter()
-                                                        .filter(|a| a.passed)
-                                                        .count();
-                                                    format!("断言 ({ok_n}/{})", r.assertions.len())
-                                                }
-                                                Some(r) if !r.logs.is_empty() => {
-                                                    format!("控制台 ({})", r.logs.len())
-                                                }
-                                                _ => "断言".to_string(),
+                                    (RespTab::Timeline, "时间线", None),
+                                    {
+                                        let sr = self
+                                            .active_req_id
+                                            .as_ref()
+                                            .and_then(|id| self.script_results.get(id));
+                                        match sr {
+                                            Some(r) if !r.assertions.is_empty() => {
+                                                let ok_n = r
+                                                    .assertions
+                                                    .iter()
+                                                    .filter(|a| a.passed)
+                                                    .count();
+                                                (
+                                                    RespTab::Scripts,
+                                                    "断言",
+                                                    Some(format!("{ok_n}/{}", r.assertions.len())),
+                                                )
                                             }
-                                        },
-                                    ),
+                                            Some(r) if !r.logs.is_empty() => (
+                                                RespTab::Scripts,
+                                                "控制台",
+                                                Some(r.logs.len().to_string()),
+                                            ),
+                                            _ => (RespTab::Scripts, "断言", None),
+                                        }
+                                    },
                                 ]
                                 .into_iter()
-                                .map(|(tab, label)| {
+                                .map(|(tab, label, badge)| {
                                     let active = self.resp_tab == tab;
                                     div()
                                         .id(SharedString::from(format!("resp-tab-{tab:?}")))
                                         .h_full()
                                         .flex()
                                         .items_center()
+                                        .gap(px(5.0))
                                         .cursor_pointer()
                                         .text_size(px(12.0))
                                         .font_weight(if active {
@@ -7294,6 +7784,27 @@ impl WePostApp {
                                         })
                                         .whitespace_nowrap()
                                         .child(label)
+                                        .when_some(badge, |d, b| {
+                                            d.child(
+                                                div()
+                                                    .h(px(16.0))
+                                                    .min_w(px(16.0))
+                                                    .px(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(theme.bg_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if active {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(b),
+                                            )
+                                        })
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -11437,6 +11948,73 @@ impl WePostApp {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.data.language = l_s.clone();
+                                                    this.persist();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child("参数 / 请求头显示「备注」列"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child("默认隐藏以保持表格简洁，开启后可为每条参数和请求头填写说明"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .p(px(2.5))
+                                .rounded(px(8.0))
+                                .bg(theme.bg_subtle)
+                                .children([(false, "隐藏"), (true, "显示")].into_iter().map(
+                                    |(val, lbl)| {
+                                        let sel = self.data.show_kv_description == val;
+                                        div()
+                                            .id(SharedString::from(format!("kv-desc-{val}")))
+                                            .h(px(24.0))
+                                            .px(px(9.0))
+                                            .rounded(px(6.0))
+                                            .bg(if sel {
+                                                theme.bg_surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(if sel {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(lbl)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.data.show_kv_description = val;
                                                     this.persist();
                                                     cx.notify();
                                                 }),
