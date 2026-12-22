@@ -6376,6 +6376,7 @@ impl WePostApp {
                         div()
                             .id("req-body-editor")
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .m(px(12.0))
                             .p(px(10.0))
@@ -6388,6 +6389,7 @@ impl WePostApp {
                                 theme.border_subtle
                             })
                             .overflow_y_scroll()
+                            .overflow_x_hidden()
                             .cursor_text()
                             .font_family("Menlo")
                             .text_size(px(12.0))
@@ -6398,7 +6400,7 @@ impl WePostApp {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.active_field = ActiveField::Body;
+                                    this.set_active_field(ActiveField::Body);
                                     cx.notify();
                                 }),
                             )
@@ -6416,7 +6418,15 @@ impl WePostApp {
                                     } else {
                                         line
                                     };
-                                    render_highlighted_line(&display_line, lang, theme, "")
+                                    render_highlighted_line_with_cursor(
+                                        &display_line,
+                                        lang,
+                                        theme,
+                                        "",
+                                        None,
+                                        None,
+                                        true,
+                                    )
                                 }))
                             })
                             .into_any_element()
@@ -6528,6 +6538,7 @@ impl WePostApp {
                         div()
                             .id("req-docs-editor")
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .m(px(12.0))
                             .p(px(10.0))
@@ -6540,6 +6551,7 @@ impl WePostApp {
                                 theme.border_subtle
                             })
                             .overflow_y_scroll()
+                            .overflow_x_hidden()
                             .cursor_text()
                             .text_size(px(12.0))
                             .font_family("Menlo")
@@ -6558,7 +6570,7 @@ impl WePostApp {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.active_field = ActiveField::Docs;
+                                    this.set_active_field(ActiveField::Docs);
                                     cx.notify();
                                 }),
                             )
@@ -6567,9 +6579,12 @@ impl WePostApp {
                         div()
                             .id("req-docs-preview")
                             .flex_1()
+                            .w_full()
+                            .min_w_0()
                             .min_h_0()
                             .p(px(16.0))
                             .overflow_y_scroll()
+                            .overflow_x_hidden()
                             .child(if docs_text.trim().is_empty() {
                                 div()
                                     .text_size(px(12.0))
@@ -7092,7 +7107,7 @@ impl WePostApp {
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.active_field = ActiveField::RespSearch;
+                                                    this.set_active_field(ActiveField::RespSearch);
                                                     cx.notify();
                                                 }),
                                             )
@@ -12642,6 +12657,7 @@ impl WePostApp {
                                     .id("settings-right-scroll")
                                     .flex_1()
                                     .min_w_0()
+                                    .min_h_0()
                                     .p(px(18.0))
                                     .overflow_y_scroll()
                                     .child(right_content),
