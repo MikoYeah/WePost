@@ -97,9 +97,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Auto-migrates plugins from WePost v0.1 or Vela if the GPUI plugins directory has none yet.
+/// Auto-migrates plugins from WePost v0.1 or Vela once on first run.
+/// Never re-imports after the user explicitly uninstalls a plugin.
 pub fn sync_legacy_plugins_if_needed() -> usize {
     let dst = plugins_root_dir();
+    let marker = dst.join(".legacy_synced");
+    if marker.exists() {
+        return 0;
+    }
     let has_any = fs::read_dir(&dst)
         .ok()
         .map(|rd| {
@@ -108,6 +113,7 @@ pub fn sync_legacy_plugins_if_needed() -> usize {
         })
         .unwrap_or(false);
     if has_any {
+        let _ = fs::write(&marker, "1");
         return 0;
     }
 
@@ -144,6 +150,7 @@ pub fn sync_legacy_plugins_if_needed() -> usize {
             break;
         }
     }
+    let _ = fs::write(&marker, "1");
     migrated
 }
 
@@ -219,6 +226,7 @@ pub fn toggle_plugin_enabled(plugin_id: &str, enabled: bool) -> Result<(), Strin
 
 pub fn uninstall_plugin(plugin_id: &str, plugin_dir: &Path) -> Result<(), String> {
     let root = plugins_root_dir();
+    let _ = fs::write(root.join(".legacy_synced"), "1");
     if plugin_dir.exists() {
         std::fs::remove_dir_all(plugin_dir)
             .map_err(|e| format!("删除插件目录失败: {e}"))?;
