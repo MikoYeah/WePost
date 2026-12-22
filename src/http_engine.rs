@@ -218,8 +218,14 @@ pub async fn execute_request_with_options(
     let vars = env.map(|e| e.vars).unwrap_or_default();
     let url_with_params = build_final_url(&node, &vars)?;
 
-    let method = Method::from_bytes(node.method_str().to_uppercase().as_bytes())
-        .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
+    let raw_method = node.method_str().to_uppercase();
+    let is_gql = raw_method == "GQL";
+    let method = if is_gql {
+        Method::POST
+    } else {
+        Method::from_bytes(raw_method.as_bytes())
+            .map_err(|e| format!("无效 HTTP 方法: {e}"))?
+    };
 
     let mut client_builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(!verify_ssl)
@@ -331,7 +337,24 @@ pub async fn execute_request_with_options(
     let body_type = node.body_type_str();
     let mut request_body_bytes = 0usize;
     let mut request_body_preview: Option<String> = None;
-    if body_type != "none" {
+    if is_gql {
+        let query = resolve_template(node.body_str(), &vars);
+        let vars_raw = node
+            .plugin_payload
+            .as_ref()
+            .and_then(|m| m.get("graphql_variables"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("{}");
+        let vars_resolved = resolve_template(vars_raw, &vars);
+        let payload = crate::realtime::build_graphql_payload(&query, &vars_resolved);
+        if !has_ct {
+            sent_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            req_builder = req_builder.header("Content-Type", "application/json");
+        }
+        request_body_bytes = payload.len();
+        request_body_preview = Some(payload.chars().take(4096).collect());
+        req_builder = req_builder.body(payload);
+    } else if body_type != "none" {
         if body_type == "urlencoded" {
             let encoded: Vec<String> = node
                 .form_params

@@ -382,6 +382,8 @@ pub fn method_short_label(method: &str) -> &'static str {
         "PUT" => "PUT",
         "DELETE" => "DEL",
         "PATCH" => "PAT",
+        "GQL" => "GQL",
+        "SSE" => "SSE",
         "GRPC" => "GRPC",
         "WS" => "WS",
         "PLUGIN" => "JRPC",
@@ -396,8 +398,9 @@ pub fn method_color(theme: &AppTheme, method: &str) -> Hsla {
         "PUT" => theme.badge_put,
         "DELETE" => theme.badge_delete,
         "PATCH" => theme.badge_patch,
+        "GQL" => theme.badge_patch,
         "PLUGIN" => theme.badge_plugin,
-        "GRPC" | "WS" => theme.badge_grpc,
+        "GRPC" | "WS" | "SSE" => theme.badge_grpc,
         _ => theme.text_secondary,
     }
 }
