@@ -819,10 +819,20 @@ impl WePostApp {
             .when(!before.is_empty(), |d| d.child(before))
             .child(
                 div()
-                    .w(px(1.5))
-                    .h(px(14.0))
+                    .relative()
+                    .w(px(0.0))
+                    .h(px(15.0))
                     .flex_shrink_0()
-                    .bg(gpui::rgba(0x6366f1ff)),
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-0.75))
+                            .top(px(0.0))
+                            .w(px(1.5))
+                            .h(px(15.0))
+                            .rounded(px(1.0))
+                            .bg(gpui::rgba(0x6366f1ff)),
+                    ),
             )
             .when(!after.is_empty(), |d| d.child(after))
             .into_any_element()
@@ -5970,17 +5980,7 @@ impl WePostApp {
                             } else {
                                 theme.border_subtle
                             })
-                            .shadow(if url_focused {
-                                vec![BoxShadow {
-                                    color: theme.accent_ring,
-                                    offset: point(px(0.0), px(0.0)),
-                                    blur_radius: px(0.0),
-                                    spread_radius: px(3.0),
-                                    inset: false,
-                                }]
-                            } else {
-                                shadow_sm(theme)
-                            })
+                            .shadow(shadow_sm(theme))
                             .flex()
                             .items_center()
                             .overflow_hidden()
