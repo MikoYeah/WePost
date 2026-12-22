@@ -401,3 +401,178 @@ pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
         .children(blocks)
         .into_any_element()
 }
+
+/// Render a single Markdown line as a rich WYSIWYG block (Typora Live Preview mode).
+pub fn render_markdown_single_line(raw: &str, theme: &AppTheme) -> AnyElement {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return div().h(px(18.0)).w_full().into_any_element();
+    }
+    if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        return div()
+            .w_full()
+            .py(px(7.0))
+            .child(div().h(px(1.0)).w_full().bg(theme.border_hairline))
+            .into_any_element();
+    }
+    if trimmed.starts_with("```") {
+        let lang = trimmed.trim_start_matches('`').trim();
+        return div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .bg(theme.bg_subtle)
+            .font_family("Menlo")
+            .text_size(px(10.5))
+            .text_color(theme.text_muted)
+            .child(if lang.is_empty() {
+                "```".to_string()
+            } else {
+                format!("```{lang}")
+            })
+            .into_any_element();
+    }
+    if let Some(rest) = trimmed.strip_prefix("### ") {
+        return div()
+            .w_full()
+            .min_w_0()
+            .pt(px(6.0))
+            .pb(px(1.0))
+            .text_size(px(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(soft_break_long_code(rest.trim()))
+            .into_any_element();
+    }
+    if let Some(rest) = trimmed.strip_prefix("## ") {
+        return div()
+            .w_full()
+            .min_w_0()
+            .pt(px(8.0))
+            .pb(px(3.0))
+            .border_b_1()
+            .border_color(theme.border_hairline)
+            .text_size(px(14.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(soft_break_long_code(rest.trim()))
+            .into_any_element();
+    }
+    if let Some(rest) = trimmed.strip_prefix("# ") {
+        return div()
+            .w_full()
+            .min_w_0()
+            .pt(px(4.0))
+            .pb(px(4.0))
+            .border_b_1()
+            .border_color(theme.border_hairline)
+            .text_size(px(16.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.text_primary)
+            .child(soft_break_long_code(rest.trim()))
+            .into_any_element();
+    }
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        return div()
+            .w_full()
+            .min_w_0()
+            .pl(px(10.0))
+            .pr(px(8.0))
+            .py(px(3.0))
+            .border_l_2()
+            .border_color(theme.accent)
+            .bg(theme.bg_subtle)
+            .rounded_r(px(4.0))
+            .child(render_inline_row(rest.trim(), theme, 12.0))
+            .into_any_element();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        return div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .pl(px(4.0))
+            .child(
+                div()
+                    .mt(px(8.0))
+                    .w(px(4.5))
+                    .h(px(4.5))
+                    .rounded_full()
+                    .bg(theme.text_muted)
+                    .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(render_inline_row(rest, theme, 12.5)),
+            )
+            .into_any_element();
+    }
+    if trimmed.starts_with('|') && trimmed.ends_with('|') {
+        if is_table_separator(trimmed) {
+            return div()
+                .w_full()
+                .h(px(1.0))
+                .bg(theme.border_hairline)
+                .into_any_element();
+        }
+        let cells = split_table_cells(trimmed);
+        return div()
+            .w_full()
+            .min_w_0()
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(theme.bg_subtle)
+            .border_b_1()
+            .border_color(theme.border_hairline)
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .children(cells.into_iter().map(|c| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(render_inline_row(&c, theme, 11.5))
+            }))
+            .into_any_element();
+    }
+
+    render_inline_row(trimmed, theme, 12.5)
+}
+
+/// Render a single raw Markdown line with lightweight syntax coloring for Source Mode.
+pub fn render_markdown_source_line(line: &str, theme: &AppTheme) -> AnyElement {
+    let trimmed = line.trim_start();
+    let color = if trimmed.starts_with('#') {
+        theme.accent
+    } else if trimmed.starts_with("```") || trimmed.starts_with("---") {
+        theme.text_muted
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("> ") {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
+    let weight = if trimmed.starts_with('#') {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .font_weight(weight)
+        .text_color(color)
+        .child(if line.is_empty() {
+            " ".to_string()
+        } else {
+            soft_break_long_code(line)
+        })
+        .into_any_element()
+}

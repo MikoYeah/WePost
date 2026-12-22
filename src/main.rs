@@ -44,7 +44,7 @@ use icons::{icon_svg, WePostAssets};
 use ime::{char_idx_to_utf16, utf16_to_utf8_offset, utf8_byte_to_char_idx, ImeBridge};
 use importers::import_postman_or_openapi;
 use json_tree::{flatten_json_tree, JsonNodeKind};
-use markdown::render_markdown;
+use markdown::{render_markdown_single_line, render_markdown_source_line};
 use mcp_server::run_mcp_http_server;
 use mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
 use model::{
@@ -154,6 +154,7 @@ enum ActiveField {
     Url,
     Body,
     Docs,
+    DocsLine(usize),
     PluginService,
     PluginMethod,
     PluginParams,
@@ -1210,6 +1211,121 @@ impl WePostApp {
         .detach();
     }
 
+    fn docs_lines(&self) -> Vec<String> {
+        let raw = self
+            .active_request()
+            .and_then(|r| r.docs.as_deref())
+            .unwrap_or("");
+        if raw.is_empty() {
+            vec![String::new()]
+        } else {
+            raw.split('\n').map(str::to_string).collect()
+        }
+    }
+
+    fn set_docs_lines(&mut self, lines: Vec<String>) {
+        if let Some(req) = self.active_request_mut() {
+            req.docs = Some(lines.join("\n"));
+        }
+        self.mark_active_dirty();
+    }
+
+    fn docs_apply_format(&mut self, kind: &str, cx: &mut Context<Self>) {
+        if self.docs_editing {
+            // Source mode: insert snippet at cursor
+            let snippet = match kind {
+                "h1" => "\n# 标题\n",
+                "h2" => "\n## 二级标题\n",
+                "h3" => "\n### 三级标题\n",
+                "bold" => "**粗体**",
+                "code" => "`code`",
+                "list" => "\n- 列表项",
+                "quote" => "\n> 引用说明",
+                "codeblock" => "\n```json\n{\n  \n}\n```\n",
+                "table" => "\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| id | string | 唯一标识 |\n",
+                _ => "",
+            };
+            if self.active_field != ActiveField::Docs {
+                self.set_active_field(ActiveField::Docs);
+            }
+            self.insert_at_cursor(snippet);
+            cx.notify();
+            return;
+        }
+
+        // Typora live mode: apply to focused line (or append new line)
+        let mut lines = self.docs_lines();
+        let idx = match self.active_field {
+            ActiveField::DocsLine(i) if i < lines.len() => i,
+            _ => {
+                if lines.len() == 1 && lines[0].is_empty() {
+                    0
+                } else {
+                    lines.push(String::new());
+                    lines.len() - 1
+                }
+            }
+        };
+        let cur = lines[idx].clone();
+        let stripped = cur
+            .trim_start_matches('#')
+            .trim_start_matches(' ')
+            .to_string();
+        match kind {
+            "h1" => lines[idx] = format!("# {stripped}"),
+            "h2" => lines[idx] = format!("## {stripped}"),
+            "h3" => lines[idx] = format!("### {stripped}"),
+            "bold" => lines[idx] = format!("{cur}**粗体**"),
+            "code" => lines[idx] = format!("{cur}`code`"),
+            "list" => {
+                if cur.trim_start().starts_with("- ") {
+                    lines[idx] = cur.trim_start().trim_start_matches("- ").to_string();
+                } else {
+                    lines[idx] = format!("- {cur}");
+                }
+            }
+            "quote" => {
+                if cur.trim_start().starts_with("> ") {
+                    lines[idx] = cur.trim_start().trim_start_matches("> ").to_string();
+                } else {
+                    lines[idx] = format!("> {cur}");
+                }
+            }
+            "codeblock" => {
+                let insert_at = if cur.is_empty() { idx } else { idx + 1 };
+                if cur.is_empty() {
+                    lines[idx] = "```json".to_string();
+                } else {
+                    lines.insert(insert_at, "```json".to_string());
+                }
+                lines.insert(insert_at + 1, "{}".to_string());
+                lines.insert(insert_at + 2, "```".to_string());
+                self.set_docs_lines(lines);
+                self.set_active_field(ActiveField::DocsLine(insert_at + 1));
+                cx.notify();
+                return;
+            }
+            "table" => {
+                let insert_at = if cur.is_empty() { idx } else { idx + 1 };
+                if cur.is_empty() {
+                    lines[idx] = "| 字段 | 类型 | 说明 |".to_string();
+                } else {
+                    lines.insert(insert_at, "| 字段 | 类型 | 说明 |".to_string());
+                }
+                lines.insert(insert_at + 1, "| --- | --- | --- |".to_string());
+                lines.insert(insert_at + 2, "| id | string | 唯一标识 |".to_string());
+                self.set_docs_lines(lines);
+                self.set_active_field(ActiveField::DocsLine(insert_at + 2));
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        self.set_docs_lines(lines);
+        self.set_active_field(ActiveField::DocsLine(idx));
+        cx.notify();
+    }
+
     fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
         let Some(req_id) = self.active_req_id.clone() else {
             return;
@@ -2178,6 +2294,10 @@ impl WePostApp {
             ActiveField::Docs => self
                 .active_request()
                 .map(|r| r.docs.clone().unwrap_or_default()),
+            ActiveField::DocsLine(idx) => {
+                let lines = self.docs_lines();
+                Some(lines.get(*idx).cloned().unwrap_or_default())
+            }
             ActiveField::AuthToken => self
                 .active_request()
                 .and_then(|r| r.auth.as_ref())
@@ -2330,6 +2450,17 @@ impl WePostApp {
                 if let Some(req) = self.active_request_mut() {
                     let s = req.docs.get_or_insert_with(String::new);
                     f(s);
+                    modified_req = true;
+                }
+            }
+            ActiveField::DocsLine(idx) => {
+                let mut lines = self.docs_lines();
+                if idx >= lines.len() {
+                    lines.resize(idx + 1, String::new());
+                }
+                f(&mut lines[idx]);
+                if let Some(req) = self.active_request_mut() {
+                    req.docs = Some(lines.join("\n"));
                     modified_req = true;
                 }
             }
@@ -2901,12 +3032,35 @@ impl WePostApp {
                 if self.cmd_palette_open {
                     self.cmd_selected_idx = self.cmd_selected_idx.saturating_sub(1);
                     cx.notify();
+                } else if let ActiveField::DocsLine(idx) = self.active_field {
+                    if idx > 0 {
+                        let col = self.cursor_pos;
+                        let target_len = self
+                            .docs_lines()
+                            .get(idx - 1)
+                            .map(|l| l.chars().count())
+                            .unwrap_or(0);
+                        self.active_field = ActiveField::DocsLine(idx - 1);
+                        self.cursor_pos = col.min(target_len);
+                        self.marked_range = None;
+                        cx.notify();
+                    }
                 }
             }
             "down" => {
                 if self.cmd_palette_open {
                     self.cmd_selected_idx = (self.cmd_selected_idx + 1).min(11);
                     cx.notify();
+                } else if let ActiveField::DocsLine(idx) = self.active_field {
+                    let lines = self.docs_lines();
+                    if idx + 1 < lines.len() {
+                        let col = self.cursor_pos;
+                        let target_len = lines[idx + 1].chars().count();
+                        self.active_field = ActiveField::DocsLine(idx + 1);
+                        self.cursor_pos = col.min(target_len);
+                        self.marked_range = None;
+                        cx.notify();
+                    }
                 }
             }
             "left" => {
@@ -2933,6 +3087,22 @@ impl WePostApp {
                 cx.notify();
             }
             "backspace" => {
+                if let ActiveField::DocsLine(idx) = self.active_field {
+                    if self.cursor_pos == 0 && idx > 0 {
+                        let mut lines = self.docs_lines();
+                        if idx < lines.len() {
+                            let cur = lines.remove(idx);
+                            let prev_len = lines[idx - 1].chars().count();
+                            lines[idx - 1].push_str(&cur);
+                            self.set_docs_lines(lines);
+                            self.active_field = ActiveField::DocsLine(idx - 1);
+                            self.cursor_pos = prev_len;
+                            self.marked_range = None;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
                 self.backspace_at_cursor();
                 cx.notify();
             }
@@ -2944,6 +3114,7 @@ impl WePostApp {
                 match self.active_field.clone() {
                     ActiveField::Body
                     | ActiveField::Docs
+                    | ActiveField::DocsLine(_)
                     | ActiveField::PluginParams
                     | ActiveField::PreScript
                     | ActiveField::PostScript => {
@@ -2987,6 +3158,34 @@ impl WePostApp {
                     self.show_toast("已重命名接口", cx);
                 } else if matches!(self.active_field, ActiveField::NewEnvKey | ActiveField::NewEnvVal) {
                     self.commit_new_env_var(cx);
+                } else if let ActiveField::DocsLine(idx) = self.active_field {
+                    let mut lines = self.docs_lines();
+                    if idx >= lines.len() {
+                        lines.resize(idx + 1, String::new());
+                    }
+                    let cur = lines[idx].clone();
+                    let chars: Vec<char> = cur.chars().collect();
+                    let split_at = self.cursor_pos.min(chars.len());
+                    let left: String = chars[..split_at].iter().collect();
+                    let right: String = chars[split_at..].iter().collect();
+                    let next_prefix = if left.trim_start().starts_with("- ")
+                        && left.trim() != "-"
+                    {
+                        "- "
+                    } else if left.trim_start().starts_with("* ") && left.trim() != "*" {
+                        "* "
+                    } else {
+                        ""
+                    };
+                    lines[idx] = left;
+                    let new_line = format!("{next_prefix}{right}");
+                    let new_col = next_prefix.chars().count();
+                    lines.insert(idx + 1, new_line);
+                    self.set_docs_lines(lines);
+                    self.active_field = ActiveField::DocsLine(idx + 1);
+                    self.cursor_pos = new_col;
+                    self.marked_range = None;
+                    cx.notify();
                 } else if matches!(
                     self.active_field,
                     ActiveField::Body
@@ -6444,90 +6643,148 @@ impl WePostApp {
                     .child(
                         div()
                             .h(px(34.0))
-                            .px(px(12.0))
+                            .px(px(10.0))
                             .flex_shrink_0()
                             .border_b_1()
                             .border_color(theme.border_hairline)
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.0))
                             .child(
+                                // Rich Markdown formatting toolbar
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(2.0))
+                                    .overflow_x_hidden()
+                                    .children(
+                                        [
+                                            ("h1", "H1"),
+                                            ("h2", "H2"),
+                                            ("h3", "H3"),
+                                            ("bold", "B"),
+                                            ("code", "</>"),
+                                            ("list", "列表"),
+                                            ("quote", "引用"),
+                                            ("codeblock", "代码块"),
+                                            ("table", "表格"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(cmd, lbl)| {
+                                            div()
+                                                .id(SharedString::from(format!("md-fmt-{cmd}")))
+                                                .h(px(22.0))
+                                                .px(px(5.5))
+                                                .rounded(px(4.5))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .font_weight(if cmd == "bold" || cmd.starts_with('h') {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(theme.text_secondary)
+                                                .whitespace_nowrap()
+                                                .child(lbl)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.docs_apply_format(cmd, cx);
+                                                    }),
+                                                )
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                // Mode switch: Typora Live WYSIWYG vs Source Mode
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_subtle)
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .id("btn-docs-preview")
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded(px(5.0))
+                                            .id("btn-docs-live")
+                                            .h(px(20.0))
+                                            .px(px(7.0))
+                                            .rounded(px(4.5))
                                             .bg(if !self.docs_editing {
-                                                theme.bg_active
+                                                theme.bg_surface
                                             } else {
                                                 gpui::transparent_black()
                                             })
                                             .hover(|s| s.bg(theme.bg_hover))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
                                             .cursor_pointer()
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.5))
+                                            .font_weight(if !self.docs_editing {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
                                             .text_color(if !self.docs_editing {
                                                 theme.text_primary
                                             } else {
                                                 theme.text_muted
                                             })
-                                            .child(icon_svg(
-                                                "icons/eye.svg",
-                                                px(12.0),
-                                                theme.text_secondary,
-                                            ))
-                                            .child("预览")
+                                            .whitespace_nowrap()
+                                            .child("所见即所得")
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.docs_editing = false;
-                                                    this.active_field = ActiveField::None;
+                                                    if this.active_field == ActiveField::Docs {
+                                                        this.active_field = ActiveField::None;
+                                                    }
                                                     cx.notify();
                                                 }),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .id("btn-docs-edit")
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded(px(5.0))
+                                            .id("btn-docs-source")
+                                            .h(px(20.0))
+                                            .px(px(7.0))
+                                            .rounded(px(4.5))
                                             .bg(if self.docs_editing {
-                                                theme.bg_active
+                                                theme.bg_surface
                                             } else {
                                                 gpui::transparent_black()
                                             })
                                             .hover(|s| s.bg(theme.bg_hover))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
                                             .cursor_pointer()
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.5))
+                                            .font_weight(if self.docs_editing {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
                                             .text_color(if self.docs_editing {
                                                 theme.text_primary
                                             } else {
                                                 theme.text_muted
                                             })
-                                            .child(icon_svg(
-                                                "icons/pencil.svg",
-                                                px(11.5),
-                                                theme.text_secondary,
-                                            ))
-                                            .child("编辑 Markdown")
+                                            .whitespace_nowrap()
+                                            .child("源码")
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.docs_editing = true;
-                                                    this.active_field = ActiveField::Docs;
+                                                    this.set_active_field(ActiveField::Docs);
                                                     cx.notify();
                                                 }),
                                             ),
@@ -6535,12 +6792,27 @@ impl WePostApp {
                             ),
                     )
                     .child(if self.docs_editing {
+                        // Source Mode with line numbers + Markdown syntax tinting
+                        let src_lines: Vec<String> = if docs_text.is_empty() {
+                            vec![String::new()]
+                        } else {
+                            docs_text.split('\n').map(str::to_string).collect()
+                        };
+                        let caret_text = if docs_focused {
+                            self.render_with_caret(&docs_text, true)
+                        } else {
+                            docs_text.clone()
+                        };
+                        let display_lines: Vec<String> =
+                            caret_text.split('\n').map(str::to_string).collect();
+                        let line_cnt = src_lines.len().max(display_lines.len());
                         div()
                             .id("req-docs-editor")
                             .flex_1()
+                            .w_full()
                             .min_w_0()
                             .min_h_0()
-                            .m(px(12.0))
+                            .m(px(10.0))
                             .p(px(10.0))
                             .rounded(px(8.0))
                             .bg(theme.bg_input)
@@ -6553,19 +6825,11 @@ impl WePostApp {
                             .overflow_y_scroll()
                             .overflow_x_hidden()
                             .cursor_text()
-                            .text_size(px(12.0))
                             .font_family("Menlo")
-                            .line_height(px(19.0))
-                            .text_color(if docs_text.is_empty() {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .child(if docs_text.is_empty() {
-                                "# 接口说明\n\n点击输入 Markdown 文档...".to_string()
-                            } else {
-                                format!("{docs_text}{}", if docs_focused { "|" } else { "" })
-                            })
+                            .text_size(px(12.0))
+                            .line_height(px(20.0))
+                            .flex()
+                            .flex_col()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -6574,25 +6838,139 @@ impl WePostApp {
                                     cx.notify();
                                 }),
                             )
+                            .when(docs_text.is_empty() && !docs_focused, |d| {
+                                d.text_color(theme.text_muted)
+                                    .child("# 接口说明\n\n点击此处编写 Markdown 源码...")
+                            })
+                            .when(!docs_text.is_empty() || docs_focused, |d| {
+                                d.children((0..line_cnt).map(|li| {
+                                    let l = display_lines
+                                        .get(li)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w(px(26.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child(format!("{}", li + 1)),
+                                        )
+                                        .child(render_markdown_source_line(l, theme))
+                                }))
+                            })
                             .into_any_element()
                     } else {
+                        // Typora-style Live WYSIWYG mode: every line renders richly, click any line to edit in-place
+                        let md_lines = self.docs_lines();
+                        let last_line_idx = md_lines.len().saturating_sub(1);
+                        let is_empty_doc = md_lines.len() == 1
+                            && md_lines[0].trim().is_empty()
+                            && !matches!(self.active_field, ActiveField::DocsLine(_));
                         div()
                             .id("req-docs-preview")
                             .flex_1()
                             .w_full()
                             .min_w_0()
                             .min_h_0()
-                            .p(px(16.0))
+                            .p(px(14.0))
                             .overflow_y_scroll()
                             .overflow_x_hidden()
-                            .child(if docs_text.trim().is_empty() {
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
-                                    .child("暂无接口文档，点击上方「编辑 Markdown」开始撰写")
-                                    .into_any_element()
-                            } else {
-                                render_markdown(&docs_text, theme)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_active_field(ActiveField::DocsLine(last_line_idx));
+                                    cx.notify();
+                                }),
+                            )
+                            .when(is_empty_doc, |d| {
+                                d.child(
+                                    div()
+                                        .p(px(6.0))
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_muted)
+                                        .child("点击此处开始撰写文档（所见即所得，支持 # 标题、**粗体**、`代码`、- 列表、> 引用）..."),
+                                )
+                            })
+                            .when(!is_empty_doc, |d| {
+                                d.children(md_lines.into_iter().enumerate().map(|(li, line)| {
+                                    let is_line_focused =
+                                        self.active_field == ActiveField::DocsLine(li);
+                                    if is_line_focused {
+                                        let trimmed = line.trim_start();
+                                        let edit_size = if trimmed.starts_with("# ") {
+                                            15.5
+                                        } else if trimmed.starts_with("## ") {
+                                            14.0
+                                        } else if trimmed.starts_with("### ") {
+                                            13.0
+                                        } else {
+                                            12.5
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("md-live-line-{li}")))
+                                            .w_full()
+                                            .min_w_0()
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_input)
+                                            .border_1()
+                                            .border_color(theme.border_focus)
+                                            .border_l_2()
+                                            .font_family("Menlo")
+                                            .text_size(px(edit_size))
+                                            .line_height(px(edit_size * 1.6))
+                                            .text_color(theme.text_primary)
+                                            .cursor_text()
+                                            .child(self.render_with_caret(&line, true))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_active_field(ActiveField::DocsLine(
+                                                        li,
+                                                    ));
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id(SharedString::from(format!("md-live-line-{li}")))
+                                            .w_full()
+                                            .min_w_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_text()
+                                            .child(render_markdown_single_line(&line, theme))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_active_field(ActiveField::DocsLine(
+                                                        li,
+                                                    ));
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .into_any_element()
+                                    }
+                                }))
                             })
                             .into_any_element()
                     })
