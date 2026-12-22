@@ -7508,31 +7508,39 @@ impl WePostApp {
         div()
             .id("resp-example-scroll")
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(
-                // Header actions bar
+                // Header actions card (2-row layout so buttons never clip)
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(10.0))
                     .rounded(px(8.0))
                     .bg(theme.bg_subtle)
                     .border_1()
                     .border_color(theme.border_hairline)
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -7541,10 +7549,12 @@ impl WePostApp {
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.text_primary)
+                                            .whitespace_nowrap()
                                             .child("响应示例与字段注释"),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded(px(4.0))
@@ -7559,106 +7569,114 @@ impl WePostApp {
                                             } else {
                                                 theme.text_muted
                                             })
+                                            .whitespace_nowrap()
                                             .child(if has_saved {
-                                                "已保存示例"
+                                                "已保存"
                                             } else {
-                                                "未保存示例"
+                                                "未保存"
                                             }),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child("在下方字段表中点击填写备注后，切回「响应体」或下次请求时将自动在字段后显示 // 注释"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .flex_shrink_0()
+                                    .when(has_live, |d| {
+                                        d.child(
+                                            div()
+                                                .id("btn-ex-update-from-live")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.accent)
+                                                .hover(|s| s.bg(theme.accent_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_fg)
+                                                .whitespace_nowrap()
+                                                .child(if has_saved {
+                                                    "更新示例"
+                                                } else {
+                                                    "存为示例"
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.save_active_response_example(cx);
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                                    .when(has_saved, |d| {
+                                        d.child(
+                                            div()
+                                                .id("btn-ex-copy")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.bg_surface)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .whitespace_nowrap()
+                                                .child("复制")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_sample.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast("已复制保存的响应示例", cx);
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-ex-clear")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.bg_surface)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.status_err)
+                                                .whitespace_nowrap()
+                                                .child("清空")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(req) = this.active_request_mut()
+                                                        {
+                                                            req.saved_example = None;
+                                                        }
+                                                        this.persist();
+                                                        this.show_toast("已清空响应示例", cx);
+                                                    }),
+                                                ),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .when(has_live, |d| {
-                                d.child(
-                                    div()
-                                        .id("btn-ex-update-from-live")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.accent)
-                                        .hover(|s| s.bg(theme.accent_hover))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.accent_fg)
-                                        .child(if has_saved {
-                                            "用当前响应更新示例"
-                                        } else {
-                                            "将当前响应存为示例"
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.save_active_response_example(cx);
-                                            }),
-                                        ),
-                                )
-                            })
-                            .when(has_saved, |d| {
-                                d.child(
-                                    div()
-                                        .id("btn-ex-copy")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.bg_surface)
-                                        .border_1()
-                                        .border_color(theme.border_subtle)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_secondary)
-                                        .child("复制示例")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_sample.clone(),
-                                                ));
-                                                this.show_toast("已复制保存的响应示例", cx);
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-ex-clear")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.bg_surface)
-                                        .border_1()
-                                        .border_color(theme.border_subtle)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.status_err)
-                                        .child("清空示例")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(req) = this.active_request_mut() {
-                                                    req.saved_example = None;
-                                                }
-                                                this.persist();
-                                                this.show_toast("已清空响应示例", cx);
-                                            }),
-                                        ),
-                                )
-                            }),
+                            .w_full()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("点击下方任意字段填写备注，切回「响应体」或下次请求时将自动显示 // 注释"),
                     ),
             )
             // Field notes table
@@ -7706,10 +7724,10 @@ impl WePostApp {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
-                                    .child(div().w(px(140.0)).flex_shrink_0().child("字段名"))
-                                    .child(div().w(px(58.0)).flex_shrink_0().child("类型"))
-                                    .child(div().w(px(130.0)).flex_shrink_0().child("示例值"))
-                                    .child(div().flex_1().child("备注（点击填写）")),
+                                    .child(div().w(px(118.0)).flex_shrink_0().child("字段名"))
+                                    .child(div().w(px(50.0)).flex_shrink_0().child("类型"))
+                                    .child(div().w(px(108.0)).flex_shrink_0().child("示例值"))
+                                    .child(div().flex_1().min_w_0().child("备注（点击填写）")),
                             )
                             .children(fields.into_iter().enumerate().map(
                                 |(idx, (fname, ftype, sample))| {
@@ -7747,7 +7765,7 @@ impl WePostApp {
                                         )
                                         .child(
                                             div()
-                                                .w(px(140.0))
+                                                .w(px(118.0))
                                                 .flex_shrink_0()
                                                 .font_family("Menlo")
                                                 .font_weight(FontWeight::MEDIUM)
@@ -7758,7 +7776,7 @@ impl WePostApp {
                                         )
                                         .child(
                                             div()
-                                                .w(px(58.0))
+                                                .w(px(50.0))
                                                 .flex_shrink_0()
                                                 .font_family("Menlo")
                                                 .text_size(px(10.0))
@@ -7767,7 +7785,7 @@ impl WePostApp {
                                         )
                                         .child(
                                             div()
-                                                .w(px(130.0))
+                                                .w(px(108.0))
                                                 .flex_shrink_0()
                                                 .font_family("Menlo")
                                                 .text_size(px(10.5))
