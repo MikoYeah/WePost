@@ -8062,11 +8062,12 @@ impl WePostApp {
                                                                     .child(row.value_preview),
                                                             )
                                                             .when_some(inline_note, |d, note| {
+                                                                let note_fs = (self.data.code_font_size.clamp(9.0, 28.0) * 0.9).max(10.0);
                                                                 d.child(
                                                                     div()
                                                                         .ml(px(6.0))
                                                                         .flex_shrink_0()
-                                                                        .text_size(px(10.5))
+                                                                        .text_size(px(note_fs))
                                                                         .text_color(theme.text_muted)
                                                                         .whitespace_nowrap()
                                                                         .child(format!("// {note}")),
@@ -8435,7 +8436,7 @@ impl WePostApp {
                                                                 .w(px(gutter_w))
                                                                 .flex_shrink_0()
                                                                 .text_right()
-                                                                .text_size(px(11.0))
+                                                                .text_size(px((code_fs * 0.85).max(10.0)))
                                                                 .text_color(if is_caret_line {
                                                                     theme_copy.accent
                                                                 } else {
@@ -8464,8 +8465,11 @@ impl WePostApp {
                                                                 .when_some(note_text, |d, note| {
                                                                     d.child(
                                                                         div()
-                                                                            .ml(px(6.0))
-                                                                            .text_size(px(11.0))
+                                                                            .ml(px(8.0))
+                                                                            .text_size(px(
+                                                                                (code_fs * 0.9)
+                                                                                    .max(10.0),
+                                                                            ))
                                                                             .text_color(
                                                                                 theme_copy
                                                                                     .text_muted,
@@ -8681,7 +8685,10 @@ impl WePostApp {
                                                                         .w(px(gutter_w))
                                                                         .flex_shrink_0()
                                                                         .text_right()
-                                                                        .text_size(px(11.0))
+                                                                        .text_size(px(
+                                                                            (code_fs * 0.85)
+                                                                                .max(10.0),
+                                                                        ))
                                                                         .text_color(
                                                                             if is_caret_line {
                                                                                 theme_copy.accent
@@ -8706,8 +8713,11 @@ impl WePostApp {
                                                                 .when_some(note_text, |d, note| {
                                                                     d.child(
                                                                         div()
-                                                                            .ml(px(6.0))
-                                                                            .text_size(px(11.0))
+                                                                            .ml(px(8.0))
+                                                                            .text_size(px(
+                                                                                (code_fs * 0.9)
+                                                                                    .max(10.0),
+                                                                            ))
                                                                             .text_color(
                                                                                 theme_copy
                                                                                     .text_muted,
