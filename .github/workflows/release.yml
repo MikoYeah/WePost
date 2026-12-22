@@ -1,4 +1,4 @@
-name: Release WePost (Pure Rust + GPUI)
+name: Release WePost Installers (Windows NSIS & Linux DEB)
 
 on:
   push:
@@ -10,60 +10,6 @@ permissions:
   contents: write
 
 jobs:
-  build-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            arch: arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            arch: x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-      - name: Package macOS .app and .dmg
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="0.2.0"; fi
-          APP_DIR="dist/WePost.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/wepost" "$APP_DIR/Contents/MacOS/wepost"
-          chmod +x "$APP_DIR/Contents/MacOS/wepost"
-          if [ -f "assets/icons/icon.icns" ]; then
-            cp "assets/icons/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
-          fi
-          cat > "$APP_DIR/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>WePost</string>
-            <key>CFBundleDisplayName</key><string>WePost</string>
-            <key>CFBundleIdentifier</key><string>com.wepost.gpui</string>
-            <key>CFBundleVersion</key><string>${VERSION}</string>
-            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-            <key>CFBundleExecutable</key><string>wepost</string>
-            <key>CFBundleIconFile</key><string>AppIcon</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          EOF
-          hdiutil create -volname "WePost" -srcfolder "dist/WePost.app" -ov -format UDZO "dist/WePost-${VERSION}-macos-${{ matrix.arch }}.dmg"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wepost-macos-${{ matrix.arch }}
-          path: dist/*.dmg
-
   build-windows:
     runs-on: windows-latest
     steps:
@@ -72,17 +18,58 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release
-      - name: Package Windows zip
+      - name: Build Windows NSIS Installer (.exe)
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
           if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "0.2.0" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path target/release/wepost.exe -DestinationPath "dist/WePost-$version-windows-x64.zip" -Force
+          $nsi = @"
+          !include "MUI2.nsh"
+          Name "WePost $version"
+          OutFile "dist\WePost-$version-windows-x64-setup.exe"
+          InstallDir "`$PROGRAMFILES64\WePost"
+          RequestExecutionLevel admin
+          !define MUI_ICON "assets\icons\icon.ico"
+          !define MUI_UNICON "assets\icons\icon.ico"
+          !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_INSTFILES
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "SimpChinese"
+          !insertmacro MUI_LANGUAGE "English"
+          Section "WePost"
+            SetOutPath "`$INSTDIR"
+            File "target\release\wepost.exe"
+            File "assets\icons\icon.ico"
+            WriteUninstaller "`$INSTDIR\Uninstall.exe"
+            CreateDirectory "`$SMPROGRAMS\WePost"
+            CreateShortcut "`$SMPROGRAMS\WePost\WePost.lnk" "`$INSTDIR\wepost.exe" "" "`$INSTDIR\icon.ico"
+            CreateShortcut "`$SMPROGRAMS\WePost\Uninstall WePost.lnk" "`$INSTDIR\Uninstall.exe"
+            CreateShortcut "`$DESKTOP\WePost.lnk" "`$INSTDIR\wepost.exe" "" "`$INSTDIR\icon.ico"
+            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayName" "WePost"
+            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayVersion" "$version"
+            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "Publisher" "MikoYeah"
+            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "UninstallString" "`$INSTDIR\Uninstall.exe"
+          SectionEnd
+          Section "Uninstall"
+            Delete "`$DESKTOP\WePost.lnk"
+            Delete "`$SMPROGRAMS\WePost\WePost.lnk"
+            Delete "`$SMPROGRAMS\WePost\Uninstall WePost.lnk"
+            RMDir "`$SMPROGRAMS\WePost"
+            Delete "`$INSTDIR\wepost.exe"
+            Delete "`$INSTDIR\icon.ico"
+            Delete "`$INSTDIR\Uninstall.exe"
+            RMDir "`$INSTDIR"
+            DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost"
+          SectionEnd
+          "@
+          Set-Content -Path "installer.nsi" -Value $nsi -Encoding UTF8
+          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
       - uses: actions/upload-artifact@v4
         with:
-          name: wepost-windows-x64
-          path: dist/*.zip
+          name: wepost-windows-x64-setup
+          path: dist/*-setup.exe
 
   build-linux:
     runs-on: ubuntu-24.04
@@ -96,22 +83,47 @@ jobs:
           sudo apt-get install -y \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
-            libvulkan-dev pkg-config
+            libvulkan-dev pkg-config dpkg-dev
       - name: Build release binary
         run: cargo build --release
-      - name: Package Linux tar.gz
+      - name: Package Linux .deb installer
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="0.2.0"; fi
-          mkdir -p dist
-          tar -czf "dist/WePost-${VERSION}-linux-x64.tar.gz" -C target/release wepost
+          PKG="dist/wepost_${VERSION}_amd64"
+          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/128x128/apps"
+          cp target/release/wepost "$PKG/usr/bin/wepost"
+          chmod 755 "$PKG/usr/bin/wepost"
+          if [ -f "assets/icons/128x128.png" ]; then
+            cp assets/icons/128x128.png "$PKG/usr/share/icons/hicolor/128x128/apps/wepost.png"
+          fi
+          cat > "$PKG/DEBIAN/control" <<EOF
+          Package: wepost
+          Version: ${VERSION}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Maintainer: MikoYeah <zhizhi8899678@gmail.com>
+          Description: WePost — High-performance Pure Rust + GPUI native API client
+          EOF
+          cat > "$PKG/usr/share/applications/wepost.desktop" <<EOF
+          [Desktop Entry]
+          Name=WePost
+          Comment=High-performance Pure Rust + GPUI native API client
+          Exec=/usr/bin/wepost
+          Icon=wepost
+          Terminal=false
+          Type=Application
+          Categories=Development;Network;
+          EOF
+          dpkg-deb --build "$PKG" "dist/WePost-${VERSION}-linux-amd64.deb"
       - uses: actions/upload-artifact@v4
         with:
-          name: wepost-linux-x64
-          path: dist/*.tar.gz
+          name: wepost-linux-amd64-deb
+          path: dist/*.deb
 
   publish-release:
-    needs: [build-macos, build-windows, build-linux]
+    needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -119,7 +131,7 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Create GitHub Release
+      - name: Upload Windows & Linux installers to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

@@ -56,8 +56,8 @@
 
 - **macOS (Apple Silicon)**：`WePost-x.x.x-macos-arm64.dmg`
 - **macOS (Intel)**：`WePost-x.x.x-macos-x64.dmg`
-- **Windows (x64)**：`WePost-x.x.x-windows-x64.zip`
-- **Linux (x64)**：`WePost-x.x.x-linux-x64.tar.gz`
+- **Windows (x64 安装版)**：`WePost-x.x.x-windows-x64-setup.exe`
+- **Linux (Debian/Ubuntu 安装版)**：`WePost-x.x.x-linux-amd64.deb`
 
 > macOS 首次打开如提示「无法验证开发者」，在终端执行：
 > ```bash

@@ -698,6 +698,11 @@ impl WePostApp {
     }
 
     fn set_active_field(&mut self, field: ActiveField) {
+        if self.active_field != field {
+            self.body_sel_anchor = None;
+            self.body_sel_end = None;
+            self.body_selecting = false;
+        }
         self.active_field = field;
         let len = self
             .current_field_text()
@@ -744,7 +749,7 @@ impl WePostApp {
     }
 
     fn body_selection_range(&self) -> Option<(usize, usize)> {
-        if self.active_field != ActiveField::Body {
+        if self.active_field == ActiveField::None {
             return None;
         }
         let (a, b) = self.body_sel_anchor.zip(self.body_sel_end)?;
@@ -3868,7 +3873,7 @@ impl WePostApp {
                 }
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("a") && self.active_field == ActiveField::Body {
+        if cmd && ks.key.eq_ignore_ascii_case("a") && self.active_field != ActiveField::None {
             if let Some(text) = self.current_field_text() {
                 let len = text.chars().count();
                 self.body_sel_anchor = Some(0);
@@ -4012,7 +4017,17 @@ impl WePostApp {
                 if self.cmd_palette_open {
                     self.cmd_selected_idx = self.cmd_selected_idx.saturating_sub(1);
                     cx.notify();
-                } else if self.active_field == ActiveField::Body {
+                } else if matches!(
+                    self.active_field,
+                    ActiveField::Body
+                        | ActiveField::KvBulk(_)
+                        | ActiveField::PreScript
+                        | ActiveField::PostScript
+                        | ActiveField::GqlVars
+                        | ActiveField::WsMessageInput
+                        | ActiveField::Docs
+                        | ActiveField::PluginParams
+                ) {
                     if let Some(text) = self.current_field_text() {
                         let old = self.cursor_pos;
                         let lines: Vec<&str> = text.split('\n').collect();
@@ -4066,7 +4081,17 @@ impl WePostApp {
                 if self.cmd_palette_open {
                     self.cmd_selected_idx = (self.cmd_selected_idx + 1).min(11);
                     cx.notify();
-                } else if self.active_field == ActiveField::Body {
+                } else if matches!(
+                    self.active_field,
+                    ActiveField::Body
+                        | ActiveField::KvBulk(_)
+                        | ActiveField::PreScript
+                        | ActiveField::PostScript
+                        | ActiveField::GqlVars
+                        | ActiveField::WsMessageInput
+                        | ActiveField::Docs
+                        | ActiveField::PluginParams
+                ) {
                     if let Some(text) = self.current_field_text() {
                         let old = self.cursor_pos;
                         let lines: Vec<&str> = text.split('\n').collect();
@@ -4117,7 +4142,7 @@ impl WePostApp {
             "left" => {
                 let old = self.cursor_pos;
                 let new_pos = old.saturating_sub(1);
-                if self.active_field == ActiveField::Body {
+                if self.active_field != ActiveField::None {
                     if ks.modifiers.shift {
                         if self.body_sel_anchor.is_none() {
                             self.body_sel_anchor = Some(old);
@@ -4138,7 +4163,7 @@ impl WePostApp {
                     .map(|s| s.chars().count())
                     .unwrap_or(0);
                 let new_pos = (old + 1).min(max_len);
-                if self.active_field == ActiveField::Body {
+                if self.active_field != ActiveField::None {
                     if ks.modifiers.shift {
                         if self.body_sel_anchor.is_none() {
                             self.body_sel_anchor = Some(old);
@@ -6185,27 +6210,38 @@ impl WePostApp {
                     ),
             )
             .child(if is_bulk {
-                let caret_text = if bulk_focused {
-                    self.render_with_caret(&self.kv_bulk_text, true)
+                let code_fs = self.data.code_font_size.clamp(9.0, 28.0);
+                let code_lh = (code_fs * 1.58).round();
+                let gutter_w = (code_fs * 2.3).max(26.0);
+                let bulk_sel = if bulk_focused {
+                    self.body_selection_range()
                 } else {
-                    self.kv_bulk_text.clone()
+                    None
                 };
-                let bulk_lines: Vec<String> = caret_text.split('\n').map(str::to_string).collect();
+                let probe_arc = Arc::clone(&self.body_code_left_x);
+                let mut line_starts: Vec<(usize, String)> = Vec::new();
+                let mut acc = 0usize;
+                for part in self.kv_bulk_text.split('\n') {
+                    line_starts.push((acc, part.to_string()));
+                    acc += part.chars().count() + 1;
+                }
+                let total_chars = self.kv_bulk_text.chars().count();
+                let cur_c = self.cursor_pos.min(total_chars);
                 div()
                     .id(SharedString::from(format!("kv-bulk-ed-{is_header}")))
                     .flex_1()
                     .w_full()
                     .min_w_0()
                     .min_h_0()
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .py(px(10.0))
                     .bg(theme.bg_surface)
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .cursor_text()
                     .font_family("Menlo")
-                    .text_size(px(12.0))
-                    .line_height(px(20.0))
+                    .text_size(px(code_fs))
+                    .line_height(px(code_lh))
                     .flex()
                     .flex_col()
                     .on_mouse_down(
@@ -6216,6 +6252,27 @@ impl WePostApp {
                             cx.notify();
                         }),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .h(px(0.0))
+                            .child(div().w(px(gutter_w)).flex_shrink_0())
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        let lx: f32 = bounds.origin.x.into();
+                                        if let Ok(mut g) = probe_arc.lock() {
+                                            *g = lx;
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .flex_1()
+                                .h(px(0.0)),
+                            ),
+                    )
                     .when(self.kv_bulk_text.is_empty() && !bulk_focused, |d| {
                         d.text_color(theme.text_muted).child(if is_header {
                             "Authorization: Bearer xxx\nContent-Type: application/json"
@@ -6224,30 +6281,120 @@ impl WePostApp {
                         })
                     })
                     .when(!self.kv_bulk_text.is_empty() || bulk_focused, |d| {
-                        d.children(bulk_lines.into_iter().enumerate().map(|(li, l)| {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_start()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .w(px(24.0))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_muted)
-                                        .child(format!("{}", li + 1)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(theme.text_primary)
-                                        .child(if l.is_empty() { " ".to_string() } else { l }),
-                                )
-                        }))
+                        d.children(line_starts.into_iter().enumerate().map(
+                            |(li, (start_c, line))| {
+                                let line_len = line.chars().count();
+                                let end_c = start_c + line_len;
+                                let caret_col = if bulk_focused
+                                    && cur_c >= start_c
+                                    && cur_c <= end_c
+                                {
+                                    Some(cur_c - start_c)
+                                } else {
+                                    None
+                                };
+                                let sel_cols = bulk_sel.and_then(|(s, e)| {
+                                    if e <= start_c || s > end_c {
+                                        None
+                                    } else {
+                                        let sc = s.saturating_sub(start_c).min(line_len);
+                                        let ec = e.saturating_sub(start_c).min(line_len);
+                                        if sc < ec {
+                                            Some((sc, ec))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                });
+                                let line_click = line.clone();
+                                let line_move = line.clone();
+                                div()
+                                    .id(SharedString::from(format!("kvbl-{is_header}-{li}")))
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.active_field =
+                                                    ActiveField::KvBulk(is_header);
+                                                let click_x: f32 = ev.position.x.into();
+                                                let left_x = this
+                                                    .body_code_left_x
+                                                    .lock()
+                                                    .map(|g| *g)
+                                                    .unwrap_or(0.0);
+                                                let rel_x = (click_x - left_x).max(0.0);
+                                                let col = x_to_char_col_sized(
+                                                    &line_click,
+                                                    rel_x,
+                                                    code_fs,
+                                                );
+                                                let pos = start_c + col;
+                                                this.cursor_pos = pos;
+                                                this.body_sel_anchor = Some(pos);
+                                                this.body_sel_end = Some(pos);
+                                                this.body_selecting = true;
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            if !this.body_selecting
+                                                || ev.pressed_button != Some(MouseButton::Left)
+                                            {
+                                                return;
+                                            }
+                                            let mx: f32 = ev.position.x.into();
+                                            let left_x = this
+                                                .body_code_left_x
+                                                .lock()
+                                                .map(|g| *g)
+                                                .unwrap_or(0.0);
+                                            let rel_x = (mx - left_x).max(0.0);
+                                            let col = x_to_char_col_sized(
+                                                &line_move,
+                                                rel_x,
+                                                code_fs,
+                                            );
+                                            let pos = start_c + col;
+                                            if this.body_sel_end != Some(pos) {
+                                                this.body_sel_end = Some(pos);
+                                                this.cursor_pos = pos;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(gutter_w))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_size(px((code_fs - 1.0).max(9.0)))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{}", li + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(render_highlighted_line_with_cursor(
+                                                &line,
+                                                "text",
+                                                theme,
+                                                "",
+                                                caret_col,
+                                                sel_cols,
+                                                true,
+                                            )),
+                                    )
+                            },
+                        ))
                     })
                     .into_any_element()
             } else {
