@@ -150,6 +150,13 @@ enum DocsMode {
     Edit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitFocus {
+    Both,
+    RequestOnly,
+    ResponseOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ActiveField {
     None,
@@ -236,6 +243,9 @@ struct WePostApp {
     req_tab: ReqTab,
     docs_mode: DocsMode,
     docs_expanded: bool,
+    split_focus: SplitFocus,
+    zoom_hud_visible: bool,
+    zoom_hud_seq: u64,
     resp_tab: RespTab,
     resp_raw_mode: bool,
     active_field: ActiveField,
@@ -427,6 +437,9 @@ impl WePostApp {
             req_tab: initial_tab,
             docs_mode: DocsMode::Preview,
             docs_expanded: false,
+            split_focus: SplitFocus::Both,
+            zoom_hud_visible: false,
+            zoom_hud_seq: 0,
             resp_tab: RespTab::Body,
             resp_raw_mode: false,
             active_field: ActiveField::None,
@@ -1312,12 +1325,31 @@ impl WePostApp {
         cx.notify();
     }
 
+    fn show_zoom_hud(&mut self, cx: &mut Context<Self>) {
+        self.zoom_hud_visible = true;
+        self.zoom_hud_seq = self.zoom_hud_seq.wrapping_add(1);
+        let seq = self.zoom_hud_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+            let _ = cx.update(|cx| {
+                let _ = this.update(cx, |app, cx| {
+                    if app.zoom_hud_seq == seq {
+                        app.zoom_hud_visible = false;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     fn handle_pinch_zoom(&mut self, ev: &PinchEvent, cx: &mut Context<Self>) {
         if ev.delta.abs() > 0.0005 {
             let cur = self.data.code_font_size.clamp(9.0, 28.0);
             let next = (cur * (1.0 + ev.delta)).clamp(9.0, 28.0);
             self.data.code_font_size = (next * 10.0).round() / 10.0;
-            cx.notify();
+            self.show_zoom_hud(cx);
         }
         if matches!(ev.phase, TouchPhase::Ended) {
             self.persist();
@@ -1328,14 +1360,13 @@ impl WePostApp {
         let next = (self.data.code_font_size + delta).clamp(9.0, 28.0);
         self.data.code_font_size = (next * 10.0).round() / 10.0;
         self.persist();
-        let pct = ((self.data.code_font_size / 12.0) * 100.0).round() as i32;
-        self.show_toast(format!("字体缩放: {pct}% ({:.0}px)", self.data.code_font_size), cx);
+        self.show_zoom_hud(cx);
     }
 
     fn reset_code_zoom(&mut self, cx: &mut Context<Self>) {
         self.data.code_font_size = 12.0;
         self.persist();
-        self.show_toast("已重置字体缩放 (100%)", cx);
+        self.show_zoom_hud(cx);
     }
 
     fn save_active_response_example(&mut self, cx: &mut Context<Self>) {
@@ -7051,55 +7082,109 @@ impl WePostApp {
                 .px(px(14.0))
                 .flex()
                 .items_center()
-                .gap(px(16.0))
+                .justify_between()
+                .gap(px(8.0))
                 .border_b_1()
                 .border_color(theme.border_hairline)
-                .children(tabs.into_iter().map(|(tab, label, show_dot)| {
-                    let active = self.req_tab == tab;
+                .child(
                     div()
-                        .id(SharedString::from(format!("req-tab-{tab:?}")))
                         .h_full()
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .text_size(px(12.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme.text_primary
-                        } else {
-                            theme.text_muted
-                        })
-                        .border_b_2()
-                        .border_color(if active {
-                            theme.accent
+                        .gap(px(14.0))
+                        .children(tabs.into_iter().map(|(tab, label, show_dot)| {
+                            let active = self.req_tab == tab;
+                            div()
+                                .id(SharedString::from(format!("req-tab-{tab:?}")))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                })
+                                .border_b_2()
+                                .border_color(if active {
+                                    theme.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .whitespace_nowrap()
+                                .child(label)
+                                .when(show_dot, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(5.0))
+                                            .h(px(5.0))
+                                            .rounded_full()
+                                            .bg(theme.badge_get),
+                                    )
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.req_tab = tab;
+                                        cx.notify();
+                                    }),
+                                )
+                        })),
+                )
+                .child({
+                    let is_req_max = self.split_focus == SplitFocus::RequestOnly
+                        || (self.req_tab == ReqTab::Docs && self.docs_expanded);
+                    div()
+                        .id("btn-req-pane-expand")
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex_shrink_0()
+                        .bg(if is_req_max {
+                            theme.accent_soft
                         } else {
                             gpui::transparent_black()
                         })
-                        .whitespace_nowrap()
-                        .child(label)
-                        .when(show_dot, |d| {
-                            d.child(
-                                div()
-                                    .w(px(5.0))
-                                    .h(px(5.0))
-                                    .rounded_full()
-                                    .bg(theme.badge_get),
-                            )
-                        })
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(icon_svg(
+                            if is_req_max {
+                                "icons/minimize.svg"
+                            } else {
+                                "icons/maximize.svg"
+                            },
+                            px(12.5),
+                            if is_req_max {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            },
+                        ))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.req_tab = tab;
+                                if this.split_focus == SplitFocus::RequestOnly {
+                                    this.split_focus = SplitFocus::Both;
+                                    this.docs_expanded = false;
+                                } else {
+                                    this.split_focus = SplitFocus::RequestOnly;
+                                }
                                 cx.notify();
                             }),
                         )
-                })),
+                }),
         )
         .child(body_section)
         .into_any_element()
@@ -7119,6 +7204,7 @@ impl WePostApp {
         let resp_search_focused = self.active_field == ActiveField::RespSearch;
 
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -7217,71 +7303,123 @@ impl WePostApp {
                                 }),
                             ),
                     )
-                    .child(match &state {
-                        ResponseState::Success(res) => {
-                            let is_ok_status = (200..300).contains(&res.status);
-                            let st_col = if is_ok_status {
-                                theme.status_ok
-                            } else if (300..400).contains(&res.status) {
-                                theme.status_warn
-                            } else {
-                                theme.status_err
-                            };
-                            let mut st_bg = st_col;
-                            st_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .child(
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(match &state {
+                                ResponseState::Success(res) => {
+                                    let is_ok_status = (200..300).contains(&res.status);
+                                    let st_col = if is_ok_status {
+                                        theme.status_ok
+                                    } else if (300..400).contains(&res.status) {
+                                        theme.status_warn
+                                    } else {
+                                        theme.status_err
+                                    };
+                                    let mut st_bg = st_col;
+                                    st_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
                                     div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(st_bg)
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .font_family("Menlo")
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(st_col)
-                                        .whitespace_nowrap()
-                                        .when(is_ok_status, |d| {
-                                            d.child(render_pulse_dot("resp-ok-dot", st_col, 5.5))
-                                        })
-                                        .child(format!("{} {}", res.status, res.status_text)),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-resp-timing-jump")
-                                        .px(px(5.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.5))
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .font_family("Menlo")
-                                        .text_color(theme.text_muted)
-                                        .whitespace_nowrap()
-                                        .child(format!(
-                                            "{} ms · {}",
-                                            res.duration_ms,
-                                            format_bytes(res.size_bytes)
-                                        ))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.resp_tab = RespTab::Timeline;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                        _ => div().into_any_element(),
-                    }),
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(st_bg)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .font_family("Menlo")
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(st_col)
+                                                .whitespace_nowrap()
+                                                .when(is_ok_status, |d| {
+                                                    d.child(render_pulse_dot("resp-ok-dot", st_col, 5.5))
+                                                })
+                                                .child(format!("{} {}", res.status, res.status_text)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-resp-timing-jump")
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .cursor_pointer()
+                                                .font_family("Menlo")
+                                                .text_color(theme.text_muted)
+                                                .whitespace_nowrap()
+                                                .child(format!(
+                                                    "{} ms · {}",
+                                                    res.duration_ms,
+                                                    format_bytes(res.size_bytes)
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.resp_tab = RespTab::Timeline;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                }
+                                _ => div().into_any_element(),
+                            })
+                            .child({
+                                let is_resp_max = self.split_focus == SplitFocus::ResponseOnly;
+                                div()
+                                    .id("btn-resp-pane-expand")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex_shrink_0()
+                                    .bg(if is_resp_max {
+                                        theme.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(icon_svg(
+                                        if is_resp_max {
+                                            "icons/minimize.svg"
+                                        } else {
+                                            "icons/maximize.svg"
+                                        },
+                                        px(12.5),
+                                        if is_resp_max {
+                                            theme.accent
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.split_focus == SplitFocus::ResponseOnly {
+                                                this.split_focus = SplitFocus::Both;
+                                            } else {
+                                                this.split_focus = SplitFocus::ResponseOnly;
+                                                this.docs_expanded = false;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                            }),
+                    ),
             )
             .child(match state {
                 ResponseState::Idle => {
@@ -7610,7 +7748,7 @@ impl WePostApp {
                                                             MouseButton::Left,
                                                             cx.listener(|this, _, _, cx| {
                                                                 cx.stop_propagation();
-                                                                this.reset_code_zoom(cx);
+                                                                this.show_zoom_hud(cx);
                                                             }),
                                                         ),
                                                 )
@@ -8823,6 +8961,114 @@ impl WePostApp {
                         .child(animate_reveal(reveal_id, inner))
                         .into_any_element()
                 }
+            })
+            .when(self.zoom_hud_visible, |d| {
+                let fs = self.data.code_font_size.clamp(9.0, 28.0);
+                let pct = ((fs / 12.0) * 100.0).round() as i32;
+                d.child(
+                    div()
+                        .id("resp-zoom-hud")
+                        .occlude()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .right(px(14.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(9.0))
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow(shadow_popover(theme))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .child(format!("字体 {:.0}px ({pct}%)", fs)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .id("btn-hud-zoom-out")
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .font_family("Menlo")
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("−")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.adjust_code_zoom(-1.0, cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-hud-zoom-in")
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .font_family("Menlo")
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("+")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.adjust_code_zoom(1.0, cx);
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border_hairline))
+                        .child(
+                            div()
+                                .id("btn-hud-zoom-reset")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.5))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent)
+                                .whitespace_nowrap()
+                                .child("重置")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.reset_code_zoom(cx);
+                                    }),
+                                ),
+                        ),
+                )
             })
     }
 
@@ -17305,13 +17551,16 @@ impl Render for WePostApp {
                             .flex_col()
                             .child(self.render_tabbar(&theme, cx))
                             .child(self.render_url_bar(&theme, cx))
-                            .child(
+                            .child({
+                                let show_req = self.split_focus != SplitFocus::ResponseOnly;
+                                let show_resp = self.split_focus != SplitFocus::RequestOnly
+                                    && !(self.req_tab == ReqTab::Docs && self.docs_expanded);
                                 split_container
-                                    .child(self.render_request_pane(&theme, cx))
-                                    .when(!(self.req_tab == ReqTab::Docs && self.docs_expanded), |d| {
+                                    .when(show_req, |d| d.child(self.render_request_pane(&theme, cx)))
+                                    .when(show_resp, |d| {
                                         d.child(self.render_response_pane(&theme, cx))
-                                    }),
-                            ),
+                                    })
+                            }),
                     ),
             )
             .child(self.render_statusbar(&theme, cx))

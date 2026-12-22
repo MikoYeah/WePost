@@ -216,6 +216,7 @@ fn char_advance_px(c: char) -> f32 {
 }
 
 /// Convert a horizontal pixel offset (relative to code start) into the nearest char column.
+#[allow(dead_code)]
 pub fn x_to_char_col(line: &str, rel_x: f32) -> usize {
     x_to_char_col_sized(line, rel_x, 12.0)
 }
