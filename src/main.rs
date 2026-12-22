@@ -725,70 +725,75 @@ impl WePostApp {
         }
         let chars: Vec<char> = text.chars().collect();
         let len = chars.len();
-        let sel = self.body_selection_range().map(|(s, e)| (s.min(len), e.min(len)));
+        let sel = self
+            .body_selection_range()
+            .map(|(s, e)| (s.min(len), e.min(len)));
         let pos = self.cursor_pos.min(len);
+        let probe_arc = Arc::new(std::sync::Mutex::new(0.0f32));
+        let probe_down = Arc::clone(&probe_arc);
+        let probe_move = Arc::clone(&probe_arc);
+        let text_down = text.to_string();
+        let text_move = text.to_string();
+        let is_single_line = !text.contains('\n');
 
-        // For short/medium fields (<= 240 chars, covering URL, KV cells, Save Modal, Search, etc.),
-        // render per-character click & drag targets so users can click/drag anywhere in the middle
-        // of mixed Chinese/English text with 100% pixel accuracy.
-        if len <= 240 && !text.contains('\n') {
-            let mut row = div().flex().items_center().whitespace_nowrap();
-            for (i, ch) in chars.into_iter().enumerate() {
-                if sel.is_none() && pos == i {
-                    row = row.child(
-                        div()
-                            .w(px(1.5))
-                            .h(px(14.0))
-                            .flex_shrink_0()
-                            .bg(gpui::rgba(0x6366f1ff)),
-                    );
-                }
-                let in_sel = sel.is_some_and(|(s, e)| i >= s && i < e);
-                let ch_s = ch.to_string();
-                row = row.child(
-                    div()
-                        .when(in_sel, |d| d.bg(gpui::rgba(0x6366f148)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                if ev.click_count >= 2 {
-                                    this.body_sel_anchor = Some(0);
-                                    this.body_sel_end = Some(len);
-                                    this.cursor_pos = len;
-                                    this.body_selecting = false;
-                                } else {
-                                    this.cursor_pos = i;
-                                    this.body_sel_anchor = Some(i);
-                                    this.body_sel_end = Some(i);
-                                    this.body_selecting = true;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                            if !this.body_selecting || ev.pressed_button != Some(MouseButton::Left) {
-                                return;
-                            }
-                            if this.body_sel_end != Some(i) {
-                                this.body_sel_end = Some(i);
-                                this.cursor_pos = i;
-                                cx.notify();
-                            }
-                        }))
-                        .child(ch_s),
-                );
-            }
-            if sel.is_none() && pos >= len {
-                row = row.child(
-                    div()
-                        .w(px(1.5))
-                        .h(px(14.0))
-                        .flex_shrink_0()
-                        .bg(gpui::rgba(0x6366f1ff)),
-                );
-            }
-            return row.into_any_element();
+        let mut container = div()
+            .relative()
+            .flex()
+            .items_center()
+            .when(is_single_line, |d| d.whitespace_nowrap())
+            .when(!is_single_line, |d| d.flex_wrap())
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let lx: f32 = bounds.origin.x.into();
+                        if let Ok(mut g) = probe_arc.lock() {
+                            *g = lx;
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+        if is_single_line {
+            container = container
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            this.body_sel_anchor = Some(0);
+                            this.body_sel_end = Some(len);
+                            this.cursor_pos = len;
+                            this.body_selecting = false;
+                        } else {
+                            let click_x: f32 = ev.position.x.into();
+                            let left_x = probe_down.lock().map(|g| *g).unwrap_or(0.0);
+                            let rel_x = (click_x - left_x).max(0.0);
+                            let col = x_to_char_col_sized(&text_down, rel_x, 12.2).min(len);
+                            this.cursor_pos = col;
+                            this.body_sel_anchor = Some(col);
+                            this.body_sel_end = Some(col);
+                            this.body_selecting = true;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if !this.body_selecting || ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let mx: f32 = ev.position.x.into();
+                    let left_x = probe_move.lock().map(|g| *g).unwrap_or(0.0);
+                    let rel_x = (mx - left_x).max(0.0);
+                    let col = x_to_char_col_sized(&text_move, rel_x, 12.2).min(len);
+                    if this.body_sel_end != Some(col) {
+                        this.body_sel_end = Some(col);
+                        this.cursor_pos = col;
+                        cx.notify();
+                    }
+                }));
         }
 
         if let Some((s, e)) = sel
@@ -797,10 +802,7 @@ impl WePostApp {
             let before: String = chars[..s].iter().collect();
             let selected: String = chars[s..e].iter().collect();
             let after: String = chars[e..].iter().collect();
-            return div()
-                .flex()
-                .items_center()
-                .flex_wrap()
+            return container
                 .when(!before.is_empty(), |d| d.child(before))
                 .child(
                     div()
@@ -813,10 +815,7 @@ impl WePostApp {
         }
         let before: String = chars[..pos].iter().collect();
         let after: String = chars[pos..].iter().collect();
-        div()
-            .flex()
-            .items_center()
-            .flex_wrap()
+        container
             .when(!before.is_empty(), |d| d.child(before))
             .child(
                 div()
@@ -6061,12 +6060,6 @@ impl WePostApp {
                                             }
                                             cx.notify();
                                         }),
-                                    )
-                                    .when(
-                                        url_focused
-                                            && self.body_selection_range().is_some()
-                                            && !raw_url.is_empty(),
-                                        |d| d.bg(gpui::rgba(0x6366f12e)).rounded(px(4.0)),
                                     )
                                     .when(raw_url.is_empty(), |d| {
                                         d.text_color(theme.text_muted)
