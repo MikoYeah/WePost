@@ -367,7 +367,10 @@ pub fn render_highlighted_line_with_cursor(
                     TokKind::Attr => pal.attr,
                     TokKind::Plain => pal.plain,
                 };
-                div().text_color(color).child(text)
+                div()
+                    .when(wrap, |d| d.min_w_0())
+                    .text_color(color)
+                    .child(text)
             }))
             .into_any_element();
     }

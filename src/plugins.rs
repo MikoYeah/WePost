@@ -406,6 +406,26 @@ fn resolve_template(tpl: &str, plugin_dir: &Path, config: &HashMap<String, serde
 }
 
 /// Collect inherited jarPaths from ancestor folders up to the root collection.
+fn dir_has_jar(p: &Path) -> bool {
+    if p.is_file() {
+        return p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+    }
+    if p.is_dir() {
+        if let Ok(rd) = fs::read_dir(p) {
+            return rd.flatten().any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+            });
+        }
+    }
+    false
+}
+
 pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> Vec<String> {
     let mut jars: Vec<String> = Vec::new();
     let mut chain = vec![node];
@@ -430,8 +450,19 @@ pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> V
                 for v in arr {
                     if let Some(s) = v.as_str() {
                         let t = s.trim().to_string();
-                        if !t.is_empty() && !jars.contains(&t) {
-                            jars.push(t);
+                        if t.is_empty() {
+                            continue;
+                        }
+                        let path = Path::new(&t);
+                        let effective = if dir_has_jar(path) {
+                            t
+                        } else if let Some(parent) = path.parent().filter(|p| dir_has_jar(p)) {
+                            parent.to_string_lossy().to_string()
+                        } else {
+                            t
+                        };
+                        if !jars.contains(&effective) {
+                            jars.push(effective);
                         }
                     }
                 }
