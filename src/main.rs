@@ -12394,6 +12394,12 @@ impl WePostApp {
                                                         skip_until = Some(end_idx);
                                                     }
                                             }
+                                            let last_vis_row =
+                                                visible_rows.last().copied().unwrap_or(0);
+                                            let last_vis_col = lines_for_vlist
+                                                .get(last_vis_row)
+                                                .map(|s| s.chars().count())
+                                                .unwrap_or(0);
                                             div()
                                                 .relative()
                                                 .flex_1()
@@ -12409,7 +12415,28 @@ impl WePostApp {
                                                         .flex_1()
                                                         .min_h_0()
                                                         .w_full()
+                                                        .cursor_text()
                                                         .overflow_y_scroll()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                window.focus(&this.focus_handle, cx);
+                                                                this.active_field =
+                                                                    ActiveField::None;
+                                                                this.resp_ctx_menu = None;
+                                                                this.resp_sel_anchor = Some((
+                                                                    last_vis_row,
+                                                                    last_vis_col,
+                                                                ));
+                                                                this.resp_sel_end = Some((
+                                                                    last_vis_row,
+                                                                    last_vis_col,
+                                                                ));
+                                                                this.resp_selecting = false;
+                                                                cx.notify();
+                                                            }),
+                                                        )
                                                 .flex()
                                                 .flex_col()
                                                 .children(visible_rows.into_iter().map(move |i| {
@@ -12710,6 +12737,34 @@ impl WePostApp {
                                                 .child(self.render_v_scrollbar("resp-body", &self.resp_body_scroll, theme, cx))
                                                 .into_any_element()
                                         } else {
+                                            let last_row = line_count.saturating_sub(1);
+                                            let last_col = lines_for_vlist
+                                                .get(last_row)
+                                                .map(|s| s.chars().count())
+                                                .unwrap_or(0);
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .cursor_text()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        window.focus(&this.focus_handle, cx);
+                                                        this.active_field = ActiveField::None;
+                                                        this.resp_ctx_menu = None;
+                                                        this.resp_sel_anchor =
+                                                            Some((last_row, last_col));
+                                                        this.resp_sel_end =
+                                                            Some((last_row, last_col));
+                                                        this.resp_selecting = false;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
                                             uniform_list(
                                                 "resp-body-vlist",
                                                 line_count.max(1),
@@ -12960,6 +13015,7 @@ impl WePostApp {
                                             )
                                             .flex_1()
                                             .h_full()
+                                            )
                                             .into_any_element()
                                         })
                                         .into_any_element()
