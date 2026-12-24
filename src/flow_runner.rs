@@ -58,6 +58,7 @@ pub fn eval_flow_condition(cond: &str, vars: &HashMap<String, String>) -> bool {
     !bare.is_empty() && bare != "false" && bare != "0"
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_flow(
     steps: Vec<FlowStep>,
     all_nodes: Vec<TreeNode>,

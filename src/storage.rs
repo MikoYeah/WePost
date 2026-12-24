@@ -24,12 +24,14 @@ pub fn load_app_data() -> AppData {
     let path = data_file_path();
     if let Ok(raw) = fs::read_to_string(&path)
         && let Ok(mut parsed) = serde_json::from_str::<AppData>(&raw)
-            && !parsed.workspaces.is_empty() {
-                if backfill_missing_plugin_fields(&mut parsed) {
-                    let _ = save_app_data(&parsed);
-                }
-                return parsed;
-            }
+        && !parsed.workspaces.is_empty()
+    {
+        crate::vault::decrypt_app_data_in_place(&mut parsed);
+        if backfill_missing_plugin_fields(&mut parsed) {
+            let _ = save_app_data(&parsed);
+        }
+        return parsed;
+    }
     AppData::default()
 }
 
@@ -89,14 +91,18 @@ fn backfill_missing_plugin_fields(data: &mut AppData) -> bool {
     updated
 }
 
-/// Atomically writes `data.json` via temp file + rename, and keeps rolling snapshots in `backups/`.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Atomically writes `data.json` via process-unique temp file + rename, and keeps rolling snapshots in `backups/`.
 pub fn save_app_data(data: &AppData) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app_data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
-    let json = serde_json::to_string_pretty(data)
+    let secured = crate::vault::encrypt_app_data_for_disk(data);
+    let json = serde_json::to_string_pretty(&secured)
         .map_err(|e| format!("Failed to serialize data: {e}"))?;
     let target = data_file_path();
-    let tmp = dir.join("data.json.tmp");
+    let tmp = dir.join(format!("data.{}.tmp", std::process::id()));
     fs::write(&tmp, &json).map_err(|e| format!("Failed to write temp data: {e}"))?;
     fs::rename(&tmp, &target).map_err(|e| format!("Failed to commit data.json: {e}"))?;
 
@@ -127,6 +133,13 @@ pub fn save_app_data(data: &AppData) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Non-blocking background persistence so UI rendering never stalls on JSON serialization or disk I/O.
+pub fn save_app_data_async(data: AppData) {
+    std::thread::spawn(move || {
+        let _ = save_app_data(&data);
+    });
 }
 
 /// Export a workspace into a Git-friendly directory structure (one readable JSON file per request).
@@ -199,8 +212,9 @@ pub fn list_backups() -> Vec<(String, PathBuf)> {
 /// Restore `AppData` from a rolling backup file.
 pub fn restore_backup(path: &Path) -> Result<AppData, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("读取备份失败: {e}"))?;
-    let parsed: AppData =
+    let mut parsed: AppData =
         serde_json::from_str(&raw).map_err(|e| format!("解析备份 JSON 失败: {e}"))?;
+    crate::vault::decrypt_app_data_in_place(&mut parsed);
     save_app_data(&parsed)?;
     Ok(parsed)
 }

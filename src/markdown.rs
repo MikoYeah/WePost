@@ -1,4 +1,4 @@
-use crate::theme::AppTheme;
+use crate::theme::{AppTheme, FONT_MONO};
 use gpui::{div, prelude::*, px, AnyElement, FontWeight};
 
 enum InlineSpan {
@@ -105,7 +105,7 @@ fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement
                 .bg(theme.bg_subtle)
                 .border_1()
                 .border_color(theme.border_hairline)
-                .font_family("Menlo")
+                .font_family(FONT_MONO)
                 .text_size(px(font_size - 1.2))
                 .line_height(px((font_size - 1.0) * 1.55))
                 .text_color(theme.text_primary)
@@ -170,7 +170,7 @@ pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
                                 .border_b_1()
                                 .border_color(theme.border_hairline)
                                 .text_size(px(10.0))
-                                .font_family("Menlo")
+                                .font_family(FONT_MONO)
                                 .text_color(theme.text_muted)
                                 .child(lang.to_string()),
                         )
@@ -180,7 +180,7 @@ pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
                             .w_full()
                             .min_w_0()
                             .p(px(10.0))
-                            .font_family("Menlo")
+                            .font_family(FONT_MONO)
                             .text_size(px(11.5))
                             .line_height(px(18.0))
                             .text_color(theme.text_primary)
@@ -422,7 +422,7 @@ pub fn render_markdown_single_line(raw: &str, theme: &AppTheme) -> AnyElement {
             .py(px(2.0))
             .rounded(px(4.0))
             .bg(theme.bg_subtle)
-            .font_family("Menlo")
+            .font_family(FONT_MONO)
             .text_size(px(10.5))
             .text_color(theme.text_muted)
             .child(if lang.is_empty() {

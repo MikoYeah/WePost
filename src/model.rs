@@ -42,6 +42,14 @@ pub struct AuthConfig {
     pub api_key_value: Option<String>,
     #[serde(default)]
     pub api_key_in: Option<String>, // "header" | "query"
+    #[serde(default)]
+    pub oauth2_token_url: Option<String>,
+    #[serde(default)]
+    pub oauth2_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth2_client_secret: Option<String>,
+    #[serde(default)]
+    pub oauth2_scope: Option<String>,
 }
 
 fn default_auth_type() -> String {
@@ -111,7 +119,12 @@ impl TreeNode {
     pub fn body_type_str(&self) -> &str {
         if let Some(bt) = self.body_type.as_deref() {
             bt
-        } else if !self.body_str().trim().is_empty() {
+        } else if !self.body_str().trim().is_empty()
+            || matches!(
+                self.method_str().to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH" | "GQL" | "GRPC"
+            )
+        {
             "json"
         } else {
             "none"
@@ -230,7 +243,7 @@ pub struct AppData {
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String, // "system" | "light" | "dark"
     #[serde(default = "default_theme_preset")]
-    pub theme_preset: String, // "studio" | "nordic" | "warm"
+    pub theme_preset: String, // "linear" | "bruno" | "nordic" | "warm"
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String, // "auto" | "direct" | "manual"
     #[serde(default)]
@@ -269,6 +282,16 @@ pub struct AppData {
     pub show_kv_description: bool,
     #[serde(default)]
     pub auto_trace_header: bool,
+    /// Secondary request tabs pinned directly to the request tab bar ("scripts", "docs", "example").
+    /// Empty by default so the tab bar stays minimal and tucks them under "More ▾".
+    #[serde(default)]
+    pub pinned_req_tabs: Vec<String>,
+    /// Show the Workspace switcher in the top-left titlebar.
+    #[serde(default = "default_true")]
+    pub show_workspace_switcher: bool,
+    /// Optional subtle workspace watermark text (empty = disabled).
+    #[serde(default)]
+    pub watermark_text: String,
     #[serde(default)]
     pub trash: Vec<TreeNode>,
 }
@@ -294,7 +317,7 @@ fn default_theme_mode() -> String {
 }
 
 fn default_theme_preset() -> String {
-    "studio".to_string()
+    "linear".to_string()
 }
 
 fn default_proxy_mode() -> String {
@@ -430,7 +453,7 @@ impl Default for AppData {
             active_workspace_id: "ws_default".to_string(),
             dark_mode: false,
             theme_mode: "system".to_string(),
-            theme_preset: "studio".to_string(),
+            theme_preset: "linear".to_string(),
             proxy_mode: "auto".to_string(),
             proxy_config: ProxyConfig::default(),
             proxy_profiles: Vec::new(),
@@ -450,6 +473,9 @@ impl Default for AppData {
             compact_mode: false,
             show_kv_description: false,
             auto_trace_header: false,
+            pinned_req_tabs: Vec::new(),
+            show_workspace_switcher: true,
+            watermark_text: String::new(),
             trash: Vec::new(),
         }
     }
@@ -512,6 +538,6 @@ impl HttpResponseData {
 pub enum ResponseState {
     Idle,
     Loading,
-    Success(HttpResponseData),
+    Success(Box<HttpResponseData>),
     Error(String),
 }

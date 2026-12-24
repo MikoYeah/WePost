@@ -1,14 +1,50 @@
 use gpui::{point, px, rgba, BoxShadow, Hsla};
 
+/// Crisp native UI font per OS:
+/// - macOS: SF Pro Text (pairs cleanly with PingFang SC for CJK)
+/// - Windows: Segoe UI (pairs with Microsoft YaHei)
+/// - Linux: Noto Sans
+#[cfg(target_os = "macos")]
+pub const FONT_UI: &str = "SF Pro Text";
+#[cfg(target_os = "windows")]
+pub const FONT_UI: &str = "Segoe UI";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const FONT_UI: &str = "Noto Sans";
+
+/// Sleek system monospace font per OS:
+/// - macOS: SF Mono (crisp, tall, never flat/wide like Menlo)
+/// - Windows: Consolas (universally installed)
+/// - Linux: DejaVu Sans Mono
+#[cfg(target_os = "macos")]
+pub const FONT_MONO: &str = ".AppleSystemUIFontMonospaced";
+#[cfg(target_os = "windows")]
+pub const FONT_MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const FONT_MONO: &str = "DejaVu Sans Mono";
+
+/// Primary modifier key label for shortcut badges.
+#[cfg(target_os = "macos")]
+pub const MOD_KEY: &str = "⌘";
+#[cfg(not(target_os = "macos"))]
+pub const MOD_KEY: &str = "Ctrl+";
+
 #[derive(Clone, Copy)]
 pub struct AppTheme {
     pub is_dark: bool,
+    /// True for Bruno / Arc & Warm (softer radii, floating framed canvas, pill tabs);
+    /// False for Linear / Yaak & Nordic (crisp architectural hairlines, attached editor tabs).
+    pub is_soft_style: bool,
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
     #[allow(dead_code)]
     pub preset_name: &'static str,
     // Surface elevation hierarchy
     pub bg_window: Hsla,
     pub bg_sidebar: Hsla,
     pub bg_surface: Hsla,
+    /// Distinct secondary canvas for Response pane & recessed code regions.
+    pub bg_canvas: Hsla,
     pub bg_elevated: Hsla,
     pub bg_subtle: Hsla,
     pub bg_hover: Hsla,
@@ -46,9 +82,26 @@ pub struct AppTheme {
 }
 
 pub const THEME_PRESETS: &[(&str, &str, &str)] = &[
-    ("studio", "Studio 默认", "雪花石膏 / 黑曜石 · 靛蓝点缀"),
-    ("nordic", "Nordic 冰川", "北欧清透雾蓝 · 冷静克制"),
-    ("warm", "Warm 暖纸", "护眼暖白纸感 · 陶土琥珀"),
+    (
+        "linear",
+        "Linear · 极简冷峻",
+        "Yaak / Linear 风格 · 深邃石墨、锐利边界与贴底标签",
+    ),
+    (
+        "bruno",
+        "Bruno · 温润克制",
+        "Bruno / Arc 风格 · 暖炭琥珀、浮层画布与柔润圆角",
+    ),
+    (
+        "nordic",
+        "Nordic · 冰川清透",
+        "北欧清透雾蓝 · 冷静克制高对比",
+    ),
+    (
+        "warm",
+        "Warm · 暖纸陶土",
+        "护眼暖白纸感 · 陶土琥珀温润质感",
+    ),
 ];
 
 fn c(hex: u32) -> Hsla {
@@ -57,85 +110,182 @@ fn c(hex: u32) -> Hsla {
 
 pub fn theme_for(dark: bool, preset: &str) -> AppTheme {
     match preset {
+        "bruno" => bruno_theme(dark),
         "nordic" => nordic_theme(dark),
         "warm" => warm_theme(dark),
-        _ => studio_theme(dark),
+        // "linear", legacy "studio", or empty default to the new Linear/Yaak style
+        _ => linear_theme(dark),
     }
 }
 
-/// Default "Studio" theme — Alabaster Light / Obsidian Dark with Indigo-Cobalt accent.
-/// Crafted for long engineering sessions: crisp typographic hierarchy, tactile surface elevation,
-/// and calm, high-contrast color semantics.
-fn studio_theme(dark: bool) -> AppTheme {
+/// "Linear" theme — Yaak / Linear inspired minimalist architectural precision.
+/// Deep neutral graphite dark & crisp snow light, subtle surface separation, sharp radii.
+fn linear_theme(dark: bool) -> AppTheme {
     if dark {
         AppTheme {
             is_dark: true,
-            preset_name: "Studio",
-            bg_window: c(0x181a20ff),
-            bg_sidebar: c(0x1c1f26ff),
-            bg_surface: c(0x21242cff),
-            bg_elevated: c(0x282c36ff),
-            bg_subtle: c(0x272b35ff),
-            bg_hover: c(0x2e3340ff),
-            bg_active: c(0x343b4aff),
-            bg_input: c(0x1a1d24ff),
-            border_hairline: c(0x2e3340ff),
-            border_subtle: c(0x3c4252ff),
+            is_soft_style: false,
+            radius_sm: 5.0,
+            radius_md: 7.0,
+            radius_lg: 10.0,
+            preset_name: "Linear",
+            bg_window: c(0x1c1e24ff),
+            bg_sidebar: c(0x202229ff),
+            bg_surface: c(0x262932ff),
+            bg_canvas: c(0x23262eff),
+            bg_elevated: c(0x2d313bff),
+            bg_subtle: c(0x2c303aff),
+            bg_hover: c(0x343946ff),
+            bg_active: c(0x3c4356ff),
+            bg_input: c(0x1e2027ff),
+            border_hairline: c(0x333744ff),
+            border_subtle: c(0x434859ff),
             border_focus: c(0x818cf8ff),
-            text_primary: c(0xe6eaf2ff),
-            text_secondary: c(0xa6b0c3ff),
-            text_muted: c(0x768196ff),
-            accent: c(0x6366f1ff),
-            accent_hover: c(0x7c82f8ff),
-            accent_soft: c(0x6366f12b),
-            accent_ring: c(0x6366f148),
+            text_primary: c(0xedf0f6ff),
+            text_secondary: c(0xb0b7c7ff),
+            text_muted: c(0x7c8496ff),
+            accent: c(0x5e6ad2ff),
+            accent_hover: c(0x6f7bf0ff),
+            accent_soft: c(0x5e6ad228),
+            accent_ring: c(0x5e6ad244),
             accent_fg: c(0xffffffff),
-            scrim: c(0x0b0d1288),
+            scrim: c(0x07080b96),
             badge_get: c(0x34d399ff),
             badge_post: c(0x60a5faff),
             badge_put: c(0xfbbf24ff),
-            badge_delete: c(0xfb7185ff),
+            badge_delete: c(0xf87171ff),
             badge_patch: c(0xc084fcff),
             badge_plugin: c(0xa78bfaff),
             badge_grpc: c(0x2dd4bfff),
             status_ok: c(0x34d399ff),
             status_warn: c(0xfbbf24ff),
-            status_err: c(0xfb7185ff),
+            status_err: c(0xf87171ff),
         }
     } else {
         AppTheme {
             is_dark: false,
-            preset_name: "Studio",
-            bg_window: c(0xf6f7faff),
-            bg_sidebar: c(0xf1f3f8ff),
+            is_soft_style: false,
+            radius_sm: 5.0,
+            radius_md: 7.0,
+            radius_lg: 10.0,
+            preset_name: "Linear",
+            bg_window: c(0xedeff3ff),
+            bg_sidebar: c(0xf2f4f7ff),
             bg_surface: c(0xffffffff),
+            bg_canvas: c(0xf7f8faff),
             bg_elevated: c(0xffffffff),
-            bg_subtle: c(0xf1f4f9ff),
-            bg_hover: c(0xe8ecf4ff),
-            bg_active: c(0xe5eaf7ff),
+            bg_subtle: c(0xedf0f4ff),
+            bg_hover: c(0xe5e8eeff),
+            bg_active: c(0xe0e5f5ff),
             bg_input: c(0xffffffff),
-            border_hairline: c(0xe6e9f0ff),
-            border_subtle: c(0xd5dbe7ff),
-            border_focus: c(0x4f46e5ff),
-            text_primary: c(0x0f172aff),
-            text_secondary: c(0x475569ff),
-            text_muted: c(0x8592a6ff),
-            accent: c(0x4f46e5ff),
-            accent_hover: c(0x4338caff),
-            accent_soft: c(0x4f46e517),
-            accent_ring: c(0x4f46e533),
+            border_hairline: c(0xe2e5ecff),
+            border_subtle: c(0xd0d5e0ff),
+            border_focus: c(0x5e6ad2ff),
+            text_primary: c(0x111318ff),
+            text_secondary: c(0x4b5563ff),
+            text_muted: c(0x8891a0ff),
+            accent: c(0x505bd6ff),
+            accent_hover: c(0x434dc4ff),
+            accent_soft: c(0x505bd616),
+            accent_ring: c(0x505bd630),
             accent_fg: c(0xffffffff),
-            scrim: c(0x0f172a4a),
+            scrim: c(0x0f111a44),
             badge_get: c(0x059669ff),
             badge_post: c(0x2563ebff),
             badge_put: c(0xd97706ff),
-            badge_delete: c(0xe11d48ff),
+            badge_delete: c(0xdc2626ff),
             badge_patch: c(0x7c3aedff),
             badge_plugin: c(0x6d28d9ff),
             badge_grpc: c(0x0d9488ff),
             status_ok: c(0x059669ff),
             status_warn: c(0xd97706ff),
-            status_err: c(0xe11d48ff),
+            status_err: c(0xdc2626ff),
+        }
+    }
+}
+
+/// "Bruno" theme — Bruno / Arc inspired warm restrained craftsmanship.
+/// Espresso charcoal dark & soft ivory paper light, warm amber-gold accent, framed floating canvas.
+fn bruno_theme(dark: bool) -> AppTheme {
+    if dark {
+        AppTheme {
+            is_dark: true,
+            is_soft_style: true,
+            radius_sm: 7.0,
+            radius_md: 10.0,
+            radius_lg: 13.0,
+            preset_name: "Bruno",
+            bg_window: c(0x1f1e1cff),
+            bg_sidebar: c(0x242220ff),
+            bg_surface: c(0x2a2825ff),
+            bg_canvas: c(0x262421ff),
+            bg_elevated: c(0x33302cff),
+            bg_subtle: c(0x312e2aff),
+            bg_hover: c(0x3b3732ff),
+            bg_active: c(0x474139ff),
+            bg_input: c(0x211f1dff),
+            border_hairline: c(0x38342fff),
+            border_subtle: c(0x4a453eff),
+            border_focus: c(0xeba12aff),
+            text_primary: c(0xf2eee8ff),
+            text_secondary: c(0xbfb8aeff),
+            text_muted: c(0x8a8379ff),
+            accent: c(0xd98a18ff),
+            accent_hover: c(0xea9b28ff),
+            accent_soft: c(0xd98a1829),
+            accent_ring: c(0xe5992244),
+            accent_fg: c(0xffffffff),
+            scrim: c(0x0d0c0a94),
+            badge_get: c(0x4ade80ff),
+            badge_post: c(0xfbbf24ff),
+            badge_put: c(0x60a5faff),
+            badge_delete: c(0xf87171ff),
+            badge_patch: c(0xc084fcff),
+            badge_plugin: c(0xa78bfaff),
+            badge_grpc: c(0x2dd4bfff),
+            status_ok: c(0x4ade80ff),
+            status_warn: c(0xfbbf24ff),
+            status_err: c(0xf87171ff),
+        }
+    } else {
+        AppTheme {
+            is_dark: false,
+            is_soft_style: true,
+            radius_sm: 7.0,
+            radius_md: 10.0,
+            radius_lg: 13.0,
+            preset_name: "Bruno",
+            bg_window: c(0xede9e1ff),
+            bg_sidebar: c(0xede9e1ff),
+            bg_surface: c(0xfffefcff),
+            bg_canvas: c(0xf7f4eeff),
+            bg_elevated: c(0xffffffff),
+            bg_subtle: c(0xe8e3d9ff),
+            bg_hover: c(0xe0d9cdff),
+            bg_active: c(0xf0e1c9ff),
+            bg_input: c(0xffffffff),
+            border_hairline: c(0xe0d9cdff),
+            border_subtle: c(0xcfc6b6ff),
+            border_focus: c(0xc97a10ff),
+            text_primary: c(0x1d1b18ff),
+            text_secondary: c(0x57524bff),
+            text_muted: c(0x8a8378ff),
+            accent: c(0xc97a10ff),
+            accent_hover: c(0xb0680aff),
+            accent_soft: c(0xc97a1019),
+            accent_ring: c(0xc97a1033),
+            accent_fg: c(0xffffffff),
+            scrim: c(0x1c191748),
+            badge_get: c(0x16803cff),
+            badge_post: c(0xc26d0cff),
+            badge_put: c(0x2563ebff),
+            badge_delete: c(0xdc2626ff),
+            badge_patch: c(0x7c3aedff),
+            badge_plugin: c(0x6d28d9ff),
+            badge_grpc: c(0x0f766eff),
+            status_ok: c(0x16803cff),
+            status_warn: c(0xb45309ff),
+            status_err: c(0xdc2626ff),
         }
     }
 }
@@ -145,17 +295,22 @@ fn nordic_theme(dark: bool) -> AppTheme {
     if dark {
         AppTheme {
             is_dark: true,
+            is_soft_style: false,
+            radius_sm: 5.0,
+            radius_md: 7.0,
+            radius_lg: 10.0,
             preset_name: "Nordic",
-            bg_window: c(0x161e27ff),
-            bg_sidebar: c(0x1a2430ff),
-            bg_surface: c(0x1f2a38ff),
-            bg_elevated: c(0x263445ff),
-            bg_subtle: c(0x243140ff),
-            bg_hover: c(0x2c3c4eff),
-            bg_active: c(0x31445aff),
-            bg_input: c(0x17202bff),
-            border_hairline: c(0x2b3a4bff),
-            border_subtle: c(0x384a5eff),
+            bg_window: c(0x1a212aff),
+            bg_sidebar: c(0x1e2732ff),
+            bg_surface: c(0x242e3bff),
+            bg_canvas: c(0x202a36ff),
+            bg_elevated: c(0x2c3848ff),
+            bg_subtle: c(0x2a3645ff),
+            bg_hover: c(0x334153ff),
+            bg_active: c(0x394b61ff),
+            bg_input: c(0x1c242eff),
+            border_hairline: c(0x314052ff),
+            border_subtle: c(0x41546bff),
             border_focus: c(0x38bdf8ff),
             text_primary: c(0xe6eff8ff),
             text_secondary: c(0x9fb5cbff),
@@ -180,10 +335,15 @@ fn nordic_theme(dark: bool) -> AppTheme {
     } else {
         AppTheme {
             is_dark: false,
+            is_soft_style: false,
+            radius_sm: 5.0,
+            radius_md: 7.0,
+            radius_lg: 10.0,
             preset_name: "Nordic",
-            bg_window: c(0xf4f8fbff),
+            bg_window: c(0xf2f6faff),
             bg_sidebar: c(0xedf3f8ff),
             bg_surface: c(0xffffffff),
+            bg_canvas: c(0xf8fbfdff),
             bg_elevated: c(0xffffffff),
             bg_subtle: c(0xeef4f9ff),
             bg_hover: c(0xe2ecf4ff),
@@ -220,17 +380,22 @@ fn warm_theme(dark: bool) -> AppTheme {
     if dark {
         AppTheme {
             is_dark: true,
+            is_soft_style: true,
+            radius_sm: 7.0,
+            radius_md: 10.0,
+            radius_lg: 13.0,
             preset_name: "Warm",
-            bg_window: c(0x1c1917ff),
-            bg_sidebar: c(0x211e1bff),
-            bg_surface: c(0x262320ff),
-            bg_elevated: c(0x2f2b27ff),
-            bg_subtle: c(0x2c2824ff),
-            bg_hover: c(0x35302bff),
-            bg_active: c(0x3e3832ff),
-            bg_input: c(0x1e1b18ff),
-            border_hairline: c(0x35302bff),
-            border_subtle: c(0x453e38ff),
+            bg_window: c(0x211d1aff),
+            bg_sidebar: c(0x26221eff),
+            bg_surface: c(0x2d2824ff),
+            bg_canvas: c(0x282420ff),
+            bg_elevated: c(0x36302bff),
+            bg_subtle: c(0x342e29ff),
+            bg_hover: c(0x3e3731ff),
+            bg_active: c(0x494038ff),
+            bg_input: c(0x231f1cff),
+            border_hairline: c(0x3c3630ff),
+            border_subtle: c(0x4f4740ff),
             border_focus: c(0xfb923cff),
             text_primary: c(0xefeae3ff),
             text_secondary: c(0xb9afa4ff),
@@ -255,17 +420,22 @@ fn warm_theme(dark: bool) -> AppTheme {
     } else {
         AppTheme {
             is_dark: false,
+            is_soft_style: true,
+            radius_sm: 7.0,
+            radius_md: 10.0,
+            radius_lg: 13.0,
             preset_name: "Warm",
-            bg_window: c(0xf9f7f3ff),
-            bg_sidebar: c(0xf3f0eaff),
+            bg_window: c(0xf6f3ecff),
+            bg_sidebar: c(0xf3efe6ff),
             bg_surface: c(0xfffefcff),
+            bg_canvas: c(0xfcfaf6ff),
             bg_elevated: c(0xfffefcff),
-            bg_subtle: c(0xf2eee7ff),
-            bg_hover: c(0xeae4daff),
-            bg_active: c(0xefe6dbff),
+            bg_subtle: c(0xf0ebe2ff),
+            bg_hover: c(0xe7e0d5ff),
+            bg_active: c(0xefe4d6ff),
             bg_input: c(0xffffffff),
-            border_hairline: c(0xe8e2d8ff),
-            border_subtle: c(0xd9d0c3ff),
+            border_hairline: c(0xe7e0d5ff),
+            border_subtle: c(0xd8cfc1ff),
             border_focus: c(0xc2410cff),
             text_primary: c(0x1c1917ff),
             text_secondary: c(0x57534eff),
@@ -292,25 +462,25 @@ fn warm_theme(dark: bool) -> AppTheme {
 
 /// Subtle card / button elevation shadow.
 pub fn shadow_sm(theme: &AppTheme) -> Vec<BoxShadow> {
-    let alpha = if theme.is_dark { 0.32 } else { 0.06 };
+    let alpha = if theme.is_dark { 0.30 } else { 0.055 };
     let mut color = rgba(0x000000ff).into();
     let c_hsla: &mut Hsla = &mut color;
     c_hsla.a = alpha;
     vec![BoxShadow {
         color,
         offset: point(px(0.0), px(1.0)),
-        blur_radius: px(2.0),
+        blur_radius: px(2.5),
         spread_radius: px(0.0),
         inset: false,
     }]
 }
 
-/// Layered Apple-style popover / dropdown elevation shadow.
-pub fn shadow_popover(theme: &AppTheme) -> Vec<BoxShadow> {
+/// Soft frame shadow for Bruno / Arc floating workspace canvas.
+pub fn shadow_canvas(theme: &AppTheme) -> Vec<BoxShadow> {
     let (a1, a2) = if theme.is_dark {
-        (0.45, 0.25)
+        (0.38, 0.20)
     } else {
-        (0.10, 0.05)
+        (0.06, 0.03)
     };
     let mut c1: Hsla = rgba(0x000000ff).into();
     c1.a = a1;
@@ -319,8 +489,37 @@ pub fn shadow_popover(theme: &AppTheme) -> Vec<BoxShadow> {
     vec![
         BoxShadow {
             color: c1,
-            offset: point(px(0.0), px(8.0)),
-            blur_radius: px(24.0),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(16.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: c2,
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(3.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
+}
+
+/// Layered Apple-style popover / dropdown elevation shadow.
+pub fn shadow_popover(theme: &AppTheme) -> Vec<BoxShadow> {
+    let (a1, a2) = if theme.is_dark {
+        (0.50, 0.28)
+    } else {
+        (0.11, 0.05)
+    };
+    let mut c1: Hsla = rgba(0x000000ff).into();
+    c1.a = a1;
+    let mut c2: Hsla = rgba(0x000000ff).into();
+    c2.a = a2;
+    vec![
+        BoxShadow {
+            color: c1,
+            offset: point(px(0.0), px(10.0)),
+            blur_radius: px(28.0),
             spread_radius: px(-4.0),
             inset: false,
         },
@@ -337,7 +536,7 @@ pub fn shadow_popover(theme: &AppTheme) -> Vec<BoxShadow> {
 /// Deep modal elevation shadow.
 pub fn shadow_modal(theme: &AppTheme) -> Vec<BoxShadow> {
     let (a1, a2) = if theme.is_dark {
-        (0.60, 0.35)
+        (0.62, 0.35)
     } else {
         (0.18, 0.08)
     };
@@ -348,8 +547,8 @@ pub fn shadow_modal(theme: &AppTheme) -> Vec<BoxShadow> {
     vec![
         BoxShadow {
             color: c1,
-            offset: point(px(0.0), px(20.0)),
-            blur_radius: px(48.0),
+            offset: point(px(0.0), px(22.0)),
+            blur_radius: px(52.0),
             spread_radius: px(-8.0),
             inset: false,
         },

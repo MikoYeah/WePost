@@ -1,11 +1,15 @@
 [package]
 name = "wepost"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/MikoYeah/WePost"
 description = "WePost — High-performance GPU-accelerated native API client built with Rust + GPUI"
+
+[[bin]]
+name = "WePost"
+path = "src/main.rs"
 
 [dependencies]
 gpui = "0.3.0"

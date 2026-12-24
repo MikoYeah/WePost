@@ -1,4 +1,4 @@
-/// Pure Rust developer crypto/encoding utilities (JWT decode, Base64, URL encode/decode, JSON unescape, JSON5 comment strip).
+//! Pure Rust developer crypto/encoding utilities (JWT decode, Base64, URL encode/decode, JSON unescape, JSON5 comment strip).
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

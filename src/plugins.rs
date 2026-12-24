@@ -280,6 +280,20 @@ pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
         if is_zip {
             let tmp = std::env::temp_dir().join(format!("wepost_plg_{}", crate::model::new_id()));
             fs::create_dir_all(&tmp).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            #[cfg(target_os = "windows")]
+            let status = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        src.to_string_lossy().replace('\'', "''"),
+                        tmp.to_string_lossy().replace('\'', "''")
+                    ),
+                ])
+                .status()
+                .map_err(|e| format!("调用 PowerShell 解压失败: {e}"))?;
+            #[cfg(not(target_os = "windows"))]
             let status = std::process::Command::new("unzip")
                 .args(["-oq", &src.to_string_lossy(), "-d", &tmp.to_string_lossy()])
                 .status()
@@ -619,7 +633,8 @@ pub async fn execute_plugin_node(
     cmd.args(&final_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()

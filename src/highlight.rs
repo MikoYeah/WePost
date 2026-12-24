@@ -1,5 +1,8 @@
 use crate::theme::AppTheme;
-use gpui::{div, prelude::*, px, rgba, AnyElement, Hsla};
+use gpui::{
+    canvas, div, fill, prelude::*, px, rgba, AnimationExt, AnyElement, Bounds, HighlightStyle,
+    Hsla, Point, SharedString, Size, StyledText,
+};
 
 struct SyntaxPalette {
     key: Hsla,
@@ -209,9 +212,16 @@ pub fn render_highlighted_line(
 
 fn char_advance_px(c: char) -> f32 {
     if c.is_ascii() {
-        7.22
+        #[cfg(target_os = "macos")]
+        {
+            7.418 // Exact SF Mono (.AppleSystemUIFontMonospaced) advance at 12.0pt
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            7.22
+        }
     } else {
-        12.0
+        12.25
     }
 }
 
@@ -229,6 +239,39 @@ pub fn x_to_char_col_sized(line: &str, rel_x: f32, font_size: f32) -> usize {
     let mut acc = 0.0_f32;
     for (idx, ch) in line.chars().enumerate() {
         let w = char_advance_px(ch) * scale;
+        if rel_x < acc + w * 0.5 {
+            return idx;
+        }
+        acc += w;
+    }
+    line.chars().count()
+}
+
+/// Convert a horizontal pixel offset in a proportional UI sans-serif field (e.g. URL bar)
+/// into the nearest char column (calibrated against macOS SF Pro Text at 13.0pt).
+pub fn x_to_char_col_proportional(line: &str, rel_x: f32, font_size: f32) -> usize {
+    if rel_x <= 0.0 {
+        return 0;
+    }
+    let scale = (font_size / 13.0).max(0.5);
+    let mut acc = 0.0_f32;
+    for (idx, ch) in line.chars().enumerate() {
+        let base_w = if !ch.is_ascii() {
+            13.0
+        } else {
+            match ch {
+                'i' | 'l' | '!' | '|' | '\'' => 3.3,
+                '.' | ',' | ':' | ';' | '/' | '\\' => 3.9,
+                'I' | 'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '-' => 4.8,
+                'm' | 'M' | 'W' => 11.2,
+                'w' | '@' | '%' => 10.1,
+                c if c.is_ascii_uppercase() => 9.1,
+                c if c.is_ascii_digit() => 8.2,
+                ' ' => 3.7,
+                _ => 7.4,
+            }
+        };
+        let w = base_w * scale;
         if rel_x < acc + w * 0.5 {
             return idx;
         }
@@ -315,22 +358,11 @@ pub fn extract_json_fields(val: &serde_json::Value) -> Vec<(String, String, Stri
     out
 }
 
-fn render_caret(color: Hsla) -> AnyElement {
-    div()
-        .relative()
-        .w(px(0.0))
-        .h(px(16.0))
-        .child(
-            div()
-                .absolute()
-                .left(px(-0.5))
-                .top(px(0.5))
-                .w(px(1.5))
-                .h(px(15.0))
-                .rounded(px(1.0))
-                .bg(color),
-        )
-        .into_any_element()
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
 }
 
 pub fn render_highlighted_line_with_cursor(
@@ -354,43 +386,36 @@ pub fn render_highlighted_line_with_cursor(
     let mut match_bg = theme.status_warn;
     match_bg.a = if theme.is_dark { 0.20 } else { 0.16 };
 
-    // Fast path: no caret and no character selection on this line
-    if cursor_col.is_none() && sel_cols.is_none() {
-        return div()
-            .min_w_0()
-            .flex()
-            .when(wrap, |d| d.flex_wrap())
-            .when(!wrap, |d| d.whitespace_nowrap())
-            .when(matched, |d| d.bg(match_bg).rounded(px(3.0)))
-            .children(tokens.into_iter().map(|(text, kind)| {
-                let color = match kind {
-                    TokKind::Key => pal.key,
-                    TokKind::Str => pal.string,
-                    TokKind::Num => pal.number,
-                    TokKind::Kw => pal.keyword,
-                    TokKind::Punct => pal.punct,
-                    TokKind::Tag => pal.tag,
-                    TokKind::Attr => pal.attr,
-                    TokKind::Plain => pal.plain,
-                };
-                div()
-                    .when(wrap, |d| d.min_w_0())
-                    .text_color(color)
-                    .child(text)
-            }))
-            .into_any_element();
-    }
-
     let mut sel_bg = theme.accent;
     sel_bg.a = if theme.is_dark { 0.34 } else { 0.22 };
-    let (s_lo, s_hi) = sel_cols.unwrap_or((0, 0));
-    let has_sel = s_hi > s_lo;
+    let (s_lo_char, s_hi_char) = sel_cols.unwrap_or((0, 0));
+    let has_sel = s_hi_char > s_lo_char;
+    let sel_b_lo = if has_sel {
+        char_to_byte_idx(line, s_lo_char)
+    } else {
+        0
+    };
+    let sel_b_hi = if has_sel {
+        char_to_byte_idx(line, s_hi_char)
+    } else {
+        0
+    };
 
-    let mut children: Vec<AnyElement> = Vec::new();
-    let mut col = 0usize;
-    let mut caret_placed = false;
-
+    // Build sorted, non-overlapping highlight ranges over the single unbroken `line` string
+    // so moving the caret or changing selection NEVER splits tokens or shifts text layout.
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut byte_pos = 0usize;
     for (text, kind) in tokens {
+        let tok_len = text.len();
+        if tok_len == 0 {
+            continue;
+        }
+        let b_start = byte_pos;
+        let b_end = (byte_pos + tok_len).min(line.len());
+        byte_pos = b_end;
+        if b_start >= b_end {
+            continue;
+        }
         let color = match kind {
             TokKind::Key => pal.key,
             TokKind::Str => pal.string,
@@ -401,72 +426,133 @@ pub fn render_highlighted_line_with_cursor(
             TokKind::Attr => pal.attr,
             TokKind::Plain => pal.plain,
         };
-        let chars: Vec<char> = text.chars().collect();
-        let tok_len = chars.len();
-        let tok_end = col + tok_len;
-
-        let intersects_sel = has_sel && tok_end > s_lo && col < s_hi;
-        let contains_caret = cursor_col.is_some_and(|c| c >= col && c < tok_end);
-
-        if !intersects_sel && !contains_caret {
-            children.push(div().text_color(color).child(text).into_any_element());
-            col = tok_end;
-            continue;
+        if has_sel && b_end > sel_b_lo && b_start < sel_b_hi {
+            let mid_lo = b_start.max(sel_b_lo);
+            let mid_hi = b_end.min(sel_b_hi);
+            if b_start < mid_lo {
+                highlights.push((
+                    b_start..mid_lo,
+                    HighlightStyle {
+                        color: Some(color),
+                        ..Default::default()
+                    },
+                ));
+            }
+            if mid_lo < mid_hi {
+                highlights.push((
+                    mid_lo..mid_hi,
+                    HighlightStyle {
+                        color: Some(color),
+                        background_color: Some(sel_bg),
+                        ..Default::default()
+                    },
+                ));
+            }
+            if mid_hi < b_end {
+                highlights.push((
+                    mid_hi..b_end,
+                    HighlightStyle {
+                        color: Some(color),
+                        ..Default::default()
+                    },
+                ));
+            }
+        } else {
+            highlights.push((
+                b_start..b_end,
+                HighlightStyle {
+                    color: Some(color),
+                    ..Default::default()
+                },
+            ));
         }
-
-        // Split token at selection and caret boundaries
-        let mut pts = vec![0usize, tok_len];
-        if has_sel {
-            if s_lo > col && s_lo < tok_end {
-                pts.push(s_lo - col);
-            }
-            if s_hi > col && s_hi < tok_end {
-                pts.push(s_hi - col);
-            }
-        }
-        if let Some(c) = cursor_col
-            && c >= col && c <= tok_end {
-                pts.push(c - col);
-            }
-        pts.sort_unstable();
-        pts.dedup();
-
-        for win in pts.windows(2) {
-            let a = win[0];
-            let b = win[1];
-            let abs_a = col + a;
-            if cursor_col == Some(abs_a) && !caret_placed {
-                children.push(render_caret(theme.accent));
-                caret_placed = true;
-            }
-            if b > a {
-                let seg: String = chars[a..b].iter().collect();
-                let in_sel = has_sel && abs_a >= s_lo && (col + b) <= s_hi;
-                children.push(
-                    div()
-                        .text_color(color)
-                        .when(in_sel, |d| d.bg(sel_bg).rounded(px(2.0)))
-                        .child(seg)
-                        .into_any_element(),
-                );
-            }
-        }
-        col = tok_end;
     }
 
-    if let Some(c) = cursor_col
-        && !caret_placed && c >= col {
-            children.push(render_caret(theme.accent));
-        }
+    let styled = if line.is_empty() {
+        StyledText::new(SharedString::from(" "))
+    } else {
+        StyledText::new(SharedString::from(line.to_string())).with_highlights(highlights)
+    };
+
+    let caret_overlay: Option<AnyElement> = if let Some(col) = cursor_col {
+        let caret_color = theme.accent;
+        let line_owned = line.to_string();
+        let byte_idx = char_to_byte_idx(&line_owned, col);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let style = window.text_style();
+                            let font_size = style.font_size.to_pixels(window.rem_size());
+                            let line_height = style.line_height_in_pixels(window.rem_size());
+                            if line_owned.is_empty() {
+                                return (Point::new(px(0.0), px(0.0)), line_height);
+                            }
+                            let run = style.to_run(line_owned.len());
+                            if wrap
+                                && bounds.size.width > px(1.0)
+                                && let Ok(wrapped) = window.text_system().shape_text(
+                                    SharedString::from(line_owned.clone()),
+                                    font_size,
+                                    std::slice::from_ref(&run),
+                                    Some(bounds.size.width),
+                                    None,
+                                )
+                                && let Some(first) = wrapped.first()
+                                && let Some(pos) =
+                                    first.position_for_index(byte_idx, line_height)
+                            {
+                                return (pos, line_height);
+                            }
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(line_owned.clone()),
+                                font_size,
+                                &[run],
+                                None,
+                            );
+                            (Point::new(shaped.x_for_index(byte_idx), px(0.0)), line_height)
+                        },
+                        move |bounds, (pos, line_height), window, _| {
+                            let caret_h = px(15.0).min(line_height);
+                            let top_pad = ((line_height - caret_h) * 0.5).max(px(0.0));
+                            let origin = Point::new(
+                                bounds.origin.x + pos.x - px(0.75),
+                                bounds.origin.y + pos.y + top_pad,
+                            );
+                            let mut quad = fill(
+                                Bounds::new(origin, Size::new(px(1.5), caret_h)),
+                                caret_color,
+                            );
+                            quad.corner_radii = px(1.0).into();
+                            window.paint_quad(quad);
+                        },
+                    )
+                    .size_full(),
+                )
+                .with_animation(
+                    "code-caret-blink",
+                    gpui::Animation::new(std::time::Duration::from_millis(1060))
+                        .repeat_synced()
+                        .with_max_fps(10.0),
+                    |el, t| el.opacity(if t < 0.55 { 1.0 } else { 0.0 }),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
 
     div()
+        .relative()
         .min_w_0()
-        .flex()
-        .items_center()
-        .when(wrap, |d| d.flex_wrap())
+        .w_full()
         .when(!wrap, |d| d.whitespace_nowrap())
         .when(matched, |d| d.bg(match_bg).rounded(px(3.0)))
-        .children(children)
+        .child(styled)
+        .children(caret_overlay)
         .into_any_element()
 }
 

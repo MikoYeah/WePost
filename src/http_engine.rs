@@ -219,6 +219,7 @@ pub async fn execute_request(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_request_with_options(
     node: TreeNode,
     env: Option<EnvConfig>,
@@ -343,6 +344,43 @@ pub async fn execute_request_with_options(
                 let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
                 if !k.trim().is_empty() {
                     req_builder = req_builder.header(k, v);
+                }
+            }
+            "oauth2" => {
+                let token_url = resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
+                let client_id = resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
+                let client_secret = resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
+                let scope = resolve_template(auth.oauth2_scope.as_deref().unwrap_or(""), &vars);
+                if !token_url.trim().is_empty() && !client_id.trim().is_empty() {
+                    let mut dummy = reqwest::Url::parse("http://localhost/").unwrap();
+                    {
+                        let mut qp = dummy.query_pairs_mut();
+                        qp.append_pair("grant_type", "client_credentials");
+                        qp.append_pair("client_id", &client_id);
+                        qp.append_pair("client_secret", &client_secret);
+                        if !scope.trim().is_empty() {
+                            qp.append_pair("scope", &scope);
+                        }
+                    }
+                    let form_body = dummy.query().unwrap_or("").to_string();
+                    let token_resp = client
+                        .post(token_url.trim())
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .body(form_body)
+                        .send()
+                        .await
+                        .map_err(|e| format!("OAuth 2.0 获取 Token 失败: {e}"))?;
+                    let token_text = token_resp
+                        .text()
+                        .await
+                        .map_err(|e| format!("读取 OAuth 2.0 响应失败: {e}"))?;
+                    let tok_json: serde_json::Value = serde_json::from_str(&token_text)
+                        .map_err(|e| format!("解析 OAuth 2.0 Token JSON 失败: {e}"))?;
+                    if let Some(access_tok) = tok_json.get("access_token").and_then(|v| v.as_str()) {
+                        req_builder = req_builder.bearer_auth(access_tok);
+                    } else {
+                        return Err(format!("OAuth 2.0 响应缺少 access_token: {token_text}"));
+                    }
                 }
             }
             _ => {}
@@ -522,16 +560,23 @@ pub async fn execute_request_with_options(
         headers.push((k.as_str().to_string(), val));
     }
 
+    const MAX_RESP_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_PRETTY_BYTES: usize = 5 * 1024 * 1024;
+
     let download_start = Instant::now();
     let is_sse = content_type.to_lowercase().contains("event-stream");
-    let body = if is_sse && stream_tx.is_some() {
-        let tx = stream_tx.unwrap();
+    let (body, raw_size_bytes) = if let Some(tx) = stream_tx.filter(|_| is_sse) {
         let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = resp
             .chunk()
             .await
             .map_err(|e| format!("读取 SSE 流失败: {e}"))?
         {
+            if buf.len() + chunk.len() > MAX_RESP_BYTES {
+                let remain = MAX_RESP_BYTES.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..remain]);
+                break;
+            }
             buf.extend_from_slice(&chunk);
             let partial = String::from_utf8_lossy(&buf).to_string();
             let formatted = format_sse_stream(&partial);
@@ -550,24 +595,45 @@ pub async fn execute_request_with_options(
                     cached_pretty_lines: std::sync::Arc::new(Vec::new()),
                     cached_raw_lines: std::sync::Arc::new(Vec::new()),
                     cached_json: None,
-        leak_warnings: Vec::new(),
+                    leak_warnings: Vec::new(),
                 }
                 .with_caches(),
             );
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let len = buf.len();
+        (String::from_utf8_lossy(&buf).to_string(), len)
     } else {
-        let bytes = resp
-            .bytes()
+        let mut buf: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("读取响应体失败: {e}"))?;
-        decode_response_bytes(&bytes, &content_type)
+            .map_err(|e| format!("读取响应体失败: {e}"))?
+        {
+            if buf.len() + chunk.len() > MAX_RESP_BYTES {
+                let remain = MAX_RESP_BYTES.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..remain]);
+                truncated = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let len = buf.len();
+        let mut decoded = decode_response_bytes(&buf, &content_type);
+        if truncated {
+            decoded.push_str("\n\n/* [WePost] 响应体超过 32 MB，已自动截断以保护内存 */");
+        }
+        (decoded, len)
     };
 
     let download_ms = download_start.elapsed().as_millis() as u64;
     let duration_ms = total_start.elapsed().as_millis() as u64;
-    let size_bytes = body.len();
-    let formatted_body = format_body_pretty(&body, &content_type);
+    let size_bytes = raw_size_bytes.max(body.len());
+    let formatted_body = if body.len() > MAX_PRETTY_BYTES {
+        body.clone()
+    } else {
+        format_body_pretty(&body, &content_type)
+    };
     let timeline = crate::model::RequestTimeline {
         prepare_ms,
         dns_ms,
@@ -919,5 +985,59 @@ mod tests {
         let out = resolve_template("ts={{$timestamp}}&id={{$uuid}}", &HashMap::new());
         assert!(!out.contains("{{$timestamp}}"));
         assert!(!out.contains("{{$uuid}}"));
+    }
+
+    #[tokio::test]
+    async fn local_http_roundtrip_and_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true,"msg":"hello"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let node = TreeNode {
+            id: "test-req".into(),
+            name: "Local Test".into(),
+            node_type: "request".into(),
+            parent_id: None,
+            method: Some("GET".into()),
+            url: Some(format!("http://{addr}/ping")),
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: Some("none".into()),
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        };
+        let res = execute_request(
+            node,
+            None,
+            "direct".to_string(),
+            ProxyConfig::default(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, 200);
+        assert!(res.body.contains("\"ok\":true"));
+        let _ = srv.await;
     }
 }

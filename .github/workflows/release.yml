@@ -25,7 +25,7 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
-          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "0.2.0" }
+          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "0.3.0" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $nsi = @"
           !include "MUI2.nsh"
@@ -43,13 +43,13 @@ jobs:
           !insertmacro MUI_LANGUAGE "English"
           Section "WePost"
             SetOutPath "`$INSTDIR"
-            File "target\release\wepost.exe"
+            File "target\release\WePost.exe"
             File "assets\icons\icon.ico"
             WriteUninstaller "`$INSTDIR\Uninstall.exe"
             CreateDirectory "`$SMPROGRAMS\WePost"
-            CreateShortcut "`$SMPROGRAMS\WePost\WePost.lnk" "`$INSTDIR\wepost.exe" "" "`$INSTDIR\icon.ico"
+            CreateShortcut "`$SMPROGRAMS\WePost\WePost.lnk" "`$INSTDIR\WePost.exe" "" "`$INSTDIR\icon.ico"
             CreateShortcut "`$SMPROGRAMS\WePost\Uninstall WePost.lnk" "`$INSTDIR\Uninstall.exe"
-            CreateShortcut "`$DESKTOP\WePost.lnk" "`$INSTDIR\wepost.exe" "" "`$INSTDIR\icon.ico"
+            CreateShortcut "`$DESKTOP\WePost.lnk" "`$INSTDIR\WePost.exe" "" "`$INSTDIR\icon.ico"
             WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayName" "WePost"
             WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayVersion" "$version"
             WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "Publisher" "MikoYeah"
@@ -60,7 +60,7 @@ jobs:
             Delete "`$SMPROGRAMS\WePost\WePost.lnk"
             Delete "`$SMPROGRAMS\WePost\Uninstall WePost.lnk"
             RMDir "`$SMPROGRAMS\WePost"
-            Delete "`$INSTDIR\wepost.exe"
+            Delete "`$INSTDIR\WePost.exe"
             Delete "`$INSTDIR\icon.ico"
             Delete "`$INSTDIR\Uninstall.exe"
             RMDir "`$INSTDIR"
@@ -94,10 +94,10 @@ jobs:
       - name: Package Linux .deb installer
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="0.2.0"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="0.3.0"; fi
           PKG="dist/wepost_${VERSION}_amd64"
           mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/128x128/apps"
-          cp target/release/wepost "$PKG/usr/bin/wepost"
+          cp target/release/WePost "$PKG/usr/bin/wepost"
           chmod 755 "$PKG/usr/bin/wepost"
           if [ -f "assets/icons/128x128.png" ]; then
             cp assets/icons/128x128.png "$PKG/usr/share/icons/hicolor/128x128/apps/wepost.png"

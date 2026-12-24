@@ -30,6 +30,9 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
             let mut tmp = [0u8; 8192];
             let mut content_length: Option<usize> = None;
             let mut header_end: Option<usize> = None;
+            let mut origin_hdr: Option<String> = None;
+            let mut auth_hdr: Option<String> = None;
+            let mut token_hdr: Option<String> = None;
             loop {
                 let Ok(n) = stream.read(&mut tmp).await else {
                     return;
@@ -43,10 +46,19 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
                         header_end = Some(pos + 4);
                         let hdr_str = String::from_utf8_lossy(&raw_bytes[..pos]);
                         for line in hdr_str.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_length = v.trim().parse::<usize>().ok();
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim();
+                                let val = v.trim();
+                                if kl.eq_ignore_ascii_case("content-length") {
+                                    content_length = val.parse::<usize>().ok();
+                                } else if kl.eq_ignore_ascii_case("origin") {
+                                    origin_hdr = Some(val.to_string());
+                                } else if kl.eq_ignore_ascii_case("authorization") {
+                                    auth_hdr = Some(val.to_string());
+                                } else if kl.eq_ignore_ascii_case("x-wepost-token") {
+                                    token_hdr = Some(val.to_string());
                                 }
+                            }
                         }
                     }
                 if let Some(he) = header_end {
@@ -61,6 +73,49 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
             }
             if raw_bytes.is_empty() {
                 return;
+            }
+            // Reject cross-origin requests from non-localhost web pages
+            let cors_header = match origin_hdr.as_deref() {
+                Some(orig)
+                    if orig.starts_with("http://127.0.0.1")
+                        || orig.starts_with("http://localhost")
+                        || orig.starts_with("https://127.0.0.1")
+                        || orig.starts_with("https://localhost") =>
+                {
+                    format!("Access-Control-Allow-Origin: {orig}\r\n")
+                }
+                Some(_) => {
+                    let err_body = r#"{"error":"Forbidden cross-origin request"}"#;
+                    let http = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    return;
+                }
+                None => String::new(),
+            };
+            // Optional bearer/header token gate via WEPOST_MCP_TOKEN env var
+            if let Ok(expected) = std::env::var("WEPOST_MCP_TOKEN") {
+                let expected = expected.trim();
+                if !expected.is_empty() {
+                    let bearer_ok = auth_hdr
+                        .as_deref()
+                        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                        .is_some_and(|t| t.trim() == expected);
+                    let header_ok = token_hdr.as_deref().is_some_and(|t| t == expected);
+                    if !bearer_ok && !header_ok {
+                        let err_body = r#"{"error":"Unauthorized: invalid MCP token"}"#;
+                        let http = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = stream.write_all(http.as_bytes()).await;
+                        return;
+                    }
+                }
             }
             let body = if let Some(he) = header_end {
                 String::from_utf8_lossy(&raw_bytes[he..]).trim().to_string()
@@ -81,7 +136,7 @@ pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<
 
             let resp_str = resp_json.to_string();
             let http = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cors_header}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_str.len(),
                 resp_str
             );
