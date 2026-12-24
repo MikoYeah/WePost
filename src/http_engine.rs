@@ -770,10 +770,43 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
     Ok(format!("代理连通正常 (HTTP {} · {} ms)", status.as_u16(), ms))
 }
 
-/// Query GitHub Releases for the latest WePost version.
-pub async fn check_latest_release() -> Result<(String, String), String> {
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub html_url: String,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+}
+
+fn match_platform_asset(assets: &[serde_json::Value]) -> Option<(String, String)> {
+    let patterns: &[&str] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &["macos-arm64.dmg", "aarch64.dmg", ".dmg"]
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        &["macos-x64.dmg", "x86_64.dmg", ".dmg"]
+    } else if cfg!(target_os = "windows") {
+        &["windows-x64-setup.exe", "-setup.exe", ".exe"]
+    } else {
+        &["linux-amd64.deb", ".deb", ".appimage"]
+    };
+    for pat in patterns {
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let url = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !name.is_empty() && !url.is_empty() && name.to_lowercase().ends_with(pat) {
+                return Some((name.to_string(), url.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Query GitHub Releases for the latest WePost version and matching installer asset.
+pub async fn check_latest_release() -> Result<ReleaseInfo, String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(10))
         .user_agent(format!("WePost/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("初始化客户端失败: {e}"))?;
@@ -796,12 +829,55 @@ pub async fn check_latest_release() -> Result<(String, String), String> {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
-    let url = val
+    let html_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
         .unwrap_or("https://github.com/MikoYeah/WePost/releases")
         .to_string();
-    Ok((tag, url))
+    let assets = val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let (asset_name, asset_url) = match match_platform_asset(assets) {
+        Some((n, u)) => (Some(n), Some(u)),
+        None => (None, None),
+    };
+    Ok(ReleaseInfo {
+        tag,
+        html_url,
+        asset_name,
+        asset_url,
+    })
+}
+
+/// Download a GitHub Release installer into the user's Downloads directory (or temp dir).
+pub async fn download_release_asset(
+    url: &str,
+    filename: &str,
+) -> Result<std::path::PathBuf, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent(format!("WePost/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("下载更新包失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载失败 (HTTP {})", resp.status().as_u16()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取更新包数据失败: {e}"))?;
+    let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(filename);
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入安装包失败: {e}"))?;
+    Ok(path)
 }
 
 fn url_encode_component(s: &str) -> String {

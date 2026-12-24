@@ -47,8 +47,9 @@ use highlight::{
     x_to_char_col_proportional, x_to_char_col_sized,
 };
 use http_engine::{
-    build_curl_command, check_latest_release, execute_request, execute_request_with_options,
-    extract_set_cookies, format_bytes, run_load_benchmark, test_proxy_connection, BenchReport,
+    build_curl_command, check_latest_release, download_release_asset, execute_request,
+    execute_request_with_options, extract_set_cookies, format_bytes, run_load_benchmark,
+    test_proxy_connection, BenchReport, ReleaseInfo,
 };
 use i18n::{tr, translate_toast};
 use icons::{icon_svg, WePostAssets};
@@ -444,6 +445,8 @@ struct WePostApp {
     proxy_profile_name: String,
     update_status: Option<String>,
     update_url: Option<String>,
+    update_available: Option<ReleaseInfo>,
+    update_downloading: bool,
     script_is_post: bool,
     script_results: HashMap<String, ScriptExecutionResult>,
     prod_confirm_open: bool,
@@ -682,6 +685,8 @@ impl WePostApp {
             proxy_profile_name: String::new(),
             update_status: None,
             update_url: None,
+            update_available: None,
+            update_downloading: false,
             script_is_post: false,
             script_results: HashMap::new(),
             prod_confirm_open: false,
@@ -3753,9 +3758,28 @@ impl WePostApp {
         .detach();
     }
 
+    fn is_newer_semver(latest: &str, current: &str) -> bool {
+        let parse = |s: &str| -> (u32, u32, u32) {
+            let trimmed = s.trim().trim_start_matches('v').trim_start_matches('V');
+            let mut parts = trimmed.split('.').map(|p| {
+                p.split('-')
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0)
+            });
+            (
+                parts.next().unwrap_or(0),
+                parts.next().unwrap_or(0),
+                parts.next().unwrap_or(0),
+            )
+        };
+        parse(latest) > parse(current)
+    }
+
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.rt);
         self.update_status = Some("正在检查 GitHub 最新版本...".to_string());
+        self.update_available = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -3765,18 +3789,80 @@ impl WePostApp {
             let _ = this.update(cx, |app, cx| {
                 let current = format!("v{}", env!("CARGO_PKG_VERSION"));
                 match res {
-                    Ok((tag, url)) => {
-                        app.update_url = Some(url);
-                        if tag == current {
-                            app.update_status = Some(format!("当前 {current} 已是最新正式版"));
-                        } else {
+                    Ok(info) => {
+                        app.update_url = Some(info.html_url.clone());
+                        if Self::is_newer_semver(&info.tag, &current) {
+                            let tag = info.tag.clone();
+                            app.update_available = Some(info);
                             app.update_status = Some(format!(
-                                "当前 {current} · GitHub 最新正式版 {tag}（当前为纯 Rust gpui 预览版）"
+                                "发现新版本 {tag}（当前 {current}），可点击「立即更新」下载安装"
                             ));
+                        } else {
+                            app.update_available = None;
+                            app.update_status = Some(format!("当前 {current} 已是最新版本"));
                         }
                     }
                     Err(err) => {
                         app.update_status = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        let (Some(asset_url), Some(asset_name)) = (info.asset_url.clone(), info.asset_name.clone())
+        else {
+            cx.open_url(&info.html_url);
+            self.show_toast("未找到当前平台安装包，已在浏览器打开 Release 页面", cx);
+            return;
+        };
+        let rt = Arc::clone(&self.rt);
+        self.update_downloading = true;
+        self.update_status = Some(format!("正在下载 {asset_name}..."));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let fname = asset_name.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(download_release_asset(&asset_url, &fname)) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.update_downloading = false;
+                match res {
+                    Ok(path) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = std::process::Command::new("open").arg(&path).spawn();
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", &path.to_string_lossy()])
+                                .spawn();
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                        }
+                        app.update_status = Some(format!(
+                            "已下载并打开 {}（保存于 {}）",
+                            asset_name,
+                            path.display()
+                        ));
+                        app.show_toast(format!("已下载 {asset_name}，正在打开安装"), cx);
+                    }
+                    Err(err) => {
+                        app.update_status = Some(err.clone());
+                        app.show_toast(err, cx);
                     }
                 }
                 cx.notify();
@@ -18057,6 +18143,38 @@ impl WePostApp {
                                     }),
                                 ),
                         )
+                        .when_some(self.update_available.clone(), |d, info| {
+                            let downloading = self.update_downloading;
+                            let btn_label = if downloading {
+                                "下载中...".to_string()
+                            } else {
+                                format!("立即更新 ({})", info.tag)
+                            };
+                            d.child(
+                                div()
+                                    .id("btn-install-update")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.status_ok)
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .child(btn_label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.download_and_install_update(cx);
+                                        }),
+                                    ),
+                            )
+                        })
                         .when_some(self.update_url.clone(), |d, url| {
                             let url_open = url.clone();
                             d.child(
