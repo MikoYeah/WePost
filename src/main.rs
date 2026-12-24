@@ -447,6 +447,7 @@ struct WePostApp {
     update_url: Option<String>,
     update_available: Option<ReleaseInfo>,
     update_downloading: bool,
+    update_progress: Option<(Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicU64>)>,
     script_is_post: bool,
     script_results: HashMap<String, ScriptExecutionResult>,
     prod_confirm_open: bool,
@@ -687,6 +688,7 @@ impl WePostApp {
             update_url: None,
             update_available: None,
             update_downloading: false,
+            update_progress: None,
             script_is_post: false,
             script_results: HashMap::new(),
             prod_confirm_open: false,
@@ -3826,17 +3828,47 @@ impl WePostApp {
             return;
         };
         let rt = Arc::clone(&self.rt);
+        let dl_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.update_downloading = true;
+        self.update_progress = Some((Arc::clone(&dl_bytes), Arc::clone(&total_bytes)));
         self.update_status = Some(format!("正在下载 {asset_name}..."));
         cx.notify();
+
+        // Smooth UI progress ticker while downloading
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                let mut keep_going = false;
+                let _ = this.update(cx, |app, cx| {
+                    keep_going = app.update_downloading;
+                    cx.notify();
+                });
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let fname = asset_name.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { rt.block_on(download_release_asset(&asset_url, &fname)) })
+                .spawn(async move {
+                    rt.block_on(download_release_asset(
+                        &asset_url,
+                        &fname,
+                        dl_bytes,
+                        total_bytes,
+                    ))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.update_downloading = false;
+                app.update_progress = None;
                 match res {
                     Ok(path) => {
                         #[cfg(target_os = "macos")]
@@ -18146,7 +18178,17 @@ impl WePostApp {
                         .when_some(self.update_available.clone(), |d, info| {
                             let downloading = self.update_downloading;
                             let btn_label = if downloading {
-                                "下载中...".to_string()
+                                if let Some((ref dl, ref tot)) = self.update_progress {
+                                    let d = dl.load(std::sync::atomic::Ordering::Relaxed);
+                                    let t = tot.load(std::sync::atomic::Ordering::Relaxed);
+                                    if t > 0 {
+                                        format!("下载中 {}%", ((d as f64 / t as f64) * 100.0).min(100.0) as u32)
+                                    } else {
+                                        "下载中...".to_string()
+                                    }
+                                } else {
+                                    "下载中...".to_string()
+                                }
                             } else {
                                 format!("立即更新 ({})", info.tag)
                             };
@@ -18229,7 +18271,92 @@ impl WePostApp {
                             )
                         }),
                 )
-                .when_some(self.update_status.clone(), |d, status| {
+                .when(self.update_downloading, |d| {
+                    let (dl_val, tot_val) = self
+                        .update_progress
+                        .as_ref()
+                        .map(|(dl, tot)| {
+                            (
+                                dl.load(std::sync::atomic::Ordering::Relaxed),
+                                tot.load(std::sync::atomic::Ordering::Relaxed),
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    let ratio = if tot_val > 0 {
+                        (dl_val as f32 / tot_val as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pct = (ratio * 100.0).round() as u32;
+                    let size_text = if tot_val > 0 {
+                        format!(
+                            "{pct}% · {} / {}",
+                            format_bytes(dl_val as usize),
+                            format_bytes(tot_val as usize)
+                        )
+                    } else {
+                        format!("已下载 {}", format_bytes(dl_val as usize))
+                    };
+                    let fname = self
+                        .update_available
+                        .as_ref()
+                        .and_then(|i| i.asset_name.clone())
+                        .unwrap_or_else(|| "WePost 更新包".to_string());
+                    d.child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child(format!("正在下载 {fname}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.accent)
+                                            .child(size_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(6.0))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(theme.bg_active)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(theme.accent)
+                                            .w(gpui::relative(ratio.max(0.02))),
+                                    ),
+                            ),
+                    )
+                })
+                .when_some(
+                    if self.update_downloading {
+                        None
+                    } else {
+                        self.update_status.clone()
+                    },
+                    |d, status| {
                     d.child(
                         div()
                             .p(px(10.0))

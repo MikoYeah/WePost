@@ -1,6 +1,12 @@
 use crate::model::{CookieRecord, EnvConfig, HttpResponseData, ProxyConfig, TreeNode};
+use futures_util::StreamExt;
 use reqwest::Method;
 use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
@@ -851,10 +857,12 @@ pub async fn check_latest_release() -> Result<ReleaseInfo, String> {
     })
 }
 
-/// Download a GitHub Release installer into the user's Downloads directory (or temp dir).
+/// Stream-download a GitHub Release installer into Downloads, updating progress atomics in real time.
 pub async fn download_release_asset(
     url: &str,
     filename: &str,
+    downloaded: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
 ) -> Result<std::path::PathBuf, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
@@ -869,14 +877,25 @@ pub async fn download_release_asset(
     if !resp.status().is_success() {
         return Err(format!("下载失败 (HTTP {})", resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取更新包数据失败: {e}"))?;
+    if let Some(len) = resp.content_length() {
+        total.store(len, Ordering::Relaxed);
+    }
     let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(filename);
-    std::fs::write(&path, &bytes).map_err(|e| format!("写入安装包失败: {e}"))?;
+    let part_path = dir.join(format!("{filename}.part"));
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("读取更新包数据失败: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入安装包失败: {e}"))?;
+        downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    }
+    file.flush().map_err(|e| format!("写入安装包失败: {e}"))?;
+    drop(file);
+    std::fs::rename(&part_path, &path).map_err(|e| format!("保存安装包失败: {e}"))?;
     Ok(path)
 }
 
