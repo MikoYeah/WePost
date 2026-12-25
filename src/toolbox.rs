@@ -36,11 +36,23 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
             other => other,
         })
         .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 == 1 {
+        return Err("无效 Base64 长度".to_string());
+    }
     let pad = (4 - (clean.len() % 4)) % 4;
     let padded = format!("{clean}{}", "=".repeat(pad));
+    let bytes = padded.as_bytes();
+
+    if let Some(first_eq) = bytes.iter().position(|&b| b == b'=') {
+        if first_eq < bytes.len() - 2 || !bytes[first_eq..].iter().all(|&b| b == b'=') {
+            return Err("无效 Base64 填充位置".to_string());
+        }
+    }
 
     let mut out = Vec::with_capacity(padded.len() * 3 / 4);
-    let bytes = padded.as_bytes();
     let val = |b: u8| -> Option<u32> {
         match b {
             b'A'..=b'Z' => Some((b - b'A') as u32),
@@ -75,6 +87,63 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Percent-encode a string per RFC 3986 (leaving unreserved `A-Z a-z 0-9 - _ . ~` intact).
+pub fn url_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decode a percent-encoded (and `+`-for-space) URL component into UTF-8.
+pub fn url_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("无效 URL 编码: `%` 后缺少两位十六进制字符".to_string());
+                }
+                let hi = hex_val(bytes[i + 1])
+                    .ok_or_else(|| "无效 URL 编码: 非法十六进制字符".to_string())?;
+                let lo = hex_val(bytes[i + 2])
+                    .ok_or_else(|| "无效 URL 编码: 非法十六进制字符".to_string())?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "URL 解码结果不是有效 UTF-8".to_string())
 }
 
 /// Decode a JWT token (with or without `Bearer ` prefix) into pretty Header + Payload JSON.
@@ -153,21 +222,30 @@ pub fn strip_json_comments(input: &str) -> String {
     out
 }
 
-/// Unescape nested JSON strings (e.g. `"{\"a\":1}"` -> `{\n  "a": 1\n}`).
+/// Unescape nested JSON strings (e.g. `"{\"a\":1}"` or `{\"a\":\"hi\\n\\u4e2d\"}` -> pretty JSON).
 pub fn unescape_json_string(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if let Ok(serde_json::Value::String(inner)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner)
-            && let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                return Ok(pretty);
-            }
-        return Ok(inner);
+    if trimmed.is_empty() {
+        return Err("输入为空".to_string());
     }
-    let replaced = trimmed.replace("\\\"", "\"").replace("\\\\", "\\");
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&replaced)
-        && let Ok(pretty) = serde_json::to_string_pretty(&val) {
+    if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner)
+            && let Ok(pretty) = serde_json::to_string_pretty(&val)
+        {
             return Ok(pretty);
         }
+        return Ok(inner);
+    }
+    if let Ok(inner) = serde_json::from_str::<String>(&format!("\"{trimmed}\"")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner)
+            && let Ok(pretty) = serde_json::to_string_pretty(&val)
+        {
+            return Ok(pretty);
+        }
+        if inner != trimmed {
+            return Ok(inner);
+        }
+    }
     Err("未检测到可反转义的 JSON 字符串".to_string())
 }
 
@@ -192,5 +270,46 @@ mod tests {
         let (h, p) = decode_jwt(&jwt).expect("decode jwt");
         assert!(h.contains("HS256"));
         assert!(p.contains("WePost"));
+    }
+
+    #[test]
+    fn base64_decode_rejects_invalid_length_and_misplaced_padding() {
+        assert_eq!(base64_decode("YWJj").unwrap(), b"abc");
+        assert_eq!(base64_decode("YQ").unwrap(), b"a");
+        assert!(base64_decode("a").is_err());
+        assert!(base64_decode("abcde").is_err());
+        assert!(base64_decode("ab=c").is_err());
+        assert!(base64_decode("a=bc").is_err());
+        assert!(base64_decode("YW==YWJj").is_err());
+        assert!(base64_decode("a=").is_err());
+    }
+
+    #[test]
+    fn url_encode_and_decode_roundtrip() {
+        let orig = "hello world & 中文=100% + a/b";
+        let enc = url_encode(orig);
+        assert_eq!(
+            enc,
+            "hello%20world%20%26%20%E4%B8%AD%E6%96%87%3D100%25%20%2B%20a%2Fb"
+        );
+        assert_eq!(url_decode(&enc).unwrap(), orig);
+        assert_eq!(url_decode("foo+bar").unwrap(), "foo bar");
+        assert!(url_decode("%ZZ").is_err());
+        assert!(url_decode("abc%2").is_err());
+    }
+
+    #[test]
+    fn unescape_json_string_handles_unquoted_escapes_and_unicode() {
+        let unquoted = r#"{\"msg\":\"hi\\n\\t\\u4e2d\",\"quoted\":\"\\\"ok\\\"\"}"#;
+        let out = unescape_json_string(unquoted).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["msg"], "hi\n\t中");
+        assert_eq!(parsed["quoted"], "\"ok\"");
+
+        let quoted = r#""{\"a\":1,\"b\":\"x\\ty\"}""#;
+        let out2 = unescape_json_string(quoted).unwrap();
+        let parsed2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(parsed2["a"], 1);
+        assert_eq!(parsed2["b"], "x\ty");
     }
 }

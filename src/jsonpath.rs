@@ -2,16 +2,23 @@ use serde_json::Value;
 
 /// Pure-Rust JSONPath evaluator supporting:
 /// - `$.a.b.c`
-/// - `$.list[0].name`
-/// - `$.list[*].name`
+/// - `$["a]b"]`, `$['a.b']` (quote-aware bracket notation)
+/// - `$.list[0].name`, `$.list[-1].name` (positive & negative indices)
+/// - `$.list[0:5]`, `$.list[:3]`, `$.list[1:]` (slices)
+/// - `$.list[0,2]`, `$['a','b']` (index & key unions)
+/// - `$.list[*].name` (wildcards)
 /// - `$..key` (recursive descent)
 pub fn eval_jsonpath(root: &Value, expr: &str) -> Vec<Value> {
+    eval_jsonpath_checked(root, expr).unwrap_or_default()
+}
+
+fn eval_jsonpath_checked(root: &Value, expr: &str) -> Result<Vec<Value>, String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() || trimmed == "$" {
-        return vec![root.clone()];
+        return Ok(vec![root.clone()]);
     }
     let rest = trimmed.strip_prefix('$').unwrap_or(trimmed);
-    let tokens = parse_path_tokens(rest);
+    let tokens = parse_path_tokens_checked(rest)?;
     let mut current: Vec<&Value> = vec![root];
 
     for tok in tokens {
@@ -27,9 +34,42 @@ pub fn eval_jsonpath(root: &Value, expr: &str) -> Vec<Value> {
             PathTok::Index(idx) => {
                 for v in current {
                     if let Some(arr) = v.as_array()
-                        && let Some(item) = arr.get(idx) {
-                            next.push(item);
+                        && let Some(item) = resolve_array_index(arr, idx)
+                    {
+                        next.push(item);
+                    }
+                }
+            }
+            PathTok::Slice { start, end, step } => {
+                for v in current {
+                    if let Some(arr) = v.as_array() {
+                        apply_slice(arr, start, end, step, &mut next);
+                    }
+                }
+            }
+            PathTok::Union(selectors) => {
+                for v in current {
+                    for sel in &selectors {
+                        match sel {
+                            UnionSelector::Field(name) => {
+                                if let Some(child) = v.get(name) {
+                                    next.push(child);
+                                }
+                            }
+                            UnionSelector::Index(idx) => {
+                                if let Some(arr) = v.as_array()
+                                    && let Some(item) = resolve_array_index(arr, *idx)
+                                {
+                                    next.push(item);
+                                }
+                            }
+                            UnionSelector::Slice { start, end, step } => {
+                                if let Some(arr) = v.as_array() {
+                                    apply_slice(arr, *start, *end, *step, &mut next);
+                                }
+                            }
                         }
+                    }
                 }
             }
             PathTok::Wildcard => {
@@ -64,6 +104,28 @@ pub fn eval_jsonpath(root: &Value, expr: &str) -> Vec<Value> {
                     collect(v, &name, &mut next);
                 }
             }
+            PathTok::RecursiveWildcard => {
+                fn collect_all<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+                    match v {
+                        Value::Object(map) => {
+                            for val in map.values() {
+                                out.push(val);
+                                collect_all(val, out);
+                            }
+                        }
+                        Value::Array(arr) => {
+                            for item in arr {
+                                out.push(item);
+                                collect_all(item, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for v in current {
+                    collect_all(v, &mut next);
+                }
+            }
         }
         current = next;
         if current.is_empty() {
@@ -71,19 +133,98 @@ pub fn eval_jsonpath(root: &Value, expr: &str) -> Vec<Value> {
         }
     }
 
-    current.into_iter().cloned().collect()
+    Ok(current.into_iter().cloned().collect())
+}
+
+fn resolve_array_index(arr: &[Value], idx: isize) -> Option<&Value> {
+    let resolved = if idx < 0 {
+        arr.len() as isize + idx
+    } else {
+        idx
+    };
+    if resolved >= 0 && (resolved as usize) < arr.len() {
+        arr.get(resolved as usize)
+    } else {
+        None
+    }
+}
+
+fn apply_slice<'a>(
+    arr: &'a [Value],
+    start: Option<isize>,
+    end: Option<isize>,
+    step: Option<isize>,
+    out: &mut Vec<&'a Value>,
+) {
+    let step_val = step.unwrap_or(1);
+    if step_val == 0 || arr.is_empty() {
+        return;
+    }
+    let len = arr.len() as isize;
+    if step_val > 0 {
+        let s = start
+            .map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) })
+            .unwrap_or(0);
+        let e = end
+            .map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) })
+            .unwrap_or(len);
+        let mut i = s;
+        while i < e {
+            if i >= 0 && i < len {
+                out.push(&arr[i as usize]);
+            }
+            i += step_val;
+        }
+    } else {
+        let s = start
+            .map(|x| {
+                if x < 0 {
+                    (len + x).max(-1)
+                } else {
+                    x.min(len - 1)
+                }
+            })
+            .unwrap_or(len - 1);
+        let e = end
+            .map(|x| {
+                if x < 0 {
+                    (len + x).max(-1)
+                } else {
+                    x.min(len - 1)
+                }
+            })
+            .unwrap_or(-1);
+        let mut i = s;
+        while i > e {
+            if i >= 0 && i < len {
+                out.push(&arr[i as usize]);
+            }
+            i += step_val;
+        }
+    }
+}
+
+/// Evaluate JSONPath and format as pretty JSON, distinguishing `Ok(None)` (no match)
+/// from `Ok(Some("null"))` (matched JSON `null`) and `Err(...)` (invalid syntax).
+pub fn eval_jsonpath_pretty_opt(root: &Value, expr: &str) -> Result<Option<String>, String> {
+    let hits = eval_jsonpath_checked(root, expr)?;
+    if hits.is_empty() {
+        Ok(None)
+    } else if hits.len() == 1 {
+        let pretty = serde_json::to_string_pretty(&hits[0]).map_err(|e| e.to_string())?;
+        Ok(Some(pretty))
+    } else {
+        let pretty = serde_json::to_string_pretty(&Value::Array(hits)).map_err(|e| e.to_string())?;
+        Ok(Some(pretty))
+    }
 }
 
 /// Format JSONPath evaluation results cleanly as JSON (single value or array).
 pub fn eval_jsonpath_pretty(root: &Value, expr: &str) -> String {
-    let hits = eval_jsonpath(root, expr);
-    if hits.is_empty() {
-        "null".to_string()
-    } else if hits.len() == 1 {
-        serde_json::to_string_pretty(&hits[0]).unwrap_or_else(|_| "null".to_string())
-    } else {
-        serde_json::to_string_pretty(&Value::Array(hits)).unwrap_or_else(|_| "[]".to_string())
-    }
+    eval_jsonpath_pretty_opt(root, expr)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "null".to_string())
 }
 
 /// Extract a scalar string representation for variable extraction / assertions.
@@ -101,14 +242,200 @@ pub fn eval_jsonpath_scalar(root: &Value, expr: &str) -> Option<String> {
 }
 
 #[derive(Debug)]
-enum PathTok {
+enum UnionSelector {
     Field(String),
-    Index(usize),
-    Wildcard,
-    Recursive(String),
+    Index(isize),
+    Slice {
+        start: Option<isize>,
+        end: Option<isize>,
+        step: Option<isize>,
+    },
 }
 
-fn parse_path_tokens(s: &str) -> Vec<PathTok> {
+#[derive(Debug)]
+enum PathTok {
+    Field(String),
+    Index(isize),
+    Slice {
+        start: Option<isize>,
+        end: Option<isize>,
+        step: Option<isize>,
+    },
+    Union(Vec<UnionSelector>),
+    Wildcard,
+    Recursive(String),
+    RecursiveWildcard,
+}
+
+fn unescape_quoted(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        let quote = trimmed.as_bytes()[0] as char;
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return Err("JSONPath 字符串转义未闭合".to_string()),
+                }
+            } else if ch == quote {
+                return Err("JSONPath 字符串引号格式错误".to_string());
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+fn parse_slice_spec(spec: &str) -> Result<(Option<isize>, Option<isize>, Option<isize>), String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return Err(format!("无效的切片语法: [{spec}]"));
+    }
+    let parse_opt = |s: &str| -> Result<Option<isize>, String> {
+        let t = s.trim();
+        if t.is_empty() {
+            Ok(None)
+        } else {
+            t.parse::<isize>()
+                .map(Some)
+                .map_err(|_| format!("无效的切片索引: `{t}`"))
+        }
+    };
+    let start = parse_opt(parts[0])?;
+    let end = parse_opt(parts[1])?;
+    let step = if parts.len() == 3 {
+        parse_opt(parts[2])?
+    } else {
+        None
+    };
+    Ok((start, end, step))
+}
+
+fn split_bracket_items(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b',' {
+            parts.push(&inner[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&inner[start..]);
+    parts
+}
+
+fn parse_bracket_token(inner: &str) -> Result<Option<PathTok>, String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Err("空的方括号选择器 `[]`".to_string());
+    }
+    let items = split_bracket_items(trimmed);
+    if items.len() > 1 {
+        let mut selectors = Vec::with_capacity(items.len());
+        for raw_item in items {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some(unquoted) = unescape_quoted(item)? {
+                selectors.push(UnionSelector::Field(unquoted));
+            } else if item.contains(':') {
+                let (start, end, step) = parse_slice_spec(item)?;
+                selectors.push(UnionSelector::Slice { start, end, step });
+            } else if let Ok(idx) = item.parse::<isize>() {
+                selectors.push(UnionSelector::Index(idx));
+            } else {
+                selectors.push(UnionSelector::Field(item.to_string()));
+            }
+        }
+        if selectors.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(PathTok::Union(selectors)));
+    }
+
+    if let Some(unquoted) = unescape_quoted(trimmed)? {
+        return Ok(Some(PathTok::Field(unquoted)));
+    }
+    if trimmed == "*" {
+        return Ok(Some(PathTok::Wildcard));
+    }
+    if trimmed.contains(':') {
+        let (start, end, step) = parse_slice_spec(trimmed)?;
+        return Ok(Some(PathTok::Slice { start, end, step }));
+    }
+    if let Ok(idx) = trimmed.parse::<isize>() {
+        return Ok(Some(PathTok::Index(idx)));
+    }
+    Ok(Some(PathTok::Field(trimmed.to_string())))
+}
+
+/// Scan from `[` to matching `]` while respecting single/double quotes and backslash escapes.
+fn find_closing_bracket(s: &str, open_pos: usize) -> Result<usize, String> {
+    let bytes = s.as_bytes();
+    let mut i = open_pos + 1;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b']' {
+            return Ok(i);
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        Err("JSONPath 引号未闭合".to_string())
+    } else {
+        Err("JSONPath 方括号 `[` 未闭合".to_string())
+    }
+}
+
+fn parse_path_tokens_checked(s: &str) -> Result<Vec<PathTok>, String> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -116,13 +443,28 @@ fn parse_path_tokens(s: &str) -> Vec<PathTok> {
         if bytes[i] == b'.' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'.' {
                 i += 2;
-                let start = i;
-                while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
-                    i += 1;
-                }
-                let name = &s[start..i];
-                if !name.is_empty() {
-                    out.push(PathTok::Recursive(name.to_string()));
+                if i < bytes.len() && bytes[i] == b'[' {
+                    let close = find_closing_bracket(s, i)?;
+                    let inner = &s[i + 1..close];
+                    i = close + 1;
+                    if let Some(unquoted) = unescape_quoted(inner)? {
+                        out.push(PathTok::Recursive(unquoted));
+                    } else if inner.trim() == "*" {
+                        out.push(PathTok::RecursiveWildcard);
+                    } else if !inner.trim().is_empty() {
+                        out.push(PathTok::Recursive(inner.trim().to_string()));
+                    }
+                } else {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                        i += 1;
+                    }
+                    let name = &s[start..i];
+                    if name == "*" {
+                        out.push(PathTok::RecursiveWildcard);
+                    } else if !name.is_empty() {
+                        out.push(PathTok::Recursive(name.to_string()));
+                    }
                 }
             } else {
                 i += 1;
@@ -138,21 +480,11 @@ fn parse_path_tokens(s: &str) -> Vec<PathTok> {
                 }
             }
         } else if bytes[i] == b'[' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b']' {
-                i += 1;
-            }
-            let inner = s[start..i].trim().trim_matches('\'').trim_matches('"');
-            if i < bytes.len() && bytes[i] == b']' {
-                i += 1;
-            }
-            if inner == "*" {
-                out.push(PathTok::Wildcard);
-            } else if let Ok(idx) = inner.parse::<usize>() {
-                out.push(PathTok::Index(idx));
-            } else if !inner.is_empty() {
-                out.push(PathTok::Field(inner.to_string()));
+            let close = find_closing_bracket(s, i)?;
+            let inner = &s[i + 1..close];
+            i = close + 1;
+            if let Some(tok) = parse_bracket_token(inner)? {
+                out.push(tok);
             }
         } else {
             let start = i;
@@ -165,7 +497,7 @@ fn parse_path_tokens(s: &str) -> Vec<PathTok> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -193,5 +525,45 @@ mod tests {
         assert_eq!(names, vec![json!("Alice"), json!("Bob")]);
         let ids = eval_jsonpath(&doc, "$..id");
         assert_eq!(ids, vec![json!(101), json!(102)]);
+    }
+
+    #[test]
+    fn quote_aware_bracket_keys_work() {
+        let doc = json!({
+            "a]b": 1,
+            "a.b": { "c]d": "ok" },
+            "x,y": "comma"
+        });
+        assert_eq!(eval_jsonpath(&doc, r#"$["a]b"]"#), vec![json!(1)]);
+        assert_eq!(eval_jsonpath(&doc, r#"$['a.b']["c]d"]"#), vec![json!("ok")]);
+        assert_eq!(eval_jsonpath(&doc, r#"$['x,y']"#), vec![json!("comma")]);
+    }
+
+    #[test]
+    fn supports_negative_indices_slices_and_unions() {
+        let doc = json!([10, 20, 30, 40, 50]);
+        assert_eq!(eval_jsonpath(&doc, "$[-1]"), vec![json!(50)]);
+        assert_eq!(eval_jsonpath(&doc, "$[-2]"), vec![json!(40)]);
+        assert_eq!(eval_jsonpath(&doc, "$[0:3]"), vec![json!(10), json!(20), json!(30)]);
+        assert_eq!(eval_jsonpath(&doc, "$[:2]"), vec![json!(10), json!(20)]);
+        assert_eq!(eval_jsonpath(&doc, "$[3:]"), vec![json!(40), json!(50)]);
+        assert_eq!(eval_jsonpath(&doc, "$[0,2,4]"), vec![json!(10), json!(30), json!(50)]);
+        assert_eq!(eval_jsonpath(&doc, "$[0,-1]"), vec![json!(10), json!(50)]);
+
+        let obj = json!({"a": 1, "b": 2, "c": 3});
+        assert_eq!(eval_jsonpath(&obj, "$['a','c']"), vec![json!(1), json!(3)]);
+    }
+
+    #[test]
+    fn pretty_opt_distinguishes_no_match_from_json_null_and_syntax_error() {
+        let doc = json!({ "empty": null, "val": 42 });
+        assert_eq!(
+            eval_jsonpath_pretty_opt(&doc, "$.empty").unwrap(),
+            Some("null".to_string())
+        );
+        assert_eq!(eval_jsonpath_pretty_opt(&doc, "$.missing").unwrap(), None);
+        assert!(eval_jsonpath_pretty_opt(&doc, "$[unclosed").is_err());
+        // Compatibility wrapper still returns "null"
+        assert_eq!(eval_jsonpath_pretty(&doc, "$.missing"), "null");
     }
 }

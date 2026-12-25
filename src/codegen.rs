@@ -41,7 +41,22 @@ struct ResolvedRequest {
     url: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
+    form_data: Vec<(String, String)>,
     content_type: String,
+}
+
+fn percent_encode_form(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn resolve_request(node: &TreeNode, env: Option<&EnvConfig>) -> ResolvedRequest {
@@ -55,7 +70,12 @@ fn resolve_request(node: &TreeNode, env: Option<&EnvConfig>) -> ResolvedRequest 
         raw_method.clone()
     };
 
-    let url = build_final_url(node, &vars).unwrap_or_else(|_| node.url_str().to_string());
+    let url = build_final_url(node, &vars).unwrap_or_else(|_| resolve_template(node.url_str(), &vars));
+    let bt = node.body_type_str();
+    let is_form_data = raw_method != "GQL"
+        && !matches!(method.as_str(), "GET" | "HEAD")
+        && bt == "form-data";
+
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut has_ct = false;
     let mut has_auth = false;
@@ -64,7 +84,14 @@ fn resolve_request(node: &TreeNode, env: Option<&EnvConfig>) -> ResolvedRequest 
         if !h.enabled || h.key.trim().is_empty() {
             continue;
         }
-        let k = h.key.trim().to_string();
+        let k = resolve_template(&h.key, &vars).trim().to_string();
+        if k.is_empty() {
+            continue;
+        }
+        // Omit manual Content-Type for multipart form-data so HTTP clients emit boundary automatically
+        if is_form_data && k.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
         let v = resolve_template(&h.value, &vars);
         if k.eq_ignore_ascii_case("content-type") {
             has_ct = true;
@@ -89,19 +116,18 @@ fn resolve_request(node: &TreeNode, env: Option<&EnvConfig>) -> ResolvedRequest 
                 let encoded = base64_encode(format!("{u}:{p}").as_bytes());
                 headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
             }
-            "apikey"
-                if auth.api_key_in.as_deref().unwrap_or("header") == "header" => {
-                    let k = resolve_template(auth.api_key_name.as_deref().unwrap_or(""), &vars);
-                    let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
-                    if !k.is_empty() {
-                        headers.push((k, v));
-                    }
+            "apikey" if auth.api_key_in.as_deref().unwrap_or("header") == "header" => {
+                let k = resolve_template(auth.api_key_name.as_deref().unwrap_or(""), &vars);
+                let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
+                if !k.is_empty() {
+                    headers.push((k, v));
                 }
+            }
             _ => {}
         }
     }
 
-    let bt = node.body_type_str();
+    let mut form_data: Vec<(String, String)> = Vec::new();
     let (body, content_type) = if raw_method == "GQL" {
         let query = resolve_template(node.body_str(), &vars);
         let vars_raw = node
@@ -118,19 +144,35 @@ fn resolve_request(node: &TreeNode, env: Option<&EnvConfig>) -> ResolvedRequest 
         if !has_ct {
             headers.push(("Content-Type".to_string(), ct.clone()));
         }
-        (Some(serde_json::to_string_pretty(&payload).unwrap_or_default()), ct)
+        (
+            Some(serde_json::to_string_pretty(&payload).unwrap_or_default()),
+            ct,
+        )
     } else if bt == "none" || method == "GET" || method == "HEAD" {
         (None, "application/json".to_string())
+    } else if bt == "form-data" {
+        for p in &node.form_params {
+            if p.enabled && !p.key.trim().is_empty() {
+                let k = resolve_template(&p.key, &vars).trim().to_string();
+                let v = resolve_template(&p.value, &vars);
+                if !k.is_empty() {
+                    form_data.push((k, v));
+                }
+            }
+        }
+        (None, "multipart/form-data".to_string())
     } else if bt == "urlencoded" {
         let pairs: Vec<String> = node
             .form_params
             .iter()
             .filter(|p| p.enabled && !p.key.trim().is_empty())
             .map(|p| {
+                let k = resolve_template(&p.key, &vars);
+                let v = resolve_template(&p.value, &vars);
                 format!(
                     "{}={}",
-                    p.key.trim(),
-                    resolve_template(&p.value, &vars)
+                    percent_encode_form(k.trim()),
+                    percent_encode_form(&v)
                 )
             })
             .collect();
@@ -162,6 +204,7 @@ fn resolve_request(node: &TreeNode, env: Option<&EnvConfig>) -> ResolvedRequest 
         url,
         headers,
         body,
+        form_data,
         content_type,
     }
 }
@@ -198,27 +241,74 @@ fn escape_double(s: &str) -> String {
         .replace('\t', "\\t")
 }
 
+fn escape_single_shell(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
 pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -> String {
     if lang == CodeLang::Curl && node.method_str().to_uppercase() != "GQL" {
         return build_curl_command(node, env);
     }
     let req = resolve_request(node, env);
+    let is_multipart = req.content_type == "multipart/form-data";
+
     match lang {
         CodeLang::Curl => {
-            let mut parts = vec![format!("curl -X {} '{}'", req.method, req.url)];
+            let mut parts = vec![format!(
+                "curl -X {} '{}'",
+                req.method,
+                escape_single_shell(&req.url)
+            )];
             for (k, v) in &req.headers {
-                parts.push(format!("  -H '{}: {}'", k, v.replace('\'', "'\\''")));
+                parts.push(format!(
+                    "  -H '{}: {}'",
+                    escape_single_shell(k),
+                    escape_single_shell(v)
+                ));
             }
-            if let Some(b) = &req.body {
-                parts.push(format!("  -d '{}'", b.replace('\'', "'\\''")));
+            if is_multipart {
+                for (k, v) in &req.form_data {
+                    parts.push(format!(
+                        "  -F '{}={}'",
+                        escape_single_shell(k),
+                        escape_single_shell(v)
+                    ));
+                }
+            } else if let Some(b) = &req.body {
+                parts.push(format!("  -d '{}'", escape_single_shell(b)));
             }
             parts.join(" \\\n")
         }
         CodeLang::JavaOkHttp => {
-            let mut out = String::from(
-                "OkHttpClient client = new OkHttpClient();\n",
-            );
-            if let Some(b) = &req.body {
+            let mut out = String::from("OkHttpClient client = new OkHttpClient();\n");
+            let has_body_var = if is_multipart {
+                out.push_str(
+                    "MultipartBody.Builder formBuilder = new MultipartBody.Builder()\n    .setType(MultipartBody.FORM);\n",
+                );
+                for (k, v) in &req.form_data {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        let p = fp.trim();
+                        let fname = std::path::Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file.bin");
+                        out.push_str(&format!(
+                            "formBuilder.addFormDataPart(\"{}\", \"{}\", RequestBody.create(new File(\"{}\"), MediaType.parse(\"application/octet-stream\")));\n",
+                            escape_double(k),
+                            escape_double(fname),
+                            escape_double(p)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "formBuilder.addFormDataPart(\"{}\", \"{}\");\n",
+                            escape_double(k),
+                            escape_double(v)
+                        ));
+                    }
+                }
+                out.push_str("RequestBody body = formBuilder.build();\n");
+                true
+            } else if let Some(b) = &req.body {
                 out.push_str(&format!(
                     "MediaType mediaType = MediaType.parse(\"{}\");\n",
                     escape_double(&req.content_type)
@@ -227,21 +317,24 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
                     "RequestBody body = RequestBody.create(\"{}\", mediaType);\n",
                     escape_double(b)
                 ));
-            }
+                true
+            } else {
+                false
+            };
+
             out.push_str(&format!(
                 "Request request = new Request.Builder()\n    .url(\"{}\")\n",
                 escape_double(&req.url)
             ));
-            if req.body.is_some() {
+            if has_body_var {
+                out.push_str(&format!("    .method(\"{}\", body)\n", req.method));
+            } else if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
                 out.push_str(&format!(
-                    "    .method(\"{}\", body)\n",
+                    "    .method(\"{}\", RequestBody.create(\"\", null))\n",
                     req.method
                 ));
             } else {
-                out.push_str(&format!(
-                    "    .method(\"{}\", null)\n",
-                    req.method
-                ));
+                out.push_str(&format!("    .method(\"{}\", null)\n", req.method));
             }
             for (k, v) in &req.headers {
                 out.push_str(&format!(
@@ -256,17 +349,18 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
             out
         }
         CodeLang::JavaHutool => {
-            let method_fn = match req.method.as_str() {
-                "POST" => "HttpRequest.post",
-                "PUT" => "HttpRequest.put",
-                "DELETE" => "HttpRequest.delete",
-                "PATCH" => "HttpRequest.patch",
-                _ => "HttpRequest.get",
+            let mut out = match req.method.as_str() {
+                "GET" => format!("String result = HttpRequest.get(\"{}\")\n", escape_double(&req.url)),
+                "POST" => format!("String result = HttpRequest.post(\"{}\")\n", escape_double(&req.url)),
+                "PUT" => format!("String result = HttpRequest.put(\"{}\")\n", escape_double(&req.url)),
+                "DELETE" => format!("String result = HttpRequest.delete(\"{}\")\n", escape_double(&req.url)),
+                "PATCH" => format!("String result = HttpRequest.patch(\"{}\")\n", escape_double(&req.url)),
+                other => format!(
+                    "String result = HttpRequest.of(\"{}\").method(Method.valueOf(\"{}\"))\n",
+                    escape_double(&req.url),
+                    escape_double(other)
+                ),
             };
-            let mut out = format!(
-                "String result = {method_fn}(\"{}\")\n",
-                escape_double(&req.url)
-            );
             for (k, v) in &req.headers {
                 out.push_str(&format!(
                     "    .header(\"{}\", \"{}\")\n",
@@ -274,10 +368,28 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
                     escape_double(v)
                 ));
             }
-            if let Some(b) = &req.body {
+            if is_multipart {
+                for (k, v) in &req.form_data {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        out.push_str(&format!(
+                            "    .form(\"{}\", new File(\"{}\"))\n",
+                            escape_double(k),
+                            escape_double(fp.trim())
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    .form(\"{}\", \"{}\")\n",
+                            escape_double(k),
+                            escape_double(v)
+                        ));
+                    }
+                }
+            } else if let Some(b) = &req.body {
                 out.push_str(&format!("    .body(\"{}\")\n", escape_double(b)));
             }
-            out.push_str("    .timeout(20000)\n    .execute()\n    .body();\nSystem.out.println(result);");
+            out.push_str(
+                "    .timeout(20000)\n    .execute()\n    .body();\nSystem.out.println(result);",
+            );
             out
         }
         CodeLang::PythonRequests => {
@@ -294,14 +406,34 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
                 }
                 out.push_str("}\n");
             }
-            if let Some(b) = &req.body {
-                out.push_str(&format!("payload = \"\"\"{}\"\"\"\n", b.replace("\"\"\"", "\\\"\\\"\\\"")));
+            if is_multipart {
+                out.push_str("files = {\n");
+                for (k, v) in &req.form_data {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        out.push_str(&format!(
+                            "    \"{}\": open(\"{}\", \"rb\"),\n",
+                            escape_double(k),
+                            escape_double(fp.trim())
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    \"{}\": (None, \"{}\"),\n",
+                            escape_double(k),
+                            escape_double(v)
+                        ));
+                    }
+                }
+                out.push_str("}\n");
+            } else if let Some(b) = &req.body {
+                out.push_str(&format!("payload = \"{}\"\n", escape_double(b)));
             }
             let mut args = vec![format!("\"{}\"", req.method), "url".to_string()];
             if !req.headers.is_empty() {
                 args.push("headers=headers".to_string());
             }
-            if req.body.is_some() {
+            if is_multipart {
+                args.push("files=files".to_string());
+            } else if req.body.is_some() {
                 args.push("data=payload.encode('utf-8')".to_string());
             }
             out.push_str(&format!(
@@ -311,7 +443,36 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
             out
         }
         CodeLang::JsFetch => {
-            let mut out = format!("const response = await fetch(\"{}\", {{\n", escape_double(&req.url));
+            let mut out = String::new();
+            if is_multipart {
+                out.push_str("const formData = new FormData();\n");
+                for (k, v) in &req.form_data {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        out.push_str(&format!(
+                            "// Attach file from {}\nformData.append(\"{}\", new Blob([]), \"{}\");\n",
+                            escape_double(fp.trim()),
+                            escape_double(k),
+                            escape_double(
+                                std::path::Path::new(fp.trim())
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("file.bin")
+                            )
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "formData.append(\"{}\", \"{}\");\n",
+                            escape_double(k),
+                            escape_double(v)
+                        ));
+                    }
+                }
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "const response = await fetch(\"{}\", {{\n",
+                escape_double(&req.url)
+            ));
             out.push_str(&format!("  method: \"{}\",\n", req.method));
             if !req.headers.is_empty() {
                 out.push_str("  headers: {\n");
@@ -324,22 +485,63 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
                 }
                 out.push_str("  },\n");
             }
-            if let Some(b) = &req.body {
+            if is_multipart {
+                out.push_str("  body: formData,\n");
+            } else if let Some(b) = &req.body {
                 out.push_str(&format!("  body: \"{}\",\n", escape_double(b)));
             }
-            out.push_str("});\nconst data = await response.text();\nconsole.log(response.status, data);");
+            out.push_str(
+                "});\nconst data = await response.text();\nconsole.log(response.status, data);",
+            );
             out
         }
         CodeLang::GoHttp => {
-            let mut out = String::from(
-                "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n",
-            );
-            if req.body.is_some() {
+            let has_file = is_multipart && req.form_data.iter().any(|(_, v)| v.starts_with('@'));
+            let mut out = String::from("package main\n\nimport (\n");
+            if is_multipart {
+                out.push_str("\t\"bytes\"\n");
+            }
+            out.push_str("\t\"fmt\"\n\t\"io\"\n");
+            if is_multipart {
+                out.push_str("\t\"mime/multipart\"\n");
+            }
+            out.push_str("\t\"net/http\"\n");
+            if has_file {
+                out.push_str("\t\"os\"\n\t\"path/filepath\"\n");
+            }
+            if !is_multipart && req.body.is_some() {
                 out.push_str("\t\"strings\"\n");
             }
             out.push_str(")\n\nfunc main() {\n");
-            if let Some(b) = &req.body {
-                out.push_str(&format!("\tpayload := strings.NewReader(\"{}\")\n", escape_double(b)));
+            if is_multipart {
+                out.push_str("\tvar buf bytes.Buffer\n\twriter := multipart.NewWriter(&buf)\n");
+                for (idx, (k, v)) in req.form_data.iter().enumerate() {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        let p = escape_double(fp.trim());
+                        out.push_str(&format!(
+                            "\tf{idx}, _ := os.Open(\"{p}\")\n\tdefer f{idx}.Close()\n\tpart{idx}, _ := writer.CreateFormFile(\"{}\", filepath.Base(\"{p}\"))\n\t_, _ = io.Copy(part{idx}, f{idx})\n",
+                            escape_double(k)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "\t_ = writer.WriteField(\"{}\", \"{}\")\n",
+                            escape_double(k),
+                            escape_double(v)
+                        ));
+                    }
+                }
+                out.push_str("\t_ = writer.Close()\n");
+                out.push_str(&format!(
+                    "\treq, _ := http.NewRequest(\"{}\", \"{}\", &buf)\n",
+                    req.method,
+                    escape_double(&req.url)
+                ));
+                out.push_str("\treq.Header.Set(\"Content-Type\", writer.FormDataContentType())\n");
+            } else if let Some(b) = &req.body {
+                out.push_str(&format!(
+                    "\tpayload := strings.NewReader(\"{}\")\n",
+                    escape_double(b)
+                ));
                 out.push_str(&format!(
                     "\treq, _ := http.NewRequest(\"{}\", \"{}\", payload)\n",
                     req.method,
@@ -366,6 +568,25 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
         }
         CodeLang::RustReqwest => {
             let mut out = String::from("let client = reqwest::Client::new();\n");
+            if is_multipart {
+                out.push_str("let form = reqwest::multipart::Form::new()\n");
+                for (k, v) in &req.form_data {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        out.push_str(&format!(
+                            "    .file(\"{}\", \"{}\").await?\n",
+                            escape_double(k),
+                            escape_double(fp.trim())
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    .text(\"{}\", \"{}\")\n",
+                            escape_double(k),
+                            escape_double(v)
+                        ));
+                    }
+                }
+                out.push_str(";\n");
+            }
             out.push_str(&format!(
                 "let res = client\n    .request(reqwest::Method::from_bytes(b\"{}\")?, \"{}\")\n",
                 req.method,
@@ -378,10 +599,14 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
                     escape_double(v)
                 ));
             }
-            if let Some(b) = &req.body {
+            if is_multipart {
+                out.push_str("    .multipart(form)\n");
+            } else if let Some(b) = &req.body {
                 out.push_str(&format!("    .body(\"{}\")\n", escape_double(b)));
             }
-            out.push_str("    .send()\n    .await?;\nprintln!(\"{} {}\", res.status(), res.text().await?);");
+            out.push_str(
+                "    .send()\n    .await?;\nprintln!(\"{} {}\", res.status(), res.text().await?);",
+            );
             out
         }
     }
@@ -390,7 +615,7 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{KVItem, new_id};
+    use crate::model::{new_id, KVItem};
     use std::collections::HashMap;
 
     fn sample_req() -> TreeNode {
@@ -440,5 +665,101 @@ mod tests {
                 lang
             );
         }
+    }
+
+    #[test]
+    fn generates_form_data_across_all_seven_languages() {
+        let mut req = sample_req();
+        req.body = None;
+        req.body_type = Some("form-data".to_string());
+        req.form_params = vec![
+            KVItem {
+                id: new_id(),
+                key: "user".to_string(),
+                value: "alice".to_string(),
+                enabled: true,
+                description: None,
+            },
+            KVItem {
+                id: new_id(),
+                key: "avatar".to_string(),
+                value: "@/tmp/pic.png".to_string(),
+                enabled: true,
+                description: None,
+            },
+        ];
+        assert!(generate_code(&req, None, CodeLang::Curl).contains("-F 'avatar=@/tmp/pic.png'"));
+        assert!(generate_code(&req, None, CodeLang::JavaOkHttp).contains("MultipartBody.Builder"));
+        assert!(generate_code(&req, None, CodeLang::JavaHutool).contains(".form(\"user\", \"alice\")"));
+        assert!(generate_code(&req, None, CodeLang::PythonRequests).contains("files=files"));
+        assert!(generate_code(&req, None, CodeLang::JsFetch).contains("new FormData()"));
+        assert!(generate_code(&req, None, CodeLang::GoHttp).contains("multipart.NewWriter"));
+        assert!(generate_code(&req, None, CodeLang::RustReqwest).contains("reqwest::multipart::Form"));
+    }
+
+    #[test]
+    fn resolves_header_key_templates_percent_encodes_urlencoded_and_fixes_edge_cases() {
+        let mut vars = HashMap::new();
+        vars.insert("hdrKey".to_string(), "X-Custom-Key".to_string());
+        let env = EnvConfig {
+            id: "e1".into(),
+            name: "E".into(),
+            vars,
+        };
+
+        let mut req = sample_req();
+        req.headers = vec![KVItem {
+            id: new_id(),
+            key: "{{hdrKey}}".into(),
+            value: "val".into(),
+            enabled: true,
+            description: None,
+        }];
+        req.body_type = Some("urlencoded".into());
+        req.form_params = vec![KVItem {
+            id: new_id(),
+            key: "a&b".into(),
+            value: "hello world=1".into(),
+            enabled: true,
+            description: None,
+        }];
+        let py = generate_code(&req, Some(&env), CodeLang::PythonRequests);
+        assert!(py.contains("\"X-Custom-Key\": \"val\""));
+        assert!(py.contains("a%26b=hello+world%3D1"));
+
+        // Python body with backslash & trailing quote must be safely double-quoted
+        let mut py_req = sample_req();
+        py_req.body = Some("c:\\path\\to\\\"".to_string());
+        let py_body = generate_code(&py_req, None, CodeLang::PythonRequests);
+        assert!(py_body.contains(r#"payload = "c:\\path\\to\\\"""#));
+
+        // OkHttp empty POST must not pass null
+        let mut empty_post = sample_req();
+        empty_post.body = None;
+        empty_post.body_type = Some("none".into());
+        let ok = generate_code(&empty_post, None, CodeLang::JavaOkHttp);
+        assert!(ok.contains("RequestBody.create(\"\", null)"));
+
+        // Hutool HEAD/OPTIONS uses HttpRequest.of(url).method(Method.valueOf(...))
+        let mut head_req = sample_req();
+        head_req.method = Some("OPTIONS".into());
+        head_req.body_type = Some("none".into());
+        let hutool = generate_code(&head_req, None, CodeLang::JavaHutool);
+        assert!(hutool.contains("HttpRequest.of(\"https://api.example.com/v1/orders\").method(Method.valueOf(\"OPTIONS\"))"));
+
+        // GQL cURL escapes single quotes in URL (path/query) and header names
+        let mut gql = sample_req();
+        gql.method = Some("GQL".into());
+        gql.url = Some("https://api.example.com/gql/it's".into());
+        gql.headers = vec![KVItem {
+            id: new_id(),
+            key: "X-O'Neil".into(),
+            value: "v'1".into(),
+            enabled: true,
+            description: None,
+        }];
+        let gql_curl = generate_code(&gql, None, CodeLang::Curl);
+        assert!(gql_curl.contains("it'\\''s") || gql_curl.contains("it%27s"));
+        assert!(gql_curl.contains("X-O'\\''Neil"));
     }
 }

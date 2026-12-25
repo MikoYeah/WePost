@@ -6,10 +6,15 @@ use serde_json::Value;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MAX_SCRIPT_LOGS: usize = 500;
+const MAX_SCRIPT_ASSERTIONS: usize = 200;
+const MAX_SCRIPT_HEADERS: usize = 100;
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct AssertionResult {
@@ -26,33 +31,100 @@ pub struct ScriptExecutionResult {
     pub logs: Vec<String>,
 }
 
-/// Evaluate a simple JSONPath like `$.data.token`, `$.items[0].id`, or `data.token`.
+fn push_log(st: &mut ScriptExecutionResult, msg: String) {
+    if st.logs.len() < MAX_SCRIPT_LOGS {
+        st.logs.push(msg);
+    } else if st.logs.len() == MAX_SCRIPT_LOGS {
+        st.logs
+            .push(format!("[Truncated] Log limit ({MAX_SCRIPT_LOGS}) reached"));
+    }
+}
+
+fn push_assertion(st: &mut ScriptExecutionResult, assertion: AssertionResult) {
+    if st.assertions.len() < MAX_SCRIPT_ASSERTIONS {
+        st.assertions.push(assertion);
+    }
+}
+
+fn sanitize_header_part(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+/// Evaluate a JSONPath like `$.data.token`, `$.items[0].id`, `$["a.b"]`, `$['a.b'].c`, or `data.token`.
 pub fn eval_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    let trimmed = path.trim().trim_start_matches('$').trim_start_matches('.');
-    if trimmed.is_empty() {
+    let mut s = path.trim();
+    if let Some(rest) = s.strip_prefix('$') {
+        s = rest;
+    }
+    if s.is_empty() {
         return Some(root);
     }
+
     let mut cur = root;
-    for seg in trimmed.split('.') {
-        if seg.is_empty() {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            i += 1;
             continue;
         }
-        let mut rest = seg;
-        if let Some(br) = rest.find('[') {
-            let key = &rest[..br];
+        if bytes[i] == b'[' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                let mut key = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let next_ch = s[i..].chars().next()?;
+                        key.push(next_ch);
+                        i += next_ch.len_utf8();
+                    } else if b == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let ch = s[i..].chars().next()?;
+                        key.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed || i >= bytes.len() || bytes[i] != b']' {
+                    return None;
+                }
+                i += 1; // skip ']'
+                cur = cur.get(&key)?;
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let idx_str = s[start..i].trim();
+                i += 1; // skip ']'
+                let idx: usize = idx_str.parse().ok()?;
+                cur = cur.get(idx)?;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                i += 1;
+            }
+            let key = &s[start..i];
             if !key.is_empty() {
                 cur = cur.get(key)?;
             }
-            rest = &rest[br..];
-            while rest.starts_with('[') {
-                let end = rest.find(']')?;
-                let idx_str = &rest[1..end];
-                let idx: usize = idx_str.parse().ok()?;
-                cur = cur.get(idx)?;
-                rest = &rest[end + 1..];
-            }
-        } else {
-            cur = cur.get(rest)?;
         }
     }
     Some(cur)
@@ -86,36 +158,84 @@ pub fn compute_hmac_sha256(secret: &str, message: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Normalize JS/Postman-style aliases into Rhai-compatible syntax while preserving full Rhai power.
+fn replace_aliases_in_code_segment(segment: &str) -> String {
+    segment
+        .replace("pm.environment.set(", "setEnv(")
+        .replace("pm.variables.set(", "setEnv(")
+        .replace("pm.environment.get(", "getEnv(")
+        .replace("pm.variables.get(", "getEnv(")
+        .replace("pm.environment.unset(", "unsetEnv(")
+        .replace("pm.request.headers.add(", "setHeader(")
+        .replace("pm.request.headers.upsert(", "setHeader(")
+        .replace("pm.jsonPath(", "jsonPath(")
+        .replace("console.log(", "log(")
+        .replace("Date.now()", "timestamp_ms()")
+        .replace("pm.response.code", "resp_status")
+        .replace("pm.response.time", "resp_time")
+        .replace("pm.response.text()", "resp_body")
+}
+
+/// Normalize JS/Postman-style aliases into Rhai-compatible syntax while preserving
+/// string literals and comments untouched.
 fn normalize_script_for_rhai(script: &str) -> String {
     let mut out = String::with_capacity(script.len() + 64);
     for raw_line in script.lines() {
-        let mut line = raw_line.to_string();
         // Translate `const x = ...` / `var x = ...` at statement start to `let x = ...`
-        let trimmed = line.trim_start();
-        let indent_len = line.len() - trimmed.len();
-        let indent = &line[..indent_len];
-        if let Some(rest) = trimmed.strip_prefix("const ") {
-            line = format!("{indent}let {rest}");
+        let trimmed = raw_line.trim_start();
+        let indent_len = raw_line.len() - trimmed.len();
+        let indent = &raw_line[..indent_len];
+        let line = if let Some(rest) = trimmed.strip_prefix("const ") {
+            format!("{indent}let {rest}")
         } else if let Some(rest) = trimmed.strip_prefix("var ") {
-            line = format!("{indent}let {rest}");
+            format!("{indent}let {rest}")
+        } else {
+            raw_line.to_string()
+        };
+
+        // Split line into code vs quoted string literals / line comments so literals are never corrupted.
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let mut idx = 0;
+        let mut code_start = 0;
+        while idx < chars.len() {
+            let (byte_pos, ch) = chars[idx];
+            if ch == '/' && idx + 1 < chars.len() && chars[idx + 1].1 == '/' {
+                // Flush preceding code segment, then keep the line comment verbatim
+                out.push_str(&replace_aliases_in_code_segment(&line[code_start..byte_pos]));
+                out.push_str(&line[byte_pos..]);
+                code_start = line.len();
+                break;
+            }
+            if ch == '"' || ch == '\'' || ch == '`' {
+                // Flush preceding code segment
+                out.push_str(&replace_aliases_in_code_segment(&line[code_start..byte_pos]));
+                let quote = ch;
+                let str_start = byte_pos;
+                idx += 1;
+                while idx < chars.len() {
+                    let (_, c) = chars[idx];
+                    if c == '\\' && idx + 1 < chars.len() {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                    if c == quote {
+                        break;
+                    }
+                }
+                let str_end = if idx < chars.len() {
+                    chars[idx].0
+                } else {
+                    line.len()
+                };
+                out.push_str(&line[str_start..str_end]);
+                code_start = str_end;
+                continue;
+            }
+            idx += 1;
         }
-        // Normalize Postman / JS built-in aliases
-        let replaced = line
-            .replace("pm.environment.set(", "setEnv(")
-            .replace("pm.variables.set(", "setEnv(")
-            .replace("pm.environment.get(", "getEnv(")
-            .replace("pm.variables.get(", "getEnv(")
-            .replace("pm.environment.unset(", "unsetEnv(")
-            .replace("pm.request.headers.add(", "setHeader(")
-            .replace("pm.request.headers.upsert(", "setHeader(")
-            .replace("pm.jsonPath(", "jsonPath(")
-            .replace("console.log(", "log(")
-            .replace("Date.now()", "timestamp()")
-            .replace("pm.response.code", "resp_status")
-            .replace("pm.response.time", "resp_time")
-            .replace("pm.response.text()", "resp_body");
-        out.push_str(&replaced);
+        if code_start < line.len() {
+            out.push_str(&replace_aliases_in_code_segment(&line[code_start..]));
+        }
         out.push('\n');
     }
     out
@@ -124,7 +244,7 @@ fn normalize_script_for_rhai(script: &str) -> String {
 /// Execute a Pre-request or Post-response script using the embedded Rhai engine
 /// with full control flow (`if/else`, `for/while`, variables, functions) and built-in
 /// API helpers (`setEnv`, `getEnv`, `setHeader`, `extract`, `assertStatus`, `assertJson`,
-/// `md5`, `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`, `timestamp`, `uuid`, `log`).
+/// `md5`, `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`, `timestamp`, `timestamp_ms`, `uuid`, `log`).
 pub fn run_script(
     script: &str,
     env: &HashMap<String, String>,
@@ -151,7 +271,18 @@ pub fn run_script(
     engine.set_max_operations(100_000);
     engine.set_max_string_size(2 * 1024 * 1024);
     engine.set_max_array_size(10_000);
+    engine.set_max_map_size(256);
     engine.set_max_call_levels(32);
+    engine.set_max_expr_depths(64, 32);
+
+    let deadline = Instant::now() + SCRIPT_TIMEOUT;
+    engine.on_progress(move |_ops| {
+        if Instant::now() >= deadline {
+            Some(Dynamic::from("Script execution timed out (2s limit)"))
+        } else {
+            None
+        }
+    });
 
     // Environment helpers
     {
@@ -174,7 +305,12 @@ pub fn run_script(
             }
             if let Ok(mut st) = s_ref.lock() {
                 st.env_updates.insert(k.to_string(), Some(val.clone()));
-                st.logs.push(format!("env.{k} = {val}"));
+                let logged_val = if crate::vault::is_sensitive_env_key(k) {
+                    "••••••".to_string()
+                } else {
+                    val
+                };
+                push_log(&mut st, format!("env.{k} = {logged_val}"));
             }
         });
     }
@@ -187,19 +323,30 @@ pub fn run_script(
             }
             if let Ok(mut st) = s_ref.lock() {
                 st.env_updates.insert(k.to_string(), None);
-                st.logs.push(format!("unset env.{k}"));
+                push_log(&mut st, format!("unset env.{k}"));
             }
         });
     }
 
-    // Request header helper
+    // Request header helper (strips CRLF control chars & masks sensitive headers in logs)
     {
         let s_ref = Arc::clone(&state);
         engine.register_fn("setHeader", move |k: &str, v: Dynamic| {
-            let val = v.to_string();
+            let clean_k = sanitize_header_part(k);
+            let clean_v = sanitize_header_part(&v.to_string());
+            if clean_k.trim().is_empty() {
+                return;
+            }
             if let Ok(mut st) = s_ref.lock() {
-                st.added_headers.push((k.to_string(), val.clone()));
-                st.logs.push(format!("header[{k}] = {val}"));
+                if st.added_headers.len() < MAX_SCRIPT_HEADERS {
+                    st.added_headers.push((clean_k.clone(), clean_v.clone()));
+                }
+                let logged_v = if crate::vault::is_sensitive_header_name(&clean_k) {
+                    "••••••".to_string()
+                } else {
+                    clean_v
+                };
+                push_log(&mut st, format!("header[{clean_k}] = {logged_v}"));
             }
         });
     }
@@ -230,14 +377,26 @@ pub fn run_script(
                         m.insert(var_name.to_string(), val.clone());
                     }
                     if let Ok(mut st) = s_ref.lock() {
-                        st.env_updates.insert(var_name.to_string(), Some(val.clone()));
-                        st.logs.push(format!("提取 {path} → env.{var_name} = {val}"));
+                        st.env_updates
+                            .insert(var_name.to_string(), Some(val.clone()));
+                        let logged_val = if crate::vault::is_sensitive_env_key(var_name) {
+                            "••••••".to_string()
+                        } else {
+                            val.clone()
+                        };
+                        push_log(
+                            &mut st,
+                            format!("提取 {path} → env.{var_name} = {logged_val}"),
+                        );
                     }
                     val
                 }
                 None => {
                     if let Ok(mut st) = s_ref.lock() {
-                        st.logs.push(format!("⚠ 未找到路径 {path}，跳过提取 {var_name}"));
+                        push_log(
+                            &mut st,
+                            format!("⚠ 未找到路径 {path}，跳过提取 {var_name}"),
+                        );
                     }
                     String::new()
                 }
@@ -251,15 +410,18 @@ pub fn run_script(
         engine.register_fn("assertStatus", move |expected: i64| {
             let passed = resp_status == expected;
             if let Ok(mut st) = s_ref.lock() {
-                st.assertions.push(AssertionResult {
-                    name: format!("状态码 == {expected}"),
-                    passed,
-                    message: if passed {
-                        format!("实际 {resp_status}")
-                    } else {
-                        format!("期望 {expected}，实际 {resp_status}")
+                push_assertion(
+                    &mut st,
+                    AssertionResult {
+                        name: format!("状态码 == {expected}"),
+                        passed,
+                        message: if passed {
+                            format!("实际 {resp_status}")
+                        } else {
+                            format!("期望 {expected}，实际 {resp_status}")
+                        },
                     },
-                });
+                );
             }
         });
     }
@@ -274,15 +436,18 @@ pub fn run_script(
                 .map(value_to_plain_string);
             let passed = actual.as_deref() == Some(exp_str.as_str());
             if let Ok(mut st) = s_ref.lock() {
-                st.assertions.push(AssertionResult {
-                    name: format!("{path} == {exp_str}"),
-                    passed,
-                    message: match actual {
-                        Some(a) if passed => format!("匹配 ({a})"),
-                        Some(a) => format!("期望 {exp_str}，实际 {a}"),
-                        None => format!("字段 {path} 不存在"),
+                push_assertion(
+                    &mut st,
+                    AssertionResult {
+                        name: format!("{path} == {exp_str}"),
+                        passed,
+                        message: match actual {
+                            Some(a) if passed => format!("匹配 ({a})"),
+                            Some(a) => format!("期望 {exp_str}，实际 {a}"),
+                            None => format!("字段 {path} 不存在"),
+                        },
                     },
-                });
+                );
             }
         });
     }
@@ -292,15 +457,18 @@ pub fn run_script(
         engine.register_fn("assertContains", move |needle: &str| {
             let passed = body_ref.contains(needle);
             if let Ok(mut st) = s_ref.lock() {
-                st.assertions.push(AssertionResult {
-                    name: format!("响应包含 \"{needle}\""),
-                    passed,
-                    message: if passed {
-                        "匹配".to_string()
-                    } else {
-                        format!("响应体中未找到 \"{needle}\"")
+                push_assertion(
+                    &mut st,
+                    AssertionResult {
+                        name: format!("响应包含 \"{needle}\""),
+                        passed,
+                        message: if passed {
+                            "匹配".to_string()
+                        } else {
+                            format!("响应体中未找到 \"{needle}\"")
+                        },
                     },
-                });
+                );
             }
         });
     }
@@ -308,15 +476,18 @@ pub fn run_script(
         let s_ref = Arc::clone(&state);
         engine.register_fn("assertTrue", move |name: &str, cond: bool| {
             if let Ok(mut st) = s_ref.lock() {
-                st.assertions.push(AssertionResult {
-                    name: name.to_string(),
-                    passed: cond,
-                    message: if cond {
-                        "通过".to_string()
-                    } else {
-                        "断言条件为 false".to_string()
+                push_assertion(
+                    &mut st,
+                    AssertionResult {
+                        name: name.to_string(),
+                        passed: cond,
+                        message: if cond {
+                            "通过".to_string()
+                        } else {
+                            "断言条件为 false".to_string()
+                        },
                     },
-                });
+                );
             }
         });
     }
@@ -342,6 +513,12 @@ pub fn run_script(
             .unwrap_or(0)
             .to_string()
     });
+    engine.register_fn("timestamp_ms", || -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
     engine.register_fn("timestampSec", || -> String {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -355,7 +532,7 @@ pub fn run_script(
         let s_ref = Arc::clone(&state);
         engine.register_fn("log", move |v: Dynamic| {
             if let Ok(mut st) = s_ref.lock() {
-                st.logs.push(v.to_string());
+                push_log(&mut st, v.to_string());
             }
         });
     }
@@ -369,9 +546,16 @@ pub fn run_script(
 
     let normalized = normalize_script_for_rhai(script);
     if let Err(err) = engine.eval_with_scope::<Dynamic>(&mut scope, &normalized)
-        && let Ok(mut st) = state.lock() {
-            st.logs.push(format!("❌ 脚本执行错误: {err}"));
-        }
+        && let Ok(mut st) = state.lock()
+    {
+        let msg = format!("[Error] 脚本执行错误: {err}");
+        st.logs.push(msg.clone());
+        st.assertions.push(AssertionResult {
+            name: "Script Execution".to_string(),
+            passed: false,
+            message: msg,
+        });
+    }
 
     if let Ok(st) = state.lock() {
         result = st.clone();
@@ -380,19 +564,25 @@ pub fn run_script(
 }
 
 /// Apply added headers from a pre-request script onto a cloned node's header list.
+/// Strips CR/LF control characters to prevent HTTP header injection.
 pub fn apply_added_headers(headers: &mut Vec<KVItem>, added: &[(String, String)]) {
     for (k, v) in added {
+        let clean_k = sanitize_header_part(k);
+        let clean_v = sanitize_header_part(v);
+        if clean_k.trim().is_empty() {
+            continue;
+        }
         if let Some(existing) = headers
             .iter_mut()
-            .find(|h| h.key.eq_ignore_ascii_case(k))
+            .find(|h| h.key.eq_ignore_ascii_case(&clean_k))
         {
-            existing.value = v.clone();
+            existing.value = clean_v;
             existing.enabled = true;
         } else {
             headers.push(KVItem {
                 id: crate::model::new_id(),
-                key: k.clone(),
-                value: v.clone(),
+                key: clean_k,
+                value: clean_v,
                 enabled: true,
                 description: None,
             });
@@ -432,6 +622,7 @@ mod tests {
             content_type: "application/json".into(),
             final_url: "https://api.test".into(),
             timeline: None,
+            ai_metrics: None,
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,
@@ -449,6 +640,8 @@ mod tests {
             post_res.env_updates.get("hxToken"),
             Some(&Some("tok_xyz".to_string()))
         );
+        // Sensitive env key `hxToken` must be masked in logs
+        assert!(post_res.logs.iter().all(|l| !l.contains("tok_xyz")));
     }
 
     #[test]
@@ -477,5 +670,55 @@ mod tests {
             Some(&Some("5d41402abc4b2a76b9719d911017c592".to_string()))
         );
         assert!(res.assertions.iter().all(|a| a.passed));
+    }
+
+    #[test]
+    fn normalizer_preserves_string_literals_and_date_now_is_numeric() {
+        let env = HashMap::new();
+        let script = r#"
+            let literal = "keep console.log(Date.now()) and pm.response.code intact";
+            let now = Date.now();
+            assertTrue("numeric epoch ms", now > 1_000_000_000_000);
+            setEnv("literalOut", literal);
+        "#;
+        let res = run_script(script, &env, None);
+        assert!(res.assertions.iter().all(|a| a.passed));
+        assert_eq!(
+            res.env_updates.get("literalOut"),
+            Some(&Some(
+                "keep console.log(Date.now()) and pm.response.code intact".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn strips_crlf_masks_sensitive_logs_and_records_errors_as_failed_assertion() {
+        let env = HashMap::new();
+        let script = r#"
+            setHeader("Authorization\r\n", "Bearer super-secret\r\nX-Injected: 1");
+            setEnv("api_password", "pw12345");
+        "#;
+        let res = run_script(script, &env, None);
+        assert_eq!(
+            res.added_headers,
+            vec![("Authorization".into(), "Bearer super-secretX-Injected: 1".into())]
+        );
+        assert!(res.logs.iter().all(|l| !l.contains("super-secret")));
+        assert!(res.logs.iter().all(|l| !l.contains("pw12345")));
+
+        let err_res = run_script("let x = ;", &env, None);
+        assert!(err_res.assertions.iter().any(|a| !a.passed));
+        assert!(err_res.logs.iter().any(|l| l.contains("[Error]")));
+    }
+
+    #[test]
+    fn eval_json_path_supports_quoted_bracket_keys() {
+        let v: Value = serde_json::json!({
+            "a.b": { "c": [{"d.e": "ok"}] }
+        });
+        assert_eq!(
+            eval_json_path(&v, r#"$["a.b"].c[0]['d.e']"#),
+            Some(&Value::String("ok".into()))
+        );
     }
 }

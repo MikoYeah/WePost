@@ -1,8 +1,12 @@
-use crate::http_engine::{execute_request_with_options, resolve_template};
+use crate::http_engine::{execute_request_with_options, extract_set_cookies, resolve_template};
 use crate::model::{CookieRecord, EnvConfig, ProxyConfig, TreeNode};
 use crate::plugins::{execute_plugin_node, InstalledPlugin};
 use crate::script_engine::{apply_added_headers, run_script};
 use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -33,33 +37,270 @@ pub struct FlowStepResult {
     pub error: Option<String>,
 }
 
-/// Evaluate a simple branch condition like `{{token}} != ""` or `{{status}} == 200` or `{{flag}}`.
+/// Split `expr` by a logical delimiter (`||` or `&&`) ignoring delimiters inside quotes.
+fn split_logical_outside_quotes<'a>(expr: &'a str, delim: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let bytes = expr.as_bytes();
+    let dbytes = delim.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + dbytes.len() <= bytes.len() && &bytes[i..i + dbytes.len()] == dbytes {
+            parts.push(&expr[start..i]);
+            i += dbytes.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CondOp {
+    Ne,
+    Eq,
+    Ge,
+    Le,
+    Gt,
+    Lt,
+    Contains,
+}
+
+/// Find the first comparison operator outside quotes BEFORE resolving templates.
+fn split_comparison_op(expr: &str) -> Option<(&str, CondOp, &str)> {
+    let bytes = expr.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        // Skip non-ASCII UTF-8 bytes safely (operators and `{{` are pure ASCII)
+        if b >= 0x80 {
+            i += 1;
+            continue;
+        }
+        // Skip `{{...}}` template placeholders when scanning for operators
+        if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(end_rel) = expr[i + 2..].find("}}") {
+                i += 4 + end_rel;
+                continue;
+            }
+        }
+        let rest_bytes = &bytes[i..];
+        if rest_bytes.starts_with(b"!=") {
+            return Some((&expr[..i], CondOp::Ne, &expr[i + 2..]));
+        }
+        if rest_bytes.starts_with(b"==") {
+            return Some((&expr[..i], CondOp::Eq, &expr[i + 2..]));
+        }
+        if rest_bytes.starts_with(b">=") {
+            return Some((&expr[..i], CondOp::Ge, &expr[i + 2..]));
+        }
+        if rest_bytes.starts_with(b"<=") {
+            return Some((&expr[..i], CondOp::Le, &expr[i + 2..]));
+        }
+        if rest_bytes.starts_with(b">") {
+            return Some((&expr[..i], CondOp::Gt, &expr[i + 1..]));
+        }
+        if rest_bytes.starts_with(b"<") {
+            return Some((&expr[..i], CondOp::Lt, &expr[i + 1..]));
+        }
+        if i > 0
+            && bytes[i - 1].is_ascii_whitespace()
+            && rest_bytes.len() > 8
+            && rest_bytes[..8].eq_ignore_ascii_case(b"contains")
+            && bytes[i + 8].is_ascii_whitespace()
+        {
+            return Some((&expr[..i], CondOp::Contains, &expr[i + 8..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Remove any unresolved `{{...}}` placeholders safely (including embedded ones).
+fn strip_unresolved_placeholders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            rest = &after[end + 2..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_condition_operand(raw: &str, vars: &HashMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    let (unquoted, was_quoted) = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        (&trimmed[1..trimmed.len() - 1], true)
+    } else {
+        (trimmed, false)
+    };
+    let resolved = resolve_template(unquoted, vars);
+    let cleaned = strip_unresolved_placeholders(&resolved);
+    if was_quoted {
+        cleaned
+    } else {
+        cleaned.trim().to_string()
+    }
+}
+
+fn eval_atomic_condition(expr: &str, vars: &HashMap<String, String>) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some((lhs_raw, op, rhs_raw)) = split_comparison_op(trimmed) {
+        let lhs = resolve_condition_operand(lhs_raw, vars);
+        let rhs = resolve_condition_operand(rhs_raw, vars);
+        return match op {
+            CondOp::Ne => lhs != rhs,
+            CondOp::Eq => lhs == rhs,
+            CondOp::Contains => lhs.contains(&rhs),
+            CondOp::Ge => match (lhs.parse::<f64>(), rhs.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a >= b,
+                _ => lhs >= rhs,
+            },
+            CondOp::Le => match (lhs.parse::<f64>(), rhs.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a <= b,
+                _ => lhs <= rhs,
+            },
+            CondOp::Gt => match (lhs.parse::<f64>(), rhs.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a > b,
+                _ => lhs > rhs,
+            },
+            CondOp::Lt => match (lhs.parse::<f64>(), rhs.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a < b,
+                _ => lhs < rhs,
+            },
+        };
+    }
+
+    let bare = resolve_condition_operand(trimmed, vars);
+    !bare.is_empty() && !bare.eq_ignore_ascii_case("false") && bare != "0"
+}
+
+/// Evaluate a branch condition like `{{token}} != ""`, `{{status}} >= 200 && {{body}} contains "ok"`,
+/// or `{{a}} == 1 || {{b}} == 2`. Operators are parsed BEFORE resolving `{{vars}}` so values
+/// containing `==` (e.g. Base64 tokens) never break expression splitting.
 pub fn eval_flow_condition(cond: &str, vars: &HashMap<String, String>) -> bool {
     let trimmed = cond.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let resolved = resolve_template(trimmed, vars);
-    fn clean_val(s: &str) -> &str {
-        let t = s.trim().trim_matches('"').trim_matches('\'');
-        if t.starts_with("{{") && t.ends_with("}}") {
-            ""
-        } else {
-            t
+    let or_branches = split_logical_outside_quotes(trimmed, "||");
+    for branch in or_branches {
+        let and_parts = split_logical_outside_quotes(branch, "&&");
+        if and_parts
+            .iter()
+            .all(|part| eval_atomic_condition(part, vars))
+        {
+            return true;
         }
     }
-    if let Some((lhs, rhs)) = resolved.split_once("!=") {
-        return clean_val(lhs) != clean_val(rhs);
+    false
+}
+
+/// Extract script compile/runtime error messages from `ScriptExecutionResult::logs`.
+fn collect_script_errors(logs: &[String]) -> Vec<String> {
+    logs.iter()
+        .filter(|l| l.contains("脚本执行错误") || l.starts_with('❌'))
+        .cloned()
+        .collect()
+}
+
+/// Merge newly captured `Set-Cookie` entries into the mutable flow cookie jar.
+fn merge_flow_cookies(jar: &mut Vec<CookieRecord>, incoming: Vec<CookieRecord>) {
+    for nc in incoming {
+        if let Some(existing) = jar
+            .iter_mut()
+            .find(|c| c.domain == nc.domain && c.name == nc.name && c.path == nc.path)
+        {
+            *existing = nc;
+        } else {
+            jar.push(nc);
+        }
     }
-    if let Some((lhs, rhs)) = resolved.split_once("==") {
-        return clean_val(lhs) == clean_val(rhs);
-    }
-    let bare = clean_val(&resolved);
-    !bare.is_empty() && bare != "false" && bare != "0"
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_flow(
+    steps: Vec<FlowStep>,
+    all_nodes: Vec<TreeNode>,
+    plugins: Vec<InstalledPlugin>,
+    initial_env: Option<EnvConfig>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
+    cookies: Vec<CookieRecord>,
+    timeout_secs: u64,
+    verify_ssl: bool,
+) -> (Vec<FlowStepResult>, HashMap<String, String>) {
+    execute_flow_cancellable(
+        steps,
+        all_nodes,
+        plugins,
+        initial_env,
+        proxy_mode,
+        proxy_config,
+        cookies,
+        timeout_secs,
+        verify_ssl,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_flow_cancellable(
     steps: Vec<FlowStep>,
     all_nodes: Vec<TreeNode>,
     _plugins: Vec<InstalledPlugin>,
@@ -69,15 +310,20 @@ pub async fn execute_flow(
     cookies: Vec<CookieRecord>,
     timeout_secs: u64,
     verify_ssl: bool,
+    cancel: Arc<AtomicBool>,
 ) -> (Vec<FlowStepResult>, HashMap<String, String>) {
     let mut live_env = initial_env.unwrap_or_else(|| EnvConfig {
         id: "flow_env".to_string(),
         name: "Flow".to_string(),
         vars: HashMap::new(),
     });
+    let mut live_cookies = cookies;
     let mut results: Vec<FlowStepResult> = Vec::new();
 
     'outer: for (idx, step) in steps.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break 'outer;
+        }
         if !step.enabled {
             continue;
         }
@@ -104,6 +350,9 @@ pub async fn execute_flow(
 
         let loops = step.repeat.clamp(1, 50);
         for iter in 1..=loops {
+            if cancel.load(Ordering::Relaxed) {
+                break 'outer;
+            }
             if !eval_flow_condition(&step.condition, &live_env.vars) {
                 results.push(FlowStepResult {
                     step_index: idx,
@@ -123,30 +372,44 @@ pub async fn execute_flow(
             }
 
             if step.delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(step.delay_ms.min(10_000)))
-                    .await;
+                let mut remaining = step.delay_ms.min(10_000);
+                while remaining > 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    let slice = remaining.min(50);
+                    tokio::time::sleep(std::time::Duration::from_millis(slice)).await;
+                    remaining = remaining.saturating_sub(slice);
+                }
+            }
+
+            if cancel.load(Ordering::Relaxed) {
+                break 'outer;
             }
 
             let mut node = orig_node.clone();
             let mut extracted: Vec<(String, String)> = Vec::new();
+            let mut pre_script_errors: Vec<String> = Vec::new();
 
             // Pre-request script
             if let Some(pre) = node.pre_script.as_deref()
-                && !pre.trim().is_empty() {
-                    let pre_res = run_script(pre, &live_env.vars, None);
-                    for (k, v) in pre_res.env_updates {
-                        match v {
-                            Some(val) => {
-                                live_env.vars.insert(k.clone(), val.clone());
-                                extracted.push((k, val));
-                            }
-                            None => {
-                                live_env.vars.remove(&k);
-                            }
+                && !pre.trim().is_empty()
+            {
+                let pre_res = run_script(pre, &live_env.vars, None);
+                pre_script_errors = collect_script_errors(&pre_res.logs);
+                for (k, v) in pre_res.env_updates {
+                    match v {
+                        Some(val) => {
+                            live_env.vars.insert(k.clone(), val.clone());
+                            extracted.push((k, val));
+                        }
+                        None => {
+                            live_env.vars.remove(&k);
                         }
                     }
-                    apply_added_headers(&mut node.headers, &pre_res.added_headers);
                 }
+                apply_added_headers(&mut node.headers, &pre_res.added_headers);
+            }
 
             let exec = if node.method_str().eq_ignore_ascii_case("PLUGIN") {
                 execute_plugin_node(
@@ -163,7 +426,7 @@ pub async fn execute_flow(
                     Some(live_env.clone()),
                     proxy_mode.clone(),
                     proxy_config.clone(),
-                    &cookies,
+                    &live_cookies,
                     timeout_secs,
                     verify_ssl,
                     None,
@@ -173,28 +436,50 @@ pub async fn execute_flow(
 
             match exec {
                 Ok(resp) => {
+                    // Propagate Set-Cookie headers across downstream flow steps
+                    let captured = extract_set_cookies(&resp.final_url, &resp.headers);
+                    merge_flow_cookies(&mut live_cookies, captured);
+
                     let mut assertions_passed = 0usize;
-                    let mut assertions_total = 0usize;
+                    let mut assertions_total = pre_script_errors.len();
+                    let mut script_errors = pre_script_errors;
+
                     if let Some(post) = node.post_script.as_deref()
-                        && !post.trim().is_empty() {
-                            let post_res = run_script(post, &live_env.vars, Some(&resp));
-                            assertions_total = post_res.assertions.len();
-                            assertions_passed =
-                                post_res.assertions.iter().filter(|a| a.passed).count();
-                            for (k, v) in post_res.env_updates {
-                                match v {
-                                    Some(val) => {
-                                        live_env.vars.insert(k.clone(), val.clone());
-                                        extracted.push((k, val));
-                                    }
-                                    None => {
-                                        live_env.vars.remove(&k);
-                                    }
+                        && !post.trim().is_empty()
+                    {
+                        let post_res = run_script(post, &live_env.vars, Some(&resp));
+                        assertions_total += post_res.assertions.len();
+                        assertions_passed +=
+                            post_res.assertions.iter().filter(|a| a.passed).count();
+
+                        let post_errs = collect_script_errors(&post_res.logs);
+                        let already_counted = post_res.assertions.iter().any(|a| {
+                            !a.passed
+                                && (a.name.contains("脚本") || a.message.contains("脚本执行错误"))
+                        });
+                        if !post_errs.is_empty() {
+                            if !already_counted {
+                                assertions_total += post_errs.len();
+                            }
+                            script_errors.extend(post_errs);
+                        }
+
+                        for (k, v) in post_res.env_updates {
+                            match v {
+                                Some(val) => {
+                                    live_env.vars.insert(k.clone(), val.clone());
+                                    extracted.push((k, val));
+                                }
+                                None => {
+                                    live_env.vars.remove(&k);
                                 }
                             }
                         }
+                    }
+
                     let http_ok = (200..400).contains(&resp.status);
-                    let passed = http_ok && assertions_passed == assertions_total;
+                    let passed =
+                        http_ok && assertions_passed == assertions_total && script_errors.is_empty();
                     results.push(FlowStepResult {
                         step_index: idx,
                         iteration: iter,
@@ -209,6 +494,8 @@ pub async fn execute_flow(
                         extracted_vars: extracted,
                         error: if passed {
                             None
+                        } else if !script_errors.is_empty() {
+                            Some(script_errors.join("; "))
                         } else if !http_ok {
                             Some(format!("HTTP {}", resp.status))
                         } else {
@@ -230,7 +517,7 @@ pub async fn execute_flow(
                         passed: false,
                         skipped: false,
                         assertions_passed: 0,
-                        assertions_total: 0,
+                        assertions_total: pre_script_errors.len(),
                         extracted_vars: extracted,
                         error: Some(err),
                     });
@@ -259,5 +546,114 @@ mod tests {
         assert!(eval_flow_condition("{{code}} == 0", &vars));
         assert!(!eval_flow_condition("{{code}} == 500", &vars));
         assert!(!eval_flow_condition("{{missing}} != \"\"", &vars));
+    }
+
+    #[test]
+    fn flow_conditions_handle_base64_equals_numeric_contains_compound_and_embedded_missing() {
+        let mut vars = HashMap::new();
+        vars.insert("b64".into(), "YWJj==".into());
+        vars.insert("status".into(), "201".into());
+        vars.insert("msg".into(), "order created ok".into());
+
+        // Base64 value containing `==` must not break `==` / `!=` splitting
+        assert!(eval_flow_condition("{{b64}} == \"YWJj==\"", &vars));
+        assert!(eval_flow_condition("{{b64}} != \"\"", &vars));
+        assert!(!eval_flow_condition("{{b64}} == \"other\"", &vars));
+
+        // Numeric and contains operators + compound && / ||
+        assert!(eval_flow_condition(
+            "{{status}} >= 200 && {{status}} < 300 && {{msg}} contains \"created\"",
+            &vars
+        ));
+        assert!(!eval_flow_condition(
+            "{{status}} >= 200 && {{status}} <= 200",
+            &vars
+        ));
+        assert!(eval_flow_condition(
+            "{{status}} == 404 || {{status}} > 200",
+            &vars
+        ));
+
+        // Embedded unresolved placeholder cleaned safely
+        assert!(eval_flow_condition("prefix_{{missing}} == \"prefix_\"", &vars));
+    }
+
+    #[test]
+    fn script_compile_or_runtime_error_surfaces_in_collect_script_errors() {
+        let env = HashMap::new();
+        let bad = run_script("let x = ;", &env, None);
+        let errs = collect_script_errors(&bad.logs);
+        assert!(!errs.is_empty());
+    }
+
+    #[test]
+    fn merge_flow_cookies_updates_existing_and_appends_new() {
+        let mut jar = vec![CookieRecord {
+            id: "1".into(),
+            domain: "api.example.com".into(),
+            name: "sid".into(),
+            value: "old".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: None,
+            expires_at: None,
+        }];
+        let incoming = vec![
+            CookieRecord {
+                id: "2".into(),
+                domain: "api.example.com".into(),
+                name: "sid".into(),
+                value: "new_session".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                same_site: None,
+                expires_at: None,
+            },
+            CookieRecord {
+                id: "3".into(),
+                domain: "api.example.com".into(),
+                name: "csrf".into(),
+                value: "xyz".into(),
+                path: "/".into(),
+                secure: false,
+                http_only: false,
+                same_site: None,
+                expires_at: None,
+            },
+        ];
+        merge_flow_cookies(&mut jar, incoming);
+        assert_eq!(jar.len(), 2);
+        assert_eq!(jar[0].value, "new_session");
+        assert_eq!(jar[1].name, "csrf");
+    }
+
+    #[tokio::test]
+    async fn execute_flow_cancellable_stops_immediately_when_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let steps = vec![FlowStep {
+            id: "s1".into(),
+            req_id: "missing".into(),
+            enabled: true,
+            repeat: 1,
+            delay_ms: 0,
+            stop_on_fail: false,
+            condition: String::new(),
+        }];
+        let (results, _) = execute_flow_cancellable(
+            steps,
+            vec![],
+            vec![],
+            None,
+            "direct".into(),
+            ProxyConfig::default(),
+            vec![],
+            5,
+            true,
+            cancel,
+        )
+        .await;
+        assert!(results.is_empty());
     }
 }

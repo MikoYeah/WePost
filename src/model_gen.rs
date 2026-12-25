@@ -1,5 +1,5 @@
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelLang {
@@ -27,41 +27,403 @@ impl ModelLang {
     }
 }
 
-fn to_pascal(s: &str) -> String {
+/// Convert any string into a valid ASCII PascalCase identifier with `fallback`.
+fn to_pascal_ascii(s: &str, fallback: &str) -> String {
     let mut out = String::new();
     let mut cap_next = true;
     for ch in s.chars() {
-        if ch == '_' || ch == '-' || ch == ' ' {
-            cap_next = true;
-        } else if cap_next {
-            out.extend(ch.to_uppercase());
-            cap_next = false;
+        if ch.is_ascii_alphanumeric() {
+            if cap_next {
+                out.push(ch.to_ascii_uppercase());
+                cap_next = false;
+            } else {
+                out.push(ch);
+            }
         } else {
-            out.push(ch);
+            cap_next = true;
         }
     }
     if out.is_empty() {
-        "ResponseModel".to_string()
+        fallback.to_string()
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        format!("Model{out}")
     } else {
         out
     }
 }
 
-fn to_snake(s: &str) -> String {
+/// Convert any string into a valid ASCII snake_case identifier for Rust fields.
+fn to_snake_ascii(s: &str) -> String {
     let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if ch.is_uppercase() {
-            if i > 0 {
+    let mut prev_underscore = true;
+    let mut prev_lower_or_digit = false;
+    for ch in s.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() && prev_lower_or_digit && !prev_underscore {
                 out.push('_');
             }
-            out.extend(ch.to_lowercase());
-        } else if ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+            prev_lower_or_digit = false;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            prev_underscore = false;
+            prev_lower_or_digit = true;
+        } else if !prev_underscore && !out.is_empty() {
             out.push('_');
+            prev_underscore = true;
+            prev_lower_or_digit = false;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "field".to_string()
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        format!("f_{out}")
+    } else {
+        out
+    }
+}
+
+/// Match serde's `#[serde(rename_all = "camelCase")]` transformation on a Rust field identifier.
+fn serde_camel_case(snake: &str) -> String {
+    let mut out = String::with_capacity(snake.len());
+    let mut cap_next = false;
+    for ch in snake.chars() {
+        if ch == '_' {
+            if !out.is_empty() {
+                cap_next = true;
+            }
+        } else if cap_next {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
         } else {
             out.push(ch);
         }
     }
     out
+}
+
+/// Convert any JSON key into a valid ASCII Java field identifier.
+fn to_java_field(s: &str) -> String {
+    let mut out = String::new();
+    let mut cap_next = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if out.is_empty() {
+                if ch == '_' {
+                    out.push('_');
+                } else {
+                    out.push(ch.to_ascii_lowercase());
+                }
+                cap_next = false;
+            } else if cap_next {
+                out.push(ch.to_ascii_uppercase());
+                cap_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else if !out.is_empty() {
+            cap_next = true;
+        }
+    }
+    if out.is_empty() {
+        "field".to_string()
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        format!("field{out}")
+    } else if is_java_keyword(&out) {
+        format!("{out}Value")
+    } else {
+        out
+    }
+}
+
+fn is_java_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "false"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "null"
+            | "package"
+            | "permits"
+            | "private"
+            | "protected"
+            | "public"
+            | "record"
+            | "return"
+            | "sealed"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "true"
+            | "try"
+            | "var"
+            | "void"
+            | "volatile"
+            | "while"
+            | "yield"
+    )
+}
+
+fn is_go_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "break"
+            | "case"
+            | "chan"
+            | "const"
+            | "continue"
+            | "default"
+            | "defer"
+            | "else"
+            | "fallthrough"
+            | "for"
+            | "func"
+            | "go"
+            | "goto"
+            | "if"
+            | "import"
+            | "interface"
+            | "map"
+            | "package"
+            | "range"
+            | "return"
+            | "select"
+            | "struct"
+            | "switch"
+            | "type"
+            | "var"
+    )
+}
+
+fn to_go_field(k: &str) -> String {
+    let mut name = to_pascal_ascii(k, "Field");
+    if is_go_keyword(&name) {
+        name.push_str("Field");
+    }
+    name
+}
+
+fn is_ts_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn escape_quoted_key(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Escape Rust keywords. Returns `(rust_ident_for_code, serde_raw_field_name)`.
+/// Note: `self`, `Self`, `super`, `crate` cannot use `r#` in Rust, so they receive a `_field` suffix.
+fn sanitize_rust_field(raw_snake: &str) -> (String, String) {
+    match raw_snake {
+        "self" | "Self" | "super" | "crate" => {
+            let renamed = format!("{raw_snake}_field");
+            (renamed.clone(), renamed)
+        }
+        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
+        | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match"
+        | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
+        | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become"
+        | "box" | "do" | "final" | "macro" | "override" | "priv" | "try" | "typeof"
+        | "unsized" | "virtual" | "yield" | "gen" => {
+            (format!("r#{raw_snake}"), raw_snake.to_string())
+        }
+        _ => (raw_snake.to_string(), raw_snake.to_string()),
+    }
+}
+
+/// Merge two JSON values so that missing/null fields across array elements are unioned.
+fn merge_json_values(existing: &Value, incoming: &Value) -> Value {
+    match (existing, incoming) {
+        (Value::Null, other) => other.clone(),
+        (other, Value::Null) => other.clone(),
+        (Value::Object(a), Value::Object(b)) => {
+            let mut merged = a.clone();
+            for (k, v) in b {
+                match merged.get(k) {
+                    Some(prev) => {
+                        let next = merge_json_values(prev, v);
+                        merged.insert(k.clone(), next);
+                    }
+                    None => {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(merged)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            let mut combined = a.clone();
+            combined.extend(b.iter().cloned());
+            Value::Array(combined)
+        }
+        (Value::Number(na), Value::Number(nb)) => {
+            // Prefer float if either is float; prefer u64 > i64::MAX if either is
+            let a_float = na.is_f64() && !na.is_i64() && !na.is_u64();
+            let b_float = nb.is_f64() && !nb.is_i64() && !nb.is_u64();
+            if b_float && !a_float {
+                incoming.clone()
+            } else if nb.is_u64() && !nb.is_i64() && !(na.is_u64() && !na.is_i64()) {
+                incoming.clone()
+            } else {
+                existing.clone()
+            }
+        }
+        _ => existing.clone(),
+    }
+}
+
+/// Merge all object elements of a JSON array into a single representative `Value::Object`.
+fn merge_array_objects(arr: &[Value]) -> Option<Value> {
+    let mut merged: Option<Map<String, Value>> = None;
+    for item in arr {
+        if let Value::Object(obj) = item {
+            match &mut merged {
+                None => merged = Some(obj.clone()),
+                Some(acc) => {
+                    for (k, v) in obj {
+                        match acc.get(k) {
+                            Some(prev) => {
+                                let next = merge_json_values(prev, v);
+                                acc.insert(k.clone(), next);
+                            }
+                            None => {
+                                acc.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    merged.map(Value::Object)
+}
+
+/// Pick the best merged representative element from an array of primitives/objects.
+fn representative_array_element(arr: &[Value]) -> Option<Value> {
+    if arr.is_empty() {
+        return None;
+    }
+    if let Some(merged_obj) = merge_array_objects(arr) {
+        return Some(merged_obj);
+    }
+    let mut acc = arr[0].clone();
+    for item in &arr[1..] {
+        acc = merge_json_values(&acc, item);
+    }
+    Some(acc)
+}
+
+/// Count occurrences of raw nested struct names so colliding names like `user.meta` & `order.meta`
+/// are both disambiguated with their parent prefix (`UserMeta`, `OrderMeta`).
+fn count_nested_type_names(val: &Value, counts: &mut HashMap<String, usize>) {
+    let Some(map) = val.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        match v {
+            Value::Object(_) => {
+                let simple = to_pascal_ascii(k, "NestedModel");
+                *counts.entry(simple).or_insert(0) += 1;
+                count_nested_type_names(v, counts);
+            }
+            Value::Array(arr) => {
+                if let Some(rep) = representative_array_element(arr)
+                    && rep.is_object()
+                {
+                    let item_key = format!("{k}Item");
+                    let simple = to_pascal_ascii(&item_key, "ItemModel");
+                    *counts.entry(simple).or_insert(0) += 1;
+                    count_nested_type_names(&rep, counts);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct NameAlloc {
+    counts: HashMap<String, usize>,
+    used: HashSet<String>,
+}
+
+impl NameAlloc {
+    fn new(root_name: &str, root_val: &Value) -> Self {
+        let mut counts = HashMap::new();
+        *counts.entry(root_name.to_string()).or_insert(0) += 1;
+        count_nested_type_names(root_val, &mut counts);
+        let mut used = HashSet::new();
+        used.insert(root_name.to_string());
+        Self { counts, used }
+    }
+
+    fn alloc_nested(&mut self, parent_name: &str, field_key: &str, fallback: &str) -> String {
+        let simple = to_pascal_ascii(field_key, fallback);
+        let is_colliding = self.counts.get(&simple).copied().unwrap_or(0) > 1
+            || self.used.contains(&simple);
+        let base_candidate = if is_colliding {
+            format!("{parent_name}{simple}")
+        } else {
+            simple
+        };
+        if self.used.insert(base_candidate.clone()) {
+            return base_candidate;
+        }
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("{base_candidate}{idx}");
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
 }
 
 /// Generate strongly-typed data model code from a JSON payload,
@@ -74,18 +436,17 @@ pub fn generate_model(
 ) -> Result<String, String> {
     let val: Value =
         serde_json::from_str(json_str.trim()).map_err(|e| format!("响应不是合法 JSON: {e}"))?;
-    let root_obj = match &val {
-        Value::Object(_) => &val,
-        Value::Array(arr) => arr
-            .first()
-            .filter(|v| v.is_object())
+    let root_obj: Value = match &val {
+        Value::Object(_) => val.clone(),
+        Value::Array(arr) => merge_array_objects(arr)
             .ok_or_else(|| "JSON 数组为空或元素非对象".to_string())?,
         _ => return Err("仅支持从 JSON 对象或对象数组生成实体模型".to_string()),
     };
 
     let mut sections: Vec<String> = Vec::new();
-    let base_name = to_pascal(root_name);
-    emit_struct(&base_name, root_obj, notes, lang, &mut sections);
+    let base_name = to_pascal_ascii(root_name, "RootModel");
+    let mut alloc = NameAlloc::new(&base_name, &root_obj);
+    emit_struct(&base_name, &root_obj, notes, lang, &mut alloc, &mut sections);
     Ok(sections.join("\n\n"))
 }
 
@@ -94,6 +455,7 @@ fn emit_struct(
     val: &Value,
     notes: &HashMap<String, String>,
     lang: ModelLang,
+    alloc: &mut NameAlloc,
     out: &mut Vec<String>,
 ) {
     let Some(map) = val.as_object() else {
@@ -109,8 +471,15 @@ fn emit_struct(
                 if let Some(note) = notes.get(k) {
                     buf.push_str(&format!("    /** {note} */\n"));
                 }
-                let ty = infer_type(k, v, lang, &mut nested);
-                buf.push_str(&format!("    private {ty} {k};\n"));
+                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
+                let java_field = to_java_field(k);
+                if java_field != *k {
+                    buf.push_str(&format!(
+                        "    @JsonProperty(\"{}\")\n",
+                        escape_quoted_key(k)
+                    ));
+                }
+                buf.push_str(&format!("    private {ty} {java_field};\n"));
             }
             buf.push('}');
         }
@@ -120,22 +489,28 @@ fn emit_struct(
                 if let Some(note) = notes.get(k) {
                     buf.push_str(&format!("  /** {note} */\n"));
                 }
-                let ty = infer_type(k, v, lang, &mut nested);
+                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
                 let opt = if v.is_null() { "?" } else { "" };
-                buf.push_str(&format!("  {k}{opt}: {ty};\n"));
+                let prop_name = if is_ts_identifier(k) {
+                    k.clone()
+                } else {
+                    format!("\"{}\"", escape_quoted_key(k))
+                };
+                buf.push_str(&format!("  {prop_name}{opt}: {ty};\n"));
             }
             buf.push('}');
         }
         ModelLang::Go => {
             buf.push_str(&format!("type {name} struct {{\n"));
             for (k, v) in map {
-                let go_field = to_pascal(k);
-                let ty = infer_type(k, v, lang, &mut nested);
+                let go_field = to_go_field(k);
+                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
                 let comment = notes
                     .get(k)
                     .map(|n| format!(" // {n}"))
                     .unwrap_or_default();
-                buf.push_str(&format!("\t{go_field} {ty} `json:\"{k}\"`{comment}\n"));
+                let tag_key = escape_quoted_key(k);
+                buf.push_str(&format!("\t{go_field} {ty} `json:\"{tag_key}\"`{comment}\n"));
             }
             buf.push('}');
         }
@@ -147,20 +522,16 @@ fn emit_struct(
                 if let Some(note) = notes.get(k) {
                     buf.push_str(&format!("    /// {note}\n"));
                 }
-                let raw_rust_field = to_snake(k);
-                let rust_field = match raw_rust_field.as_str() {
-                    "type" | "match" | "ref" | "mod" | "fn" | "in" | "loop" | "move" | "use" => {
-                        format!("r#{raw_rust_field}")
-                    }
-                    _ => raw_rust_field,
-                };
-                let ty = infer_type(k, v, lang, &mut nested);
-                if rust_field != *k && !k.contains('_') {
-                    // camelCase handled by rename_all
-                } else if rust_field != *k {
-                    buf.push_str(&format!("    #[serde(rename = \"{k}\")]\n"));
+                let raw_snake = to_snake_ascii(k);
+                let (rust_ident, serde_field_name) = sanitize_rust_field(&raw_snake);
+                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
+                if serde_camel_case(&serde_field_name) != *k {
+                    buf.push_str(&format!(
+                        "    #[serde(rename = \"{}\")]\n",
+                        escape_quoted_key(k)
+                    ));
                 }
-                buf.push_str(&format!("    pub {rust_field}: {ty},\n"));
+                buf.push_str(&format!("    pub {rust_ident}: {ty},\n"));
             }
             buf.push('}');
         }
@@ -168,14 +539,16 @@ fn emit_struct(
 
     out.push(buf);
     for (sub_name, sub_val) in nested {
-        emit_struct(&sub_name, &sub_val, notes, lang, out);
+        emit_struct(&sub_name, &sub_val, notes, lang, alloc, out);
     }
 }
 
 fn infer_type(
+    parent_name: &str,
     key: &str,
     v: &Value,
     lang: ModelLang,
+    alloc: &mut NameAlloc,
     nested: &mut Vec<(String, Value)>,
 ) -> String {
     match v {
@@ -192,12 +565,37 @@ fn infer_type(
             ModelLang::Rust => "bool".into(),
         },
         Value::Number(n) => {
+            let is_large_u64 = n.is_u64() && !n.is_i64();
             let is_float = n.is_f64() && !n.is_i64() && !n.is_u64();
             match lang {
-                ModelLang::Java => if is_float { "Double" } else { "Long" }.into(),
+                ModelLang::Java => {
+                    if is_large_u64 {
+                        "BigInteger".into()
+                    } else if is_float {
+                        "Double".into()
+                    } else {
+                        "Long".into()
+                    }
+                }
                 ModelLang::TypeScript => "number".into(),
-                ModelLang::Go => if is_float { "float64" } else { "int64" }.into(),
-                ModelLang::Rust => if is_float { "f64" } else { "i64" }.into(),
+                ModelLang::Go => {
+                    if is_large_u64 {
+                        "uint64".into()
+                    } else if is_float {
+                        "float64".into()
+                    } else {
+                        "int64".into()
+                    }
+                }
+                ModelLang::Rust => {
+                    if is_large_u64 {
+                        "u64".into()
+                    } else if is_float {
+                        "f64".into()
+                    } else {
+                        "i64".into()
+                    }
+                }
             }
         }
         Value::String(_) => match lang {
@@ -207,14 +605,14 @@ fn infer_type(
             ModelLang::Rust => "String".into(),
         },
         Value::Object(_) => {
-            let sub_name = to_pascal(key);
+            let sub_name = alloc.alloc_nested(parent_name, key, "NestedModel");
             nested.push((sub_name.clone(), v.clone()));
             sub_name
         }
         Value::Array(arr) => {
-            if let Some(first) = arr.first() {
+            if let Some(rep) = representative_array_element(arr) {
                 let item_key = format!("{key}Item");
-                let inner = infer_type(&item_key, first, lang, nested);
+                let inner = infer_type(parent_name, &item_key, &rep, lang, alloc, nested);
                 match lang {
                     ModelLang::Java => format!("List<{inner}>"),
                     ModelLang::TypeScript => format!("{inner}[]"),
@@ -249,5 +647,59 @@ mod tests {
             assert!(out.contains("OrderResp"), "missing struct in {:?}", lang);
             assert!(out.contains("Data"), "missing nested struct in {:?}", lang);
         }
+    }
+
+    #[test]
+    fn sanitizes_non_ascii_root_and_escapes_keywords_across_languages() {
+        let json = r#"{
+            "class": "vip",
+            "async": true,
+            "self": "me",
+            "user_id": 123,
+            "content-type": "application/json",
+            "bigId": 18446744073709551615
+        }"#;
+        let notes = HashMap::new();
+
+        let java = generate_model("订单响应", json, &notes, ModelLang::Java).unwrap();
+        assert!(java.contains("public class RootModel"));
+        assert!(java.contains("@JsonProperty(\"class\")"));
+        assert!(java.contains("private String classValue;"));
+        assert!(java.contains("@JsonProperty(\"content-type\")"));
+        assert!(java.contains("BigInteger bigId;"));
+
+        let ts = generate_model("订单响应", json, &notes, ModelLang::TypeScript).unwrap();
+        assert!(ts.contains("export interface RootModel"));
+        assert!(ts.contains("\"content-type\": string;"));
+
+        let go = generate_model("订单响应", json, &notes, ModelLang::Go).unwrap();
+        assert!(go.contains("type RootModel struct"));
+        assert!(go.contains("BigId uint64 `json:\"bigId\"`"));
+
+        let rust = generate_model("订单响应", json, &notes, ModelLang::Rust).unwrap();
+        assert!(rust.contains("pub struct RootModel"));
+        assert!(rust.contains("pub r#async: bool,"));
+        assert!(rust.contains("#[serde(rename = \"self\")]\n    pub self_field: String,"));
+        assert!(rust.contains("#[serde(rename = \"user_id\")]\n    pub user_id: i64,"));
+        assert!(rust.contains("#[serde(rename = \"content-type\")]\n    pub content_type: String,"));
+        assert!(rust.contains("pub big_id: u64,"));
+    }
+
+    #[test]
+    fn disambiguates_colliding_nested_structs_and_merges_array_elements() {
+        let json = r#"{
+            "user": { "meta": { "role": "admin" } },
+            "order": { "meta": { "region": "us" } },
+            "items": [
+                { "id": 1, "extra": null },
+                { "id": 2, "extra": "ok", "price": 9.99 }
+            ]
+        }"#;
+        let notes = HashMap::new();
+        let rust = generate_model("Root", json, &notes, ModelLang::Rust).unwrap();
+        assert!(rust.contains("pub struct UserMeta"));
+        assert!(rust.contains("pub struct OrderMeta"));
+        assert!(rust.contains("pub extra: String,"));
+        assert!(rust.contains("pub price: f64,"));
     }
 }

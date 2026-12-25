@@ -2,10 +2,18 @@ use crate::model::{HttpResponseData, ProxyConfig, TreeNode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+const MAX_PLUGIN_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EXTRACT_DEPTH: usize = 32;
+
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,21 +84,77 @@ pub struct InstalledPlugin {
     pub plugin_dir: PathBuf,
 }
 
+struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 pub fn plugins_root_dir() -> PathBuf {
     let dir = crate::storage::app_data_dir().join("plugins");
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
+fn validate_extracted_tree(dir: &Path, canon_root: &Path, depth: usize) -> Result<(), String> {
+    if depth > MAX_EXTRACT_DEPTH {
+        return Err("插件压缩包目录层级过深".to_string());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取解压目录失败: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历解压目录失败: {e}"))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("检查解压文件元数据失败: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "拒绝安装包含符号链接的插件包: {}",
+                path.display()
+            ));
+        }
+        let canon = path
+            .canonicalize()
+            .map_err(|e| format!("校验解压路径失败: {e}"))?;
+        if !canon.starts_with(canon_root) {
+            return Err(format!(
+                "检测到非法路径穿越条目，拒绝安装: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            validate_extracted_tree(&path, canon_root, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > MAX_EXTRACT_DEPTH {
+        return Err("directory depth limit exceeded".to_string());
+    }
     fs::create_dir_all(dst).map_err(|e| format!("mkdir failed: {e}"))?;
     let entries = fs::read_dir(src).map_err(|e| format!("read_dir failed: {e}"))?;
     for entry in entries.flatten() {
         let s = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&s) else {
+            continue;
+        };
+        // Skip symlinks to prevent directory traversal or infinite loops
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let d = dst.join(entry.file_name());
-        if s.is_dir() {
-            copy_dir_recursive(&s, &d)?;
-        } else if s.is_file() {
+        if meta.is_dir() {
+            copy_dir_recursive_depth(&s, &d, depth + 1)?;
+        } else if meta.is_file() {
             fs::copy(&s, &d).map_err(|e| format!("copy failed: {e}"))?;
         }
     }
@@ -154,7 +218,7 @@ pub fn sync_legacy_plugins_if_needed() -> usize {
     migrated
 }
 
-fn load_registry(root: &Path) -> PluginRegistry {
+fn load_registry_unlocked(root: &Path) -> PluginRegistry {
     let p = root.join("registry.json");
     fs::read_to_string(&p)
         .ok()
@@ -162,16 +226,41 @@ fn load_registry(root: &Path) -> PluginRegistry {
         .unwrap_or_default()
 }
 
-fn save_registry(root: &Path, reg: &PluginRegistry) -> Result<(), String> {
+fn save_registry_atomic_unlocked(root: &Path, reg: &PluginRegistry) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(root).map_err(|e| format!("{e}"))?;
     let p = root.join("registry.json");
     let raw = serde_json::to_string_pretty(reg).map_err(|e| format!("{e}"))?;
-    fs::write(&p, raw).map_err(|e| format!("{e}"))
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!("registry.{}.{seq}.tmp", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| format!("{e}"))?;
+    if let Err(e) = f.write_all(raw.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{e}"));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, &p) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{e}"));
+    }
+    Ok(())
 }
 
 pub fn list_plugins() -> Vec<InstalledPlugin> {
     let _ = sync_legacy_plugins_if_needed();
     let root = plugins_root_dir();
-    let reg = load_registry(&root);
+    let reg = {
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_registry_unlocked(&root)
+    };
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&root) else {
         return out;
@@ -214,26 +303,44 @@ pub fn list_plugins() -> Vec<InstalledPlugin> {
 
 pub fn toggle_plugin_enabled(plugin_id: &str, enabled: bool) -> Result<(), String> {
     let root = plugins_root_dir();
-    let mut reg = load_registry(&root);
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_registry_unlocked(&root);
     let entry = reg.plugins.entry(plugin_id.to_string()).or_insert(RegistryEntry {
         enabled,
         config: HashMap::new(),
         installed_at: 0,
     });
     entry.enabled = enabled;
-    save_registry(&root, &reg)
+    save_registry_atomic_unlocked(&root, &reg)
+}
+
+fn validate_plugin_dir_inside_root(root: &Path, plugin_dir: &Path) -> Result<PathBuf, String> {
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("解析插件根目录失败: {e}"))?;
+    let canon_dir = plugin_dir
+        .canonicalize()
+        .map_err(|e| format!("解析插件目录失败: {e}"))?;
+    if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+        return Err(format!(
+            "拒绝删除非插件目录路径: {}",
+            plugin_dir.display()
+        ));
+    }
+    Ok(canon_dir)
 }
 
 pub fn uninstall_plugin(plugin_id: &str, plugin_dir: &Path) -> Result<(), String> {
     let root = plugins_root_dir();
     let _ = fs::write(root.join(".legacy_synced"), "1");
     if plugin_dir.exists() {
-        std::fs::remove_dir_all(plugin_dir)
-            .map_err(|e| format!("删除插件目录失败: {e}"))?;
+        let safe_dir = validate_plugin_dir_inside_root(&root, plugin_dir)?;
+        std::fs::remove_dir_all(&safe_dir).map_err(|e| format!("删除插件目录失败: {e}"))?;
     }
-    let mut reg = load_registry(&root);
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_registry_unlocked(&root);
     reg.plugins.remove(plugin_id);
-    let _ = save_registry(&root, &reg);
+    save_registry_atomic_unlocked(&root, &reg)?;
     Ok(())
 }
 
@@ -270,8 +377,10 @@ pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
     let _ = fs::create_dir_all(&root);
     let _ = fs::write(root.join(".legacy_synced"), "1");
 
+    // RAII guard ensures temp extraction directory is ALWAYS cleaned up on any error or return
+    let mut _temp_guard = TempDirGuard(None);
+
     // 1. Determine source directory containing plugin.json (extracting .zip if needed)
-    let mut temp_dir_to_clean: Option<PathBuf> = None;
     let plugin_src_dir: PathBuf = if src.is_file() {
         let is_zip = src
             .extension()
@@ -280,6 +389,8 @@ pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
         if is_zip {
             let tmp = std::env::temp_dir().join(format!("wepost_plg_{}", crate::model::new_id()));
             fs::create_dir_all(&tmp).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            _temp_guard.0 = Some(tmp.clone());
+
             #[cfg(target_os = "windows")]
             let status = std::process::Command::new("powershell")
                 .args([
@@ -295,29 +406,35 @@ pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
                 .map_err(|e| format!("调用 PowerShell 解压失败: {e}"))?;
             #[cfg(not(target_os = "windows"))]
             let status = std::process::Command::new("unzip")
-                .args(["-oq", &src.to_string_lossy(), "-d", &tmp.to_string_lossy()])
+                .arg("-oq")
+                .arg("--")
+                .arg(src)
+                .arg("-d")
+                .arg(&tmp)
                 .status()
                 .map_err(|e| format!("调用 unzip 解压失败: {e}"))?;
             if !status.success() {
-                let _ = fs::remove_dir_all(&tmp);
                 return Err("解压插件 .zip 失败，请确认压缩包有效".to_string());
             }
-            temp_dir_to_clean = Some(tmp.clone());
+
+            // Validate extracted tree: reject symlinks or any path traversal outside tmp
+            let canon_tmp = tmp
+                .canonicalize()
+                .map_err(|e| format!("解析临时目录失败: {e}"))?;
+            validate_extracted_tree(&tmp, &canon_tmp, 0)?;
+
             // Find plugin.json at root or one level down
             if tmp.join("plugin.json").is_file() {
                 tmp
             } else {
-                let nested = fs::read_dir(&tmp)
-                    .ok()
-                    .and_then(|rd| {
-                        rd.flatten()
-                            .map(|e| e.path())
-                            .find(|p| p.is_dir() && p.join("plugin.json").is_file())
-                    });
+                let nested = fs::read_dir(&tmp).ok().and_then(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .find(|p| p.is_dir() && p.join("plugin.json").is_file())
+                });
                 match nested {
                     Some(d) => d,
                     None => {
-                        let _ = fs::remove_dir_all(&tmp);
                         return Err("压缩包中未找到有效的 plugin.json".to_string());
                     }
                 }
@@ -342,12 +459,8 @@ pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
     // 2. Parse & validate plugin.json
     let raw = fs::read_to_string(plugin_src_dir.join("plugin.json"))
         .map_err(|e| format!("读取 plugin.json 失败: {e}"))?;
-    let manifest: PluginManifest = serde_json::from_str(&raw).map_err(|e| {
-        if let Some(t) = &temp_dir_to_clean {
-            let _ = fs::remove_dir_all(t);
-        }
-        format!("解析 plugin.json 失败: {e}")
-    })?;
+    let manifest: PluginManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 plugin.json 失败: {e}"))?;
 
     // 3. Copy into WePost plugins directory
     let safe_folder = manifest
@@ -367,14 +480,12 @@ pub fn install_plugin_from_path(src: &Path) -> Result<String, String> {
         safe_folder
     });
     if target_dir.exists() && target_dir != plugin_src_dir {
-        let _ = fs::remove_dir_all(&target_dir);
+        let safe_existing = validate_plugin_dir_inside_root(&root, &target_dir)?;
+        let _ = fs::remove_dir_all(&safe_existing);
     }
     if target_dir != plugin_src_dir {
-        copy_dir_recursive(&plugin_src_dir, &target_dir).map_err(|e| format!("拷贝插件文件失败: {e}"))?;
-    }
-
-    if let Some(t) = temp_dir_to_clean {
-        let _ = fs::remove_dir_all(t);
+        copy_dir_recursive(&plugin_src_dir, &target_dir)
+            .map_err(|e| format!("拷贝插件文件失败: {e}"))?;
     }
 
     // 4. Enable plugin in registry
@@ -388,7 +499,8 @@ pub fn update_plugin_config_field(
     value: String,
 ) -> Result<(), String> {
     let root = plugins_root_dir();
-    let mut reg = load_registry(&root);
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_registry_unlocked(&root);
     let entry = reg.plugins.entry(plugin_id.to_string()).or_insert(RegistryEntry {
         enabled: true,
         config: HashMap::new(),
@@ -401,10 +513,14 @@ pub fn update_plugin_config_field(
             .config
             .insert(field_key.to_string(), serde_json::Value::String(value));
     }
-    save_registry(&root, &reg)
+    save_registry_atomic_unlocked(&root, &reg)
 }
 
-fn resolve_template(tpl: &str, plugin_dir: &Path, config: &HashMap<String, serde_json::Value>) -> String {
+fn resolve_template(
+    tpl: &str,
+    plugin_dir: &Path,
+    config: &HashMap<String, serde_json::Value>,
+) -> String {
     let mut out = tpl.replace("{{pluginDir}}", &plugin_dir.to_string_lossy());
     for (k, v) in config {
         let needle = format!("{{{{config.{k}}}}}");
@@ -420,25 +536,7 @@ fn resolve_template(tpl: &str, plugin_dir: &Path, config: &HashMap<String, serde
 }
 
 /// Collect inherited jarPaths from ancestor folders up to the root collection.
-fn dir_has_jar(p: &Path) -> bool {
-    if p.is_file() {
-        return p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-    }
-    if p.is_dir()
-        && let Ok(rd) = fs::read_dir(p) {
-            return rd.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-            });
-        }
-    false
-}
-
+/// Never silently widens a missing path to its parent directory.
 pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> Vec<String> {
     let mut jars: Vec<String> = Vec::new();
     let mut chain = vec![node];
@@ -459,29 +557,119 @@ pub fn resolve_inherited_jar_paths(node: &TreeNode, all_nodes: &[TreeNode]) -> V
     // Walk from outermost ancestor down to request
     for item in chain.into_iter().rev() {
         if let Some(payload) = &item.plugin_payload
-            && let Some(arr) = payload.get("jarPaths").and_then(|v| v.as_array()) {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        let t = s.trim().to_string();
-                        if t.is_empty() {
-                            continue;
-                        }
-                        let path = Path::new(&t);
-                        let effective = if dir_has_jar(path) {
-                            t
-                        } else if let Some(parent) = path.parent().filter(|p| dir_has_jar(p)) {
-                            parent.to_string_lossy().to_string()
-                        } else {
-                            t
-                        };
-                        if !jars.contains(&effective) {
-                            jars.push(effective);
-                        }
+            && let Some(arr) = payload.get("jarPaths").and_then(|v| v.as_array())
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim().to_string();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if !jars.contains(&t) {
+                        jars.push(t);
                     }
                 }
             }
+        }
     }
     jars
+}
+
+fn percent_encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn redact_url_userinfo(s: &str) -> String {
+    let Some(scheme_idx) = s.find("://") else {
+        return s.to_string();
+    };
+    let after = &s[scheme_idx + 3..];
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    if let Some(at_idx) = authority.rfind('@') {
+        format!(
+            "{}://***@{}",
+            &s[..scheme_idx],
+            &after[at_idx + 1..]
+        )
+    } else {
+        s.to_string()
+    }
+}
+
+fn is_sensitive_arg_key(key: &str) -> bool {
+    let k = key.trim_start_matches('-').to_ascii_lowercase();
+    let k = k.strip_prefix('d').unwrap_or(&k);
+    k.contains("password")
+        || k.contains("passwd")
+        || k.contains("secret")
+        || k.contains("token")
+        || k.contains("apikey")
+        || k.contains("api_key")
+        || k.contains("api-key")
+        || k.contains("auth")
+        || k.contains("credential")
+        || k == "p"
+}
+
+fn redact_command_for_header(cmd_str: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(cmd_str.to_string());
+    let mut mask_next = false;
+    for arg in args {
+        if mask_next {
+            parts.push("***".to_string());
+            mask_next = false;
+            continue;
+        }
+        if let Some((k, v)) = arg.split_once('=') {
+            if is_sensitive_arg_key(k) {
+                parts.push(format!("{k}=***"));
+            } else {
+                parts.push(format!("{k}={}", redact_url_userinfo(v)));
+            }
+        } else if arg.starts_with('-') && is_sensitive_arg_key(arg) {
+            parts.push(arg.clone());
+            mask_next = true;
+        } else {
+            parts.push(redact_url_userinfo(arg));
+        }
+    }
+    parts.join(" ")
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let remaining = limit - buf.len();
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if n > remaining {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
 }
 
 pub async fn execute_plugin_node(
@@ -560,12 +748,29 @@ pub async fn execute_plugin_node(
         );
     }
 
+    let proxy_stdin = if proxy_mode == "manual" && !proxy_config.host.trim().is_empty() {
+        serde_json::json!({
+            "mode": proxy_mode,
+            "scheme": proxy_config.scheme,
+            "host": proxy_config.host,
+            "port": proxy_config.port,
+            "username": proxy_config.username,
+            "password": proxy_config.password,
+            "noProxy": proxy_config.no_proxy,
+        })
+    } else {
+        serde_json::json!({
+            "mode": proxy_mode,
+        })
+    };
+
     let stdin_json = serde_json::json!({
         "url": url,
         "headers": headers,
         "timeoutMs": 30000,
         "config": plugin.config,
         "payload": payload,
+        "proxy": proxy_stdin,
     })
     .to_string();
 
@@ -580,7 +785,9 @@ pub async fn execute_plugin_node(
             proxy_config.scheme.trim()
         };
         let auth_part = if !proxy_config.username.is_empty() {
-            format!("{}:{}@", proxy_config.username, proxy_config.password)
+            let enc_user = percent_encode_userinfo(&proxy_config.username);
+            let enc_pass = percent_encode_userinfo(&proxy_config.password);
+            format!("{enc_user}:{enc_pass}@")
         } else {
             String::new()
         };
@@ -597,11 +804,13 @@ pub async fn execute_plugin_node(
         if !proxy_config.no_proxy.trim().is_empty() {
             cmd.env("NO_PROXY", proxy_config.no_proxy.trim());
         }
-        // Inject JVM proxy properties when executor is `java`
+        // Inject non-secret JVM proxy host/port properties only (NEVER pass proxyPassword in argv!)
         let is_java = Path::new(&cmd_str)
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("java") || n.eq_ignore_ascii_case("java.exe"));
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("java") || n.eq_ignore_ascii_case("java.exe")
+            });
         if is_java {
             let mut jvm_props = Vec::new();
             let h = proxy_config.host.trim();
@@ -619,12 +828,6 @@ pub async fn execute_plugin_node(
                     jvm_props.push(format!("-Dhttps.proxyPort={p}"));
                 }
             }
-            if !proxy_config.username.is_empty() {
-                jvm_props.push(format!("-Dhttp.proxyUser={}", proxy_config.username));
-                jvm_props.push(format!("-Dhttp.proxyPassword={}", proxy_config.password));
-                jvm_props.push(format!("-Dhttps.proxyUser={}", proxy_config.username));
-                jvm_props.push(format!("-Dhttps.proxyPassword={}", proxy_config.password));
-            }
             jvm_props.extend(final_args);
             final_args = jvm_props;
         }
@@ -640,42 +843,85 @@ pub async fn execute_plugin_node(
         .spawn()
         .map_err(|e| format!("启动插件进程 `{cmd_str}` 失败: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_json.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
+    let child_stdin = child.stdin.take();
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法获取插件 stdout 管道".to_string())?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法获取插件 stderr 管道".to_string())?;
 
-    let output = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output())
-        .await
-        .map_err(|_| "插件执行超时 (35s)".to_string())?
-        .map_err(|e| format!("等待插件输出失败: {e}"))?;
+    // Write stdin in a concurrent task to avoid stdin/stdout pipe deadlocks
+    let stdin_task = tokio::spawn(async move {
+        if let Some(mut stdin) = child_stdin {
+            let _ = stdin.write_all(stdin_json.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+    });
+
+    let run_res = tokio::time::timeout(Duration::from_secs(35), async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_capped(child_stdout, MAX_PLUGIN_OUTPUT_BYTES),
+            read_capped(child_stderr, MAX_PLUGIN_OUTPUT_BYTES),
+            child.wait()
+        );
+        (out_res, err_res, status_res)
+    })
+    .await;
+
+    stdin_task.abort();
+
+    let (out_res, err_res, status_res) = match run_res {
+        Ok(triple) => triple,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("插件执行超时 (35s)".to_string());
+        }
+    };
+
+    let status_exit = status_res.map_err(|e| format!("等待插件进程失败: {e}"))?;
+    let (stdout_bytes, stdout_truncated) =
+        out_res.map_err(|e| format!("读取插件 stdout 失败: {e}"))?;
+    let (stderr_bytes, _) = err_res.map_err(|e| format!("读取插件 stderr 失败: {e}"))?;
 
     let duration_ms = started.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
     if stdout.is_empty() {
         return Err(if stderr.is_empty() {
-            format!("插件无输出 (exit={})", output.status)
+            format!("插件无输出 (exit={status_exit})")
         } else {
             format!("插件执行失败:\n{stderr}")
         });
     }
 
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+    let safe_command_header = redact_command_for_header(&cmd_str, &args);
+
+    if !stdout_truncated
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout)
+    {
         let ok = parsed
             .get("ok")
             .and_then(|v| v.as_bool())
-            .unwrap_or(output.status.success());
+            .unwrap_or(status_exit.success());
         let raw_status = parsed
             .get("status")
             .and_then(|v| v.as_u64())
             .unwrap_or(if ok { 200 } else { 500 }) as u16;
-        let status = if !ok && raw_status == 0 { 500 } else { raw_status };
+        let status = if !ok && raw_status == 0 {
+            500
+        } else {
+            raw_status
+        };
         let body_str = if let Some(body_val) = parsed.get("body") {
             match body_val {
                 serde_json::Value::String(s) => s.clone(),
-                other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+                other => {
+                    serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())
+                }
             }
         } else if let Some(raw_err) = parsed.get("rawError").and_then(|v| v.as_str()) {
             serde_json::to_string_pretty(&serde_json::json!({
@@ -692,14 +938,13 @@ pub async fn execute_plugin_node(
             for (k, v) in hobj {
                 resp_headers.push((
                     k.clone(),
-                    v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()),
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string()),
                 ));
             }
         }
-        resp_headers.push((
-            "x-plugin-command".to_string(),
-            format!("{} {}", cmd_str, args.join(" ")),
-        ));
+        resp_headers.push(("x-plugin-command".to_string(), safe_command_header));
         if !stderr.is_empty() {
             resp_headers.push(("x-plugin-stderr".to_string(), stderr));
         }
@@ -711,6 +956,8 @@ pub async fn execute_plugin_node(
             prepare_ms: 0,
             dns_ms: None,
             ttfb_ms,
+            ttft_ms: None,
+            generation_ms: None,
             download_ms,
             total_ms: duration_ms,
             http_version: "Plugin RPC".to_string(),
@@ -728,7 +975,11 @@ pub async fn execute_plugin_node(
         };
         return Ok(HttpResponseData {
             status,
-            status_text: if ok { "OK".into() } else { "Plugin Error".into() },
+            status_text: if ok {
+                "OK".into()
+            } else {
+                "Plugin Error".into()
+            },
             duration_ms,
             size_bytes,
             headers: resp_headers,
@@ -737,6 +988,7 @@ pub async fn execute_plugin_node(
             content_type: "application/json".to_string(),
             final_url: url,
             timeline: Some(timeline),
+            ai_metrics: None,
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,
@@ -746,29 +998,121 @@ pub async fn execute_plugin_node(
     }
 
     let size_bytes = stdout.len();
+    let mut fallback_headers = vec![("x-plugin-command".to_string(), safe_command_header)];
+    if stdout_truncated {
+        fallback_headers.push((
+            "x-plugin-truncated".to_string(),
+            format!("true (max {MAX_PLUGIN_OUTPUT_BYTES} bytes)"),
+        ));
+    }
+    if !stderr.is_empty() {
+        fallback_headers.push(("x-plugin-stderr".into(), stderr));
+    }
     Ok(HttpResponseData {
-        status: if output.status.success() { 200 } else { 500 },
-        status_text: if output.status.success() {
+        status: if status_exit.success() { 200 } else { 500 },
+        status_text: if status_exit.success() {
             "OK".into()
         } else {
             "Error".into()
         },
         duration_ms,
         size_bytes,
-        headers: if stderr.is_empty() {
-            vec![]
-        } else {
-            vec![("x-plugin-stderr".into(), stderr)]
-        },
+        headers: fallback_headers,
         formatted_body: crate::http_engine::format_body_pretty(&stdout, "application/json"),
         body: stdout,
         content_type: "application/json".to_string(),
         final_url: url,
         timeline: None,
+        ai_metrics: None,
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
         leak_warnings: Vec::new(),
     }
     .with_caches())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encodes_proxy_userinfo_and_redacts_command_header() {
+        assert_eq!(percent_encode_userinfo("u:s@e/r#1"), "u%3As%40e%2Fr%231");
+        let redacted = redact_command_for_header(
+            "java",
+            &[
+                "-Dhttp.proxyPassword=topsecret".into(),
+                "--api-token".into(),
+                "tok_12345".into(),
+                "https://alice:hunter2@proxy.local:8080/path".into(),
+                "-jar".into(),
+                "plugin.jar".into(),
+            ],
+        );
+        assert!(!redacted.contains("topsecret"));
+        assert!(!redacted.contains("tok_12345"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(redacted.contains("plugin.jar"));
+    }
+
+    #[test]
+    fn uninstall_validation_rejects_root_and_outside_paths() {
+        let base =
+            std::env::temp_dir().join(format!("wepost_plg_root_{}", uuid::Uuid::new_v4()));
+        let child = base.join("my-plugin");
+        let outside =
+            std::env::temp_dir().join(format!("wepost_plg_out_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        assert!(validate_plugin_dir_inside_root(&base, &child).is_ok());
+        assert!(validate_plugin_dir_inside_root(&base, &base).is_err());
+        assert!(validate_plugin_dir_inside_root(&base, &outside).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn inherited_jar_paths_never_widens_missing_path_to_parent() {
+        let base =
+            std::env::temp_dir().join(format!("wepost_jar_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("other.jar"), b"fake").unwrap();
+        let missing = base.join("missing.jar").to_string_lossy().to_string();
+
+        let mut payload = HashMap::new();
+        payload.insert(
+            "jarPaths".to_string(),
+            serde_json::json!([missing.clone()]),
+        );
+        let node = TreeNode {
+            id: "n1".into(),
+            name: "RPC".into(),
+            node_type: "request".into(),
+            parent_id: None,
+            method: Some("PLUGIN".into()),
+            url: None,
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: None,
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: Some("java-rpc".into()),
+            plugin_payload: Some(payload),
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        };
+
+        let jars = resolve_inherited_jar_paths(&node, std::slice::from_ref(&node));
+        assert_eq!(jars, vec![missing]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

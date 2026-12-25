@@ -28,6 +28,18 @@ pub const MOD_KEY: &str = "⌘";
 #[cfg(not(target_os = "macos"))]
 pub const MOD_KEY: &str = "Ctrl+";
 
+/// Shift modifier key label for shortcut badges.
+#[cfg(target_os = "macos")]
+pub const SHIFT_KEY: &str = "⇧";
+#[cfg(not(target_os = "macos"))]
+pub const SHIFT_KEY: &str = "Shift+";
+
+/// Enter / Return key label (Segoe UI renders `Enter` far crisper than `↵` on Windows).
+#[cfg(target_os = "macos")]
+pub const ENTER_KEY: &str = "↵";
+#[cfg(not(target_os = "macos"))]
+pub const ENTER_KEY: &str = "Enter";
+
 #[derive(Clone, Copy)]
 pub struct AppTheme {
     pub is_dark: bool,
@@ -62,7 +74,6 @@ pub struct AppTheme {
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_soft: Hsla,
-    #[allow(dead_code)]
     pub accent_ring: Hsla,
     pub accent_fg: Hsla,
     // Overlay scrim
@@ -83,14 +94,24 @@ pub struct AppTheme {
 
 pub const THEME_PRESETS: &[(&str, &str, &str)] = &[
     (
+        "antigravity",
+        "Antigravity · 极简通透",
+        "默认推荐 · 纯白画布、冷灰侧栏与克制科技蓝",
+    ),
+    (
+        "fluent",
+        "Fluent · Windows 11 云母",
+        "Windows 11 Fluent Design · 云母灰层与微软曜石蓝",
+    ),
+    (
         "linear",
         "Linear · 极简冷峻",
-        "Yaak / Linear 风格 · 深邃石墨、锐利边界与贴底标签",
+        "Yaak / Linear 风格 · 深邃石墨与贴底标签",
     ),
     (
         "bruno",
         "Bruno · 温润克制",
-        "Bruno / Arc 风格 · 暖炭琥珀、浮层画布与柔润圆角",
+        "Bruno / Arc 风格 · 暖炭琥珀与浮层圆角",
     ),
     (
         "nordic",
@@ -110,11 +131,188 @@ fn c(hex: u32) -> Hsla {
 
 pub fn theme_for(dark: bool, preset: &str) -> AppTheme {
     match preset {
+        "fluent" => fluent_theme(dark),
+        "linear" => linear_theme(dark),
         "bruno" => bruno_theme(dark),
         "nordic" => nordic_theme(dark),
         "warm" => warm_theme(dark),
-        // "linear", legacy "studio", or empty default to the new Linear/Yaak style
-        _ => linear_theme(dark),
+        // "antigravity", legacy "studio", or empty default to Antigravity
+        _ => antigravity_theme(dark),
+    }
+}
+
+/// Windows 11 Fluent Design / WinUI 3 Mica theme:
+/// - Light: Cool Mica Alt smoke chrome (#F3F3F3), crisp white cards (#FFFFFF),
+///   clean 1px Fluent stroke elevation, Microsoft Blue (#0067C0) accent.
+/// - Dark: Authentic WinUI 3 Mica Dark (#202020 chrome, #2B2B2B surface, #3A3A3A strokes),
+///   luminous Windows 11 Dark Accent (#60CDFF) with crisp dark ink foreground.
+fn fluent_theme(dark: bool) -> AppTheme {
+    if dark {
+        AppTheme {
+            is_dark: true,
+            is_soft_style: true,
+            radius_sm: 5.0,
+            radius_md: 8.0,
+            radius_lg: 10.0,
+            preset_name: "Fluent",
+            bg_window: c(0x202020ff),
+            bg_sidebar: c(0x242424ff),
+            bg_surface: c(0x2b2b2bff),
+            bg_canvas: c(0x262626ff),
+            bg_elevated: c(0x323232ff),
+            bg_subtle: c(0x333333ff),
+            bg_hover: c(0x3c3c3cff),
+            bg_active: c(0x454545ff),
+            bg_input: c(0x1f1f1fff),
+            border_hairline: c(0x383838ff),
+            border_subtle: c(0x4a4a4aff),
+            border_focus: c(0x60cdffff),
+            text_primary: c(0xffffffff),
+            text_secondary: c(0xcfcfcfff),
+            text_muted: c(0x9a9a9aff),
+            accent: c(0x60cdffff),
+            accent_hover: c(0x7cd6ffff),
+            accent_soft: c(0x60cdff24),
+            accent_ring: c(0x60cdff44),
+            accent_fg: c(0x001a2cff),
+            scrim: c(0x00000080),
+            badge_get: c(0x6ccb5fff),
+            badge_post: c(0x60cdffff),
+            badge_put: c(0xfce100ff),
+            badge_delete: c(0xff99a4ff),
+            badge_patch: c(0xd8b4feff),
+            badge_plugin: c(0xc792eaff),
+            badge_grpc: c(0x4cc2ffff),
+            status_ok: c(0x6ccb5fff),
+            status_warn: c(0xfce100ff),
+            status_err: c(0xff99a4ff),
+        }
+    } else {
+        AppTheme {
+            is_dark: false,
+            is_soft_style: true,
+            radius_sm: 5.0,
+            radius_md: 8.0,
+            radius_lg: 10.0,
+            preset_name: "Fluent",
+            bg_window: c(0xf3f3f3ff),
+            bg_sidebar: c(0xf3f3f3ff),
+            bg_surface: c(0xffffffff),
+            bg_canvas: c(0xfafafaff),
+            bg_elevated: c(0xffffffff),
+            bg_subtle: c(0xedededff),
+            bg_hover: c(0xe6e6e6ff),
+            bg_active: c(0xe0eefaff),
+            bg_input: c(0xffffffff),
+            border_hairline: c(0xe5e5e5ff),
+            border_subtle: c(0xd1d1d1ff),
+            border_focus: c(0x0067c0ff),
+            text_primary: c(0x1b1b1bff),
+            text_secondary: c(0x5d5d5dff),
+            text_muted: c(0x767676ff),
+            accent: c(0x0067c0ff),
+            accent_hover: c(0x005fb8ff),
+            accent_soft: c(0x0067c016),
+            accent_ring: c(0x0067c036),
+            accent_fg: c(0xffffffff),
+            scrim: c(0x00000042),
+            badge_get: c(0x0f7b0fff),
+            badge_post: c(0x0067c0ff),
+            badge_put: c(0x9d5d00ff),
+            badge_delete: c(0xc42b1cff),
+            badge_patch: c(0x744da9ff),
+            badge_plugin: c(0x6b2fa0ff),
+            badge_grpc: c(0x00787aff),
+            status_ok: c(0x0f7b0fff),
+            status_warn: c(0x9d5d00ff),
+            status_err: c(0xc42b1cff),
+        }
+    }
+}
+
+/// "Antigravity" default theme — ultra-clean mist-gray sidebar, crisp pure-white canvas,
+/// distinct cool-tinted secondary canvas, WCAG AA text contrast, and restrained tech-blue accent.
+fn antigravity_theme(dark: bool) -> AppTheme {
+    if dark {
+        AppTheme {
+            is_dark: true,
+            is_soft_style: true,
+            radius_sm: 6.0,
+            radius_md: 9.0,
+            radius_lg: 12.0,
+            preset_name: "Antigravity",
+            bg_window: c(0x131519ff),
+            bg_sidebar: c(0x181a1fff),
+            bg_surface: c(0x1e2027ff),
+            bg_canvas: c(0x1a1c22ff),
+            bg_elevated: c(0x252831ff),
+            bg_input: c(0x16181eff),
+            bg_subtle: c(0x252932ff),
+            bg_hover: c(0x2c313dff),
+            bg_active: c(0x333948ff),
+            border_hairline: c(0x2a2e39ff),
+            border_subtle: c(0x373d4bff),
+            border_focus: c(0x58a6ffff),
+            text_primary: c(0xf0f3f8ff),
+            text_secondary: c(0xb0b9c8ff),
+            text_muted: c(0x8d97a8ff), // WCAG AA >= 5.5:1 on bg_surface
+            accent: c(0x2f6febff),     // WCAG AA >= 4.65:1 with #FFFFFF
+            accent_hover: c(0x3b82f6ff),
+            accent_soft: c(0x3b82f626),
+            accent_ring: c(0x58a6ff48),
+            accent_fg: c(0xffffffff),
+            scrim: c(0x00000084),
+            badge_get: c(0x34d399ff),
+            badge_post: c(0x60a5faff),
+            badge_put: c(0xfbbf24ff),
+            badge_delete: c(0xf87171ff),
+            badge_patch: c(0xc084fcff),
+            badge_plugin: c(0x818cf8ff),
+            badge_grpc: c(0x2dd4bfff),
+            status_ok: c(0x34d399ff),
+            status_warn: c(0xfbbf24ff),
+            status_err: c(0xf87171ff),
+        }
+    } else {
+        AppTheme {
+            is_dark: false,
+            is_soft_style: true,
+            radius_sm: 6.0,
+            radius_md: 9.0,
+            radius_lg: 12.0,
+            preset_name: "Antigravity",
+            bg_window: c(0xf2f4f7ff),
+            bg_sidebar: c(0xf4f6f9ff),
+            bg_surface: c(0xffffffff),
+            bg_canvas: c(0xf7f9fcff),
+            bg_elevated: c(0xffffffff),
+            bg_input: c(0xffffffff),
+            bg_subtle: c(0xedf0f5ff),
+            bg_hover: c(0xe5eaf1ff),
+            bg_active: c(0xdde6f4ff),
+            border_hairline: c(0xe2e6ecff),
+            border_subtle: c(0xd3dae4ff),
+            border_focus: c(0x2563ebff),
+            text_primary: c(0x1b1f24ff),
+            text_secondary: c(0x4b5563ff),
+            text_muted: c(0x646d78ff), // WCAG AA >= 5.0:1 on white
+            accent: c(0x2563ebff),
+            accent_hover: c(0x1d4ed8ff),
+            accent_soft: c(0x2563eb16),
+            accent_ring: c(0x2563eb38),
+            accent_fg: c(0xffffffff),
+            scrim: c(0x0f172a42),
+            badge_get: c(0x059669ff),
+            badge_post: c(0x2563ebff),
+            badge_put: c(0xd97706ff),
+            badge_delete: c(0xdc2626ff),
+            badge_patch: c(0x7c3aedff),
+            badge_plugin: c(0x4f46e5ff),
+            badge_grpc: c(0x0d9488ff),
+            status_ok: c(0x059669ff),
+            status_warn: c(0xd97706ff),
+            status_err: c(0xdc2626ff),
+        }
     }
 }
 
@@ -575,6 +773,17 @@ pub fn shadow_accent(theme: &AppTheme) -> Vec<BoxShadow> {
     }]
 }
 
+/// Crisp focus ring shadow using `theme.accent_ring` for focused inputs.
+pub fn shadow_focus_ring(theme: &AppTheme) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: theme.accent_ring,
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(2.5),
+        inset: false,
+    }]
+}
+
 pub fn method_short_label(method: &str) -> &'static str {
     match method.to_uppercase().as_str() {
         "GET" => "GET",
@@ -611,4 +820,29 @@ pub fn method_tint_bg(theme: &AppTheme, method: &str) -> Hsla {
     let mut base = method_color(theme, method);
     base.a = if theme.is_dark { 0.16 } else { 0.11 };
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluent_windows_theme_preset_exists_and_uses_capital_windows() {
+        let fluent = THEME_PRESETS
+            .iter()
+            .find(|(id, _, _)| *id == "fluent")
+            .expect("fluent theme preset should be registered");
+        assert!(fluent.1.contains("Windows 11"));
+        assert!(fluent.2.contains("Windows 11"));
+
+        let light = theme_for(false, "fluent");
+        let dark = theme_for(true, "fluent");
+        assert!(!light.is_dark);
+        assert!(dark.is_dark);
+        assert_eq!(light.preset_name, "Fluent");
+        assert_eq!(dark.preset_name, "Fluent");
+        assert!(light.is_soft_style);
+        assert!(dark.is_soft_style);
+        assert!(light.radius_sm >= 4.0 && light.radius_lg >= 8.0);
+    }
 }

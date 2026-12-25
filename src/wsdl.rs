@@ -1,4 +1,5 @@
 use crate::model::{new_id, KVItem, TreeNode};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct WsdlOperation {
@@ -11,24 +12,94 @@ pub struct ParsedWsdl {
     pub service_name: String,
     pub target_namespace: String,
     pub endpoint_url: String,
+    pub is_soap12: bool,
     pub operations: Vec<WsdlOperation>,
 }
 
+/// Remove `<!-- ... -->` XML comments so commented-out operations/bindings are never parsed.
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract an XML attribute value, requiring whitespace immediately before `attr_name`
+/// so substrings like `namespace="..."` never match `name="..."`.
 fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let pat = format!("{attr_name}={quote}");
-        if let Some(idx) = tag.find(&pat) {
-            let rest = &tag[idx + pat.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_string());
+    let bytes = tag.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Must be preceded by ASCII whitespace
+        if bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if tag[i..].starts_with(attr_name) {
+                let mut j = i + name_bytes.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j] as char;
+                        let rest = &tag[j + 1..];
+                        if let Some(end) = rest.find(quote) {
+                            return Some(rest[..end].to_string());
+                        }
+                    }
+                }
             }
         }
+        i += 1;
     }
     None
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn tag_local_name(tag: &str) -> &str {
+    let inner = tag
+        .trim_start_matches('<')
+        .trim_start_matches('/')
+        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or("");
+    inner.rsplit(':').next().unwrap_or(inner)
+}
+
 /// Parse a WSDL 1.1 / 2.0 XML document into service metadata and SOAP operations.
 pub fn parse_wsdl_xml(xml: &str, source_url: &str) -> Result<ParsedWsdl, String> {
+    let cleaned = strip_xml_comments(xml);
+    let is_soap12 = cleaned.contains("schemas.xmlsoap.org/wsdl/soap12/")
+        || cleaned.contains("www.w3.org/2003/05/soap-envelope");
+
     let mut target_ns = String::new();
     let mut service_name = "SOAP Service".to_string();
     let mut endpoint_url = source_url
@@ -37,48 +108,84 @@ pub fn parse_wsdl_xml(xml: &str, source_url: &str) -> Result<ParsedWsdl, String>
         .unwrap_or(source_url)
         .to_string();
     let mut operations: Vec<WsdlOperation> = Vec::new();
-    let mut seen_ops: Vec<String> = Vec::new();
+    let mut op_index: HashMap<String, usize> = HashMap::new();
+    let mut current_op_name: Option<String> = None;
 
     // Scan XML tags cleanly
     let mut pos = 0;
-    while let Some(rel_start) = xml[pos..].find('<') {
+    while let Some(rel_start) = cleaned[pos..].find('<') {
         let start = pos + rel_start;
-        let Some(rel_end) = xml[start..].find('>') else {
+        let Some(rel_end) = cleaned[start..].find('>') else {
             break;
         };
-        let tag = &xml[start..start + rel_end + 1];
+        let tag = &cleaned[start..start + rel_end + 1];
         pos = start + rel_end + 1;
 
-        if tag.contains("definitions") && target_ns.is_empty() {
+        if tag.starts_with("<?") || tag.starts_with("<!") {
+            continue;
+        }
+        let is_closing = tag.starts_with("</");
+        let is_self_closing = tag.ends_with("/>");
+        let local = tag_local_name(tag);
+
+        if is_closing {
+            if local == "operation" {
+                current_op_name = None;
+            }
+            continue;
+        }
+
+        if (local == "definitions" || local == "description") && target_ns.is_empty() {
             if let Some(ns) = extract_attr(tag, "targetNamespace") {
                 target_ns = ns;
             }
             if let Some(n) = extract_attr(tag, "name") {
                 service_name = n;
             }
-        } else if (tag.contains("<service ") || tag.contains(":service ")) && service_name == "SOAP Service" {
+        } else if local == "service" && service_name == "SOAP Service" {
             if let Some(n) = extract_attr(tag, "name") {
                 service_name = n;
             }
-        } else if tag.contains("address ") && tag.contains("location=") {
+        } else if local == "address" {
             if let Some(loc) = extract_attr(tag, "location")
-                && (loc.starts_with("http://") || loc.starts_with("https://")) {
-                    endpoint_url = loc;
-                }
-        } else if (tag.contains("<operation ") || tag.contains(":operation "))
-            && !tag.contains("</")
-            && let Some(name) = extract_attr(tag, "name")
-                && !name.is_empty() && !seen_ops.contains(&name) {
-                    seen_ops.push(name.clone());
-                    let soap_action = extract_attr(tag, "soapAction").unwrap_or_else(|| {
+                && (loc.starts_with("http://") || loc.starts_with("https://"))
+            {
+                endpoint_url = loc;
+            }
+        } else if local == "operation" {
+            let soap_action_attr = extract_attr(tag, "soapAction");
+            if let Some(name) = extract_attr(tag, "name")
+                && !name.is_empty()
+            {
+                if let Some(&idx) = op_index.get(&name) {
+                    if let Some(sa) = soap_action_attr {
+                        operations[idx].soap_action = sa;
+                    }
+                } else {
+                    let default_sa = soap_action_attr.unwrap_or_else(|| {
                         if target_ns.is_empty() {
                             name.clone()
                         } else {
                             format!("{}/{}", target_ns.trim_end_matches('/'), name)
                         }
                     });
-                    operations.push(WsdlOperation { name, soap_action });
+                    op_index.insert(name.clone(), operations.len());
+                    operations.push(WsdlOperation {
+                        name: name.clone(),
+                        soap_action: default_sa,
+                    });
                 }
+                if !is_self_closing {
+                    current_op_name = Some(name);
+                }
+            } else if let Some(sa) = soap_action_attr
+                && let Some(op_name) = &current_op_name
+                && let Some(&idx) = op_index.get(op_name)
+            {
+                // Child `<soap:operation soapAction="..."/>` or `<soap12:operation soapAction="..."/>`
+                operations[idx].soap_action = sa;
+            }
+        }
     }
 
     if operations.is_empty() {
@@ -89,34 +196,53 @@ pub fn parse_wsdl_xml(xml: &str, source_url: &str) -> Result<ParsedWsdl, String>
         service_name,
         target_namespace: target_ns,
         endpoint_url,
+        is_soap12,
         operations,
     })
 }
 
-/// Build a SOAP 1.1 XML Envelope body for a given WSDL operation.
-pub fn build_soap_envelope(target_namespace: &str, op_name: &str) -> String {
-    let ns_attr = if target_namespace.is_empty() {
+/// Build a SOAP 1.1 or SOAP 1.2 XML Envelope body for a given WSDL operation with XML-escaped identifiers.
+pub fn build_soap_envelope_version(
+    target_namespace: &str,
+    op_name: &str,
+    is_soap12: bool,
+) -> String {
+    let escaped_ns = xml_escape(target_namespace);
+    let escaped_op = xml_escape(op_name);
+    let soap_ns = if is_soap12 {
+        "http://www.w3.org/2003/05/soap-envelope"
+    } else {
+        "http://schemas.xmlsoap.org/soap/envelope/"
+    };
+    let ns_attr = if escaped_ns.is_empty() {
         String::new()
     } else {
-        format!(" xmlns:tns=\"{target_namespace}\"")
+        format!(" xmlns:tns=\"{escaped_ns}\"")
     };
-    let tag_prefix = if target_namespace.is_empty() { "" } else { "tns:" };
+    let tag_prefix = if escaped_ns.is_empty() { "" } else { "tns:" };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
-<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"{ns_attr}>
+<soapenv:Envelope xmlns:soapenv="{soap_ns}"{ns_attr}>
   <soapenv:Header/>
   <soapenv:Body>
-    <{tag_prefix}{op_name}>
+    <{tag_prefix}{escaped_op}>
       <!-- TODO: 填写参数 -->
-    </{tag_prefix}{op_name}>
+    </{tag_prefix}{escaped_op}>
   </soapenv:Body>
 </soapenv:Envelope>"#
     )
 }
 
+/// Build a SOAP 1.1 XML Envelope body for a given WSDL operation.
+#[allow(dead_code)]
+pub fn build_soap_envelope(target_namespace: &str, op_name: &str) -> String {
+    build_soap_envelope_version(target_namespace, op_name, false)
+}
+
 /// Convert a parsed WSDL into a WePost Collection + Request TreeNodes.
 pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
     let col_id = new_id();
+    let soap_ver = if wsdl.is_soap12 { "SOAP 1.2" } else { "SOAP 1.1" };
     let mut nodes = vec![TreeNode {
         id: col_id.clone(),
         name: format!("WSDL · {}", wsdl.service_name),
@@ -135,8 +261,9 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
         pre_script: None,
         post_script: None,
         docs: Some(format!(
-            "# {}\n\n- **Endpoint**: `{}`\n- **Target Namespace**: `{}`\n- **Operations**: {}",
+            "# {}\n\n- **Protocol**: `{}`\n- **Endpoint**: `{}`\n- **Target Namespace**: `{}`\n- **Operations**: {}",
             wsdl.service_name,
+            soap_ver,
             wsdl.endpoint_url,
             wsdl.target_namespace,
             wsdl.operations.len()
@@ -147,14 +274,24 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
     }];
 
     for op in &wsdl.operations {
-        nodes.push(TreeNode {
-            id: new_id(),
-            name: op.name.clone(),
-            node_type: "request".to_string(),
-            parent_id: Some(col_id.clone()),
-            method: Some("POST".to_string()),
-            url: Some(wsdl.endpoint_url.clone()),
-            headers: vec![
+        let headers = if wsdl.is_soap12 {
+            let ct = if op.soap_action.is_empty() {
+                "application/soap+xml; charset=utf-8".to_string()
+            } else {
+                format!(
+                    "application/soap+xml; charset=utf-8; action=\"{}\"",
+                    op.soap_action
+                )
+            };
+            vec![KVItem {
+                id: new_id(),
+                key: "Content-Type".to_string(),
+                value: ct,
+                enabled: true,
+                description: None,
+            }]
+        } else {
+            vec![
                 KVItem {
                     id: new_id(),
                     key: "Content-Type".to_string(),
@@ -169,9 +306,23 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
                     enabled: true,
                     description: None,
                 },
-            ],
+            ]
+        };
+
+        nodes.push(TreeNode {
+            id: new_id(),
+            name: op.name.clone(),
+            node_type: "request".to_string(),
+            parent_id: Some(col_id.clone()),
+            method: Some("POST".to_string()),
+            url: Some(wsdl.endpoint_url.clone()),
+            headers,
             params: vec![],
-            body: Some(build_soap_envelope(&wsdl.target_namespace, &op.name)),
+            body: Some(build_soap_envelope_version(
+                &wsdl.target_namespace,
+                &op.name,
+                wsdl.is_soap12,
+            )),
             body_type: Some("xml".to_string()),
             form_params: vec![],
             auth: None,
@@ -188,8 +339,9 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
     nodes
 }
 
-/// Fetch a remote `?wsdl` URL and parse it into TreeNodes.
+/// Fetch a remote `?wsdl` URL and parse it into TreeNodes, enforcing HTTP 2xx and a 10 MB size guard.
 pub async fn fetch_and_parse_wsdl(wsdl_url: String) -> Result<Vec<TreeNode>, String> {
+    const MAX_WSDL_BYTES: usize = 10 * 1024 * 1024;
     let url = wsdl_url.trim().to_string();
     if url.is_empty() {
         return Err("WSDL URL 不能为空".to_string());
@@ -199,15 +351,39 @@ pub async fn fetch_and_parse_wsdl(wsdl_url: String) -> Result<Vec<TreeNode>, Str
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
         .map_err(|e| format!("拉取 WSDL 失败: {e}"))?;
-    let xml = resp
-        .text()
+    if !resp.status().is_success() {
+        return Err(format!(
+            "拉取 WSDL 失败 (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+    if let Some(len) = resp.content_length()
+        && len > MAX_WSDL_BYTES as u64
+    {
+        return Err(format!("WSDL 文档超过 10 MB 大小限制 ({len} 字节)"));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .unwrap_or_default();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("读取 WSDL 内容失败: {e}"))?;
+        .map_err(|e| format!("读取 WSDL 内容失败: {e}"))?
+    {
+        if buf.len() + chunk.len() > MAX_WSDL_BYTES {
+            return Err("WSDL 文档超过 10 MB 大小限制".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let xml = crate::http_engine::decode_response_bytes(&buf, &content_type);
     let parsed = parse_wsdl_xml(&xml, &url)?;
     Ok(wsdl_to_tree_nodes(&parsed))
 }
@@ -217,13 +393,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_wsdl_operations_and_builds_soap_nodes() {
+    fn parses_wsdl_operations_child_soap_action_and_ignores_comments() {
         let xml = r#"
-        <wsdl:definitions name="WeatherService" targetNamespace="http://tempuri.org/">
+        <wsdl:definitions targetNamespace="http://tempuri.org/" name="WeatherService">
+          <!-- <wsdl:operation name="CommentedOutOp"/> -->
           <wsdl:portType name="WeatherSoap">
             <wsdl:operation name="GetCityWeather"/>
             <wsdl:operation name="GetForecast"/>
           </wsdl:portType>
+          <wsdl:binding name="WeatherSoapBinding" type="tns:WeatherSoap">
+            <soap:binding transport="http://schemas.xmlsoap.org/soap/http"/>
+            <wsdl:operation name="GetCityWeather">
+              <soap:operation soapAction="urn:custom:GetCityWeather" style="document"/>
+            </wsdl:operation>
+          </wsdl:binding>
           <wsdl:service name="WeatherService">
             <wsdl:port name="WeatherSoap">
               <soap:address location="https://api.example.com/weather.asmx"/>
@@ -232,9 +415,41 @@ mod tests {
         </wsdl:definitions>"#;
         let parsed = parse_wsdl_xml(xml, "https://api.example.com/weather.asmx?wsdl").unwrap();
         assert_eq!(parsed.service_name, "WeatherService");
+        assert!(!parsed.is_soap12);
         assert_eq!(parsed.operations.len(), 2);
+        assert_eq!(parsed.operations[0].name, "GetCityWeather");
+        assert_eq!(parsed.operations[0].soap_action, "urn:custom:GetCityWeather");
         let nodes = wsdl_to_tree_nodes(&parsed);
         assert_eq!(nodes.len(), 3);
         assert!(nodes[1].body_str().contains("tns:GetCityWeather"));
+    }
+
+    #[test]
+    fn extract_attr_requires_whitespace_boundary() {
+        let tag = r#"<wsdl:definitions namespace="wrong" name="RightName">"#;
+        assert_eq!(extract_attr(tag, "name").as_deref(), Some("RightName"));
+        let tag_only_ns = r#"<wsdl:definitions namespace="wrong">"#;
+        assert_eq!(extract_attr(tag_only_ns, "name"), None);
+    }
+
+    #[test]
+    fn detects_soap12_and_escapes_xml_identifiers() {
+        let xml = r#"
+        <wsdl:definitions xmlns:soap12="http://schemas.xmlsoap.org/wsdl/soap12/" targetNamespace="http://example.com/a&b" name="Svc12">
+          <wsdl:binding name="B12">
+            <wsdl:operation name="DoWork">
+              <soap12:operation soapAction="urn:doWork"/>
+            </wsdl:operation>
+          </wsdl:binding>
+        </wsdl:definitions>"#;
+        let parsed = parse_wsdl_xml(xml, "https://api.example.com/svc?wsdl").unwrap();
+        assert!(parsed.is_soap12);
+        let nodes = wsdl_to_tree_nodes(&parsed);
+        assert_eq!(nodes[1].headers[0].key, "Content-Type");
+        assert!(nodes[1].headers[0].value.starts_with("application/soap+xml"));
+        assert!(nodes[1]
+            .body_str()
+            .contains("http://www.w3.org/2003/05/soap-envelope"));
+        assert!(nodes[1].body_str().contains("http://example.com/a&amp;b"));
     }
 }

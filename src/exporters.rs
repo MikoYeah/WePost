@@ -1,7 +1,87 @@
-use crate::model::{new_id, TreeNode, WorkspaceRecord};
+use crate::model::{new_id, AuthConfig, TreeNode, WorkspaceRecord};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+fn build_postman_auth(auth: &AuthConfig) -> Option<Value> {
+    match auth.auth_type.as_str() {
+        "bearer" => Some(json!({
+            "type": "bearer",
+            "bearer": [
+                {
+                    "key": "token",
+                    "value": auth.token.as_deref().unwrap_or(""),
+                    "type": "string"
+                }
+            ]
+        })),
+        "basic" => Some(json!({
+            "type": "basic",
+            "basic": [
+                {
+                    "key": "username",
+                    "value": auth.username.as_deref().unwrap_or(""),
+                    "type": "string"
+                },
+                {
+                    "key": "password",
+                    "value": auth.password.as_deref().unwrap_or(""),
+                    "type": "string"
+                }
+            ]
+        })),
+        "apikey" => Some(json!({
+            "type": "apikey",
+            "apikey": [
+                {
+                    "key": "key",
+                    "value": auth.api_key_name.as_deref().unwrap_or(""),
+                    "type": "string"
+                },
+                {
+                    "key": "value",
+                    "value": auth.api_key_value.as_deref().unwrap_or(""),
+                    "type": "string"
+                },
+                {
+                    "key": "in",
+                    "value": auth.api_key_in.as_deref().unwrap_or("header"),
+                    "type": "string"
+                }
+            ]
+        })),
+        _ => None,
+    }
+}
+
+fn build_postman_events(pre: Option<&str>, post: Option<&str>) -> Vec<Value> {
+    let mut events = Vec::new();
+    if let Some(script) = pre
+        && !script.trim().is_empty()
+    {
+        let lines: Vec<&str> = script.lines().collect();
+        events.push(json!({
+            "listen": "prerequest",
+            "script": {
+                "type": "text/javascript",
+                "exec": lines
+            }
+        }));
+    }
+    if let Some(script) = post
+        && !script.trim().is_empty()
+    {
+        let lines: Vec<&str> = script.lines().collect();
+        events.push(json!({
+            "listen": "test",
+            "script": {
+                "type": "text/javascript",
+                "exec": lines
+            }
+        }));
+    }
+    events
+}
 
 /// Export a workspace as a Postman Collection v2.1 JSON document.
 pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
@@ -22,6 +102,8 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
         };
         list.iter()
             .map(|n| {
+                let events =
+                    build_postman_events(n.pre_script.as_deref(), n.post_script.as_deref());
                 if n.is_request() {
                     let headers: Vec<Value> = n
                         .headers
@@ -50,7 +132,11 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                         })
                         .collect();
                     let mut req_obj = Map::new();
-                    req_obj.insert("method".into(), json!(n.method_str()));
+                    let is_gql = n.method_str().eq_ignore_ascii_case("GQL");
+                    req_obj.insert(
+                        "method".into(),
+                        json!(if is_gql { "POST" } else { n.method_str() }),
+                    );
                     req_obj.insert("header".into(), json!(headers));
                     req_obj.insert(
                         "url".into(),
@@ -59,28 +145,112 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                             "query": query
                         }),
                     );
-                    if !n.body_str().is_empty() {
+                    if let Some(auth) = n.auth.as_ref().and_then(build_postman_auth) {
+                        req_obj.insert("auth".into(), auth);
+                    }
+                    let bt = n.body_type_str();
+                    if is_gql {
+                        let vars = n
+                            .plugin_payload
+                            .as_ref()
+                            .and_then(|m| m.get("graphql_variables"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        req_obj.insert(
+                            "body".into(),
+                            json!({
+                                "mode": "graphql",
+                                "graphql": {
+                                    "query": n.body_str(),
+                                    "variables": vars
+                                }
+                            }),
+                        );
+                    } else if bt == "urlencoded" {
+                        let items: Vec<Value> = n
+                            .form_params
+                            .iter()
+                            .filter(|p| !p.key.trim().is_empty())
+                            .map(|p| {
+                                json!({
+                                    "key": p.key,
+                                    "value": p.value,
+                                    "disabled": !p.enabled,
+                                    "description": p.description.clone().unwrap_or_default(),
+                                    "type": "text"
+                                })
+                            })
+                            .collect();
+                        req_obj.insert(
+                            "body".into(),
+                            json!({
+                                "mode": "urlencoded",
+                                "urlencoded": items
+                            }),
+                        );
+                    } else if bt == "form-data" {
+                        let items: Vec<Value> = n
+                            .form_params
+                            .iter()
+                            .filter(|p| !p.key.trim().is_empty())
+                            .map(|p| {
+                                if let Some(file_src) = p.value.strip_prefix('@') {
+                                    json!({
+                                        "key": p.key,
+                                        "src": file_src,
+                                        "disabled": !p.enabled,
+                                        "description": p.description.clone().unwrap_or_default(),
+                                        "type": "file"
+                                    })
+                                } else {
+                                    json!({
+                                        "key": p.key,
+                                        "value": p.value,
+                                        "disabled": !p.enabled,
+                                        "description": p.description.clone().unwrap_or_default(),
+                                        "type": "text"
+                                    })
+                                }
+                            })
+                            .collect();
+                        req_obj.insert(
+                            "body".into(),
+                            json!({
+                                "mode": "formdata",
+                                "formdata": items
+                            }),
+                        );
+                    } else if !n.body_str().is_empty() {
                         req_obj.insert(
                             "body".into(),
                             json!({
                                 "mode": "raw",
                                 "raw": n.body_str(),
-                                "options": { "raw": { "language": n.body_type_str() } }
+                                "options": { "raw": { "language": bt } }
                             }),
                         );
                     }
                     if let Some(docs) = &n.docs {
                         req_obj.insert("description".into(), json!(docs));
                     }
-                    json!({
-                        "name": n.name,
-                        "request": Value::Object(req_obj)
-                    })
+                    let mut item_obj = Map::new();
+                    item_obj.insert("name".into(), json!(n.name));
+                    if !events.is_empty() {
+                        item_obj.insert("event".into(), json!(events));
+                    }
+                    item_obj.insert("request".into(), Value::Object(req_obj));
+                    Value::Object(item_obj)
                 } else {
-                    json!({
-                        "name": n.name,
-                        "item": build_items(Some(n.id.clone()), map)
-                    })
+                    let mut folder_obj = Map::new();
+                    folder_obj.insert("name".into(), json!(n.name));
+                    if let Some(auth) = n.auth.as_ref().and_then(build_postman_auth) {
+                        folder_obj.insert("auth".into(), auth);
+                    }
+                    if !events.is_empty() {
+                        folder_obj.insert("event".into(), json!(events));
+                    }
+                    folder_obj.insert("item".into(), json!(build_items(Some(n.id.clone()), map)));
+                    Value::Object(folder_obj)
                 }
             })
             .collect()
@@ -96,9 +266,97 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn extract_url_origin(url: &str) -> Option<String> {
+    let without_query = url.split('?').next().unwrap_or(url).trim();
+    if let Some(pos) = without_query.find("://") {
+        let rest = &without_query[pos + 3..];
+        let origin = if let Some(slash) = rest.find('/') {
+            &without_query[..pos + 3 + slash]
+        } else {
+            without_query
+        };
+        if !origin.is_empty() {
+            return Some(origin.to_string());
+        }
+    }
+    None
+}
+
+/// Convert `{{var}}` segments inside a URL path into OpenAPI `{var}` path parameters
+/// and return `(normalized_path, path_param_names)`.
+fn normalize_openapi_path(raw_path: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(raw_path.len());
+    let mut vars: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let bytes = raw_path.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            if let Some(end_rel) = raw_path[i + 2..].find("}}") {
+                let name = raw_path[i + 2..i + 2 + end_rel].trim();
+                if !name.is_empty() {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                    if seen.insert(name.to_string()) {
+                        vars.push(name.to_string());
+                    }
+                    i += 4 + end_rel;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'{' {
+            if let Some(end_rel) = raw_path[i + 1..].find('}') {
+                let name = raw_path[i + 1..i + 1 + end_rel].trim();
+                if !name.is_empty() && !name.contains('/') && !name.contains('{') {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                    if seen.insert(name.to_string()) {
+                        vars.push(name.to_string());
+                    }
+                    i += 2 + end_rel;
+                    continue;
+                }
+            }
+        }
+        let ch = raw_path[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !out.starts_with('/') {
+        out.insert(0, '/');
+    }
+    (out, vars)
+}
+
 /// Export a workspace as an OpenAPI 3.0.3 JSON specification.
 pub fn export_openapi_3(ws: &WorkspaceRecord) -> String {
     let mut paths: Map<String, Value> = Map::new();
+    let mut servers_seen: HashSet<String> = HashSet::new();
+    let mut servers: Vec<Value> = Vec::new();
+    let mut security_schemes: Map<String, Value> = Map::new();
+    let mut tags_seen: HashSet<String> = HashSet::new();
+    let mut tags: Vec<Value> = Vec::new();
+
+    let node_map: HashMap<&str, &TreeNode> =
+        ws.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    // Seed servers from active environment baseUrl if it is a concrete HTTP(S) URL
+    if let Some(env) = ws.envs.iter().find(|e| e.id == ws.active_env_id) {
+        for key in ["baseUrl", "base_url", "BASE_URL"] {
+            if let Some(val) = env.vars.get(key) {
+                let trimmed = val.trim().trim_end_matches('/');
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && servers_seen.insert(trimmed.to_string())
+                {
+                    servers.push(json!({ "url": trimmed }));
+                }
+            }
+        }
+    }
 
     for n in &ws.nodes {
         if !n.is_request() || n.is_draft == Some(true) {
@@ -112,9 +370,24 @@ pub fn export_openapi_3(ws: &WorkspaceRecord) -> String {
             continue;
         }
         let raw_url = n.url_str();
-        let path_part = extract_url_path(raw_url);
+        if let Some(origin) = extract_url_origin(raw_url)
+            && servers_seen.insert(origin.clone())
+        {
+            servers.push(json!({ "url": origin }));
+        }
+
+        let raw_path = extract_url_path(raw_url);
+        let (base_path, path_var_names) = normalize_openapi_path(&raw_path);
 
         let mut parameters: Vec<Value> = Vec::new();
+        for pv in path_var_names {
+            parameters.push(json!({
+                "name": pv,
+                "in": "path",
+                "required": true,
+                "schema": { "type": "string" }
+            }));
+        }
         for p in &n.params {
             if !p.enabled || p.key.trim().is_empty() {
                 continue;
@@ -140,23 +413,115 @@ pub fn export_openapi_3(ws: &WorkspaceRecord) -> String {
 
         let mut op = Map::new();
         op.insert("summary".into(), json!(n.name));
+
+        // Emit folder/collection tag
+        if let Some(pid) = n.parent_id.as_deref()
+            && let Some(parent_node) = node_map.get(pid)
+            && !parent_node.name.trim().is_empty()
+        {
+            let tag_name = parent_node.name.clone();
+            op.insert("tags".into(), json!([tag_name]));
+            if tags_seen.insert(tag_name.clone()) {
+                tags.push(json!({ "name": tag_name }));
+            }
+        }
+
         if let Some(docs) = &n.docs {
             op.insert("description".into(), json!(docs));
         }
         if !parameters.is_empty() {
             op.insert("parameters".into(), json!(parameters));
         }
-        if !n.body_str().is_empty() && matches!(method.as_str(), "post" | "put" | "patch") {
-            let example: Value =
-                serde_json::from_str(n.body_str()).unwrap_or_else(|_| json!(n.body_str()));
-            op.insert(
-                "requestBody".into(),
-                json!({
-                    "content": {
-                        "application/json": { "example": example }
+
+        // Security scheme
+        if let Some(auth) = &n.auth {
+            match auth.auth_type.as_str() {
+                "bearer" => {
+                    security_schemes
+                        .entry("bearerAuth".to_string())
+                        .or_insert_with(|| {
+                            json!({
+                                "type": "http",
+                                "scheme": "bearer"
+                            })
+                        });
+                    op.insert("security".into(), json!([{ "bearerAuth": [] }]));
+                }
+                "basic" => {
+                    security_schemes
+                        .entry("basicAuth".to_string())
+                        .or_insert_with(|| {
+                            json!({
+                                "type": "http",
+                                "scheme": "basic"
+                            })
+                        });
+                    op.insert("security".into(), json!([{ "basicAuth": [] }]));
+                }
+                "apikey" => {
+                    let key_name = auth
+                        .api_key_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("X-API-Key");
+                    let key_in = auth.api_key_in.as_deref().unwrap_or("header");
+                    security_schemes
+                        .entry("apiKeyAuth".to_string())
+                        .or_insert_with(|| {
+                            json!({
+                                "type": "apiKey",
+                                "name": key_name,
+                                "in": key_in
+                            })
+                        });
+                    op.insert("security".into(), json!([{ "apiKeyAuth": [] }]));
+                }
+                _ => {}
+            }
+        }
+
+        let bt = n.body_type_str();
+        if matches!(method.as_str(), "post" | "put" | "patch") {
+            if matches!(bt, "urlencoded" | "form-data") && !n.form_params.is_empty() {
+                let mut props = Map::new();
+                for fp in &n.form_params {
+                    if fp.enabled && !fp.key.trim().is_empty() {
+                        props.insert(
+                            fp.key.clone(),
+                            json!({ "type": "string", "example": fp.value }),
+                        );
                     }
-                }),
-            );
+                }
+                let mime = if bt == "form-data" {
+                    "multipart/form-data"
+                } else {
+                    "application/x-www-form-urlencoded"
+                };
+                op.insert(
+                    "requestBody".into(),
+                    json!({
+                        "content": {
+                            mime: {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": Value::Object(props)
+                                }
+                            }
+                        }
+                    }),
+                );
+            } else if !n.body_str().is_empty() {
+                let example: Value =
+                    serde_json::from_str(n.body_str()).unwrap_or_else(|_| json!(n.body_str()));
+                op.insert(
+                    "requestBody".into(),
+                    json!({
+                        "content": {
+                            "application/json": { "example": example }
+                        }
+                    }),
+                );
+            }
         }
         op.insert(
             "responses".into(),
@@ -165,23 +530,54 @@ pub fn export_openapi_3(ws: &WorkspaceRecord) -> String {
             }),
         );
 
+        // Disambiguate duplicate `(path, method)` cleanly without clobbering
+        let mut target_path = base_path.clone();
+        let mut dup_idx = 2usize;
+        while paths
+            .get(&target_path)
+            .and_then(|v| v.as_object())
+            .is_some_and(|obj| obj.contains_key(&method))
+        {
+            target_path = if base_path == "/" {
+                format!("/_dup{dup_idx}")
+            } else {
+                format!("{base_path}_dup{dup_idx}")
+            };
+            dup_idx += 1;
+        }
+
         let entry = paths
-            .entry(path_part)
+            .entry(target_path)
             .or_insert_with(|| Value::Object(Map::new()));
         if let Some(obj) = entry.as_object_mut() {
             obj.insert(method, Value::Object(op));
         }
     }
 
-    let doc = json!({
-        "openapi": "3.0.3",
-        "info": {
+    let mut doc = Map::new();
+    doc.insert("openapi".into(), json!("3.0.3"));
+    doc.insert(
+        "info".into(),
+        json!({
             "title": ws.name,
             "version": "1.0.0"
-        },
-        "paths": Value::Object(paths)
-    });
-    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+        }),
+    );
+    if !servers.is_empty() {
+        doc.insert("servers".into(), Value::Array(servers));
+    }
+    if !tags.is_empty() {
+        doc.insert("tags".into(), Value::Array(tags));
+    }
+    doc.insert("paths".into(), Value::Object(paths));
+    if !security_schemes.is_empty() {
+        doc.insert(
+            "components".into(),
+            json!({ "securitySchemes": Value::Object(security_schemes) }),
+        );
+    }
+
+    serde_json::to_string_pretty(&Value::Object(doc)).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn extract_url_path(url: &str) -> String {
@@ -197,9 +593,18 @@ fn extract_url_path(url: &str) -> String {
         without_query.to_string()
     } else if let Some(slash) = without_query.find('/') {
         without_query[slash..].to_string()
+    } else if without_query.trim().starts_with("{{") && without_query.trim().ends_with("}}") {
+        "/".to_string()
     } else {
         format!("/{}", without_query.trim())
     }
+}
+
+fn escape_md_table_cell(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('|', "\\|")
+        .replace('\n', "<br>")
 }
 
 /// Export a workspace as a clean Markdown API documentation file.
@@ -228,23 +633,56 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                 out.push_str(&format!("{hashes} `[{}]` {}\n\n", n.method_str(), n.name));
                 out.push_str(&format!("- **URL**: `{}`\n\n", n.url_str()));
                 if let Some(docs) = &n.docs
-                    && !docs.trim().is_empty() {
-                        out.push_str(docs.trim());
-                        out.push_str("\n\n");
+                    && !docs.trim().is_empty()
+                {
+                    out.push_str(docs.trim());
+                    out.push_str("\n\n");
+                }
+                if let Some(auth) = &n.auth
+                    && !auth.auth_type.is_empty()
+                    && auth.auth_type != "none"
+                {
+                    out.push_str("**认证 (Auth)**\n\n");
+                    match auth.auth_type.as_str() {
+                        "bearer" => {
+                            out.push_str(&format!(
+                                "- **Type**: `bearer`\n- **Token**: `{}`\n\n",
+                                auth.token.as_deref().unwrap_or("")
+                            ));
+                        }
+                        "basic" => {
+                            out.push_str(&format!(
+                                "- **Type**: `basic`\n- **Username**: `{}`\n\n",
+                                auth.username.as_deref().unwrap_or("")
+                            ));
+                        }
+                        "apikey" => {
+                            out.push_str(&format!(
+                                "- **Type**: `apikey`\n- **Key**: `{}`\n- **In**: `{}`\n\n",
+                                auth.api_key_name.as_deref().unwrap_or(""),
+                                auth.api_key_in.as_deref().unwrap_or("header")
+                            ));
+                        }
+                        other => {
+                            out.push_str(&format!("- **Type**: `{other}`\n\n"));
+                        }
                     }
+                }
                 let active_params: Vec<_> = n
                     .params
                     .iter()
                     .filter(|p| p.enabled && !p.key.trim().is_empty())
                     .collect();
                 if !active_params.is_empty() {
-                    out.push_str("**Query 参数**\n\n| 参数名 | 示例值 | 备注 |\n| --- | --- | --- |\n");
+                    out.push_str(
+                        "**Query 参数**\n\n| 参数名 | 示例值 | 备注 |\n| --- | --- | --- |\n",
+                    );
                     for p in active_params {
                         out.push_str(&format!(
                             "| `{}` | `{}` | {} |\n",
-                            p.key,
-                            p.value,
-                            p.description.as_deref().unwrap_or("")
+                            escape_md_table_cell(&p.key),
+                            escape_md_table_cell(&p.value),
+                            escape_md_table_cell(p.description.as_deref().unwrap_or(""))
                         ));
                     }
                     out.push('\n');
@@ -259,14 +697,35 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                     for h in active_headers {
                         out.push_str(&format!(
                             "| `{}` | `{}` | {} |\n",
-                            h.key,
-                            h.value,
-                            h.description.as_deref().unwrap_or("")
+                            escape_md_table_cell(&h.key),
+                            escape_md_table_cell(&h.value),
+                            escape_md_table_cell(h.description.as_deref().unwrap_or(""))
                         ));
                     }
                     out.push('\n');
                 }
-                if !n.body_str().trim().is_empty() {
+                let active_form: Vec<_> = n
+                    .form_params
+                    .iter()
+                    .filter(|p| p.enabled && !p.key.trim().is_empty())
+                    .collect();
+                if matches!(n.body_type_str(), "urlencoded" | "form-data")
+                    && !active_form.is_empty()
+                {
+                    out.push_str(&format!(
+                        "**表单请求体 (Form Body · {})**\n\n| 字段名 | 示例值 | 备注 |\n| --- | --- | --- |\n",
+                        n.body_type_str()
+                    ));
+                    for fp in active_form {
+                        out.push_str(&format!(
+                            "| `{}` | `{}` | {} |\n",
+                            escape_md_table_cell(&fp.key),
+                            escape_md_table_cell(&fp.value),
+                            escape_md_table_cell(fp.description.as_deref().unwrap_or(""))
+                        ));
+                    }
+                    out.push('\n');
+                } else if !n.body_str().trim().is_empty() {
                     out.push_str(&format!(
                         "**请求体**\n\n```{}\n{}\n```\n\n",
                         n.body_type_str(),
@@ -274,15 +733,20 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                     ));
                 }
                 if let Some(ex) = &n.saved_example
-                    && !ex.trim().is_empty() {
-                        out.push_str(&format!("**响应示例**\n\n```json\n{}\n```\n\n", ex.trim()));
-                    }
+                    && !ex.trim().is_empty()
+                {
+                    out.push_str(&format!("**响应示例**\n\n```json\n{}\n```\n\n", ex.trim()));
+                }
                 if !n.response_notes.is_empty() {
                     out.push_str("**响应字段说明**\n\n| 字段路径 | 说明 |\n| --- | --- |\n");
                     let mut keys: Vec<_> = n.response_notes.keys().collect();
                     keys.sort();
                     for k in keys {
-                        out.push_str(&format!("| `{}` | {} |\n", k, n.response_notes[k]));
+                        out.push_str(&format!(
+                            "| `{}` | {} |\n",
+                            escape_md_table_cell(k),
+                            escape_md_table_cell(&n.response_notes[k])
+                        ));
                     }
                     out.push('\n');
                 }
@@ -358,18 +822,79 @@ pub fn import_workspace_git_dir(dir: &Path) -> Result<(String, Vec<TreeNode>), S
                 walk_dir(&path, Some(fid), false, nodes)?;
             } else if path.extension().and_then(|s| s.to_str()) == Some("json")
                 && let Ok(raw) = std::fs::read_to_string(&path)
-                    && let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw) {
-                        node.id = new_id();
-                        node.parent_id = parent_id.clone();
-                        node.is_draft = None;
-                        nodes.push(node);
-                    }
+                && let Ok(mut node) = serde_json::from_str::<TreeNode>(&raw)
+            {
+                node.id = new_id();
+                node.parent_id = parent_id.clone();
+                node.is_draft = None;
+                nodes.push(node);
+            }
         }
         Ok(())
     }
 
     walk_dir(dir, None, true, &mut nodes)?;
     Ok((root_name, nodes))
+}
+
+/// Build a scoped `WorkspaceRecord` containing only `root_node_id` and its descendants,
+/// suitable for exporting a single collection, folder, or request in any supported format.
+pub fn build_scoped_workspace(ws: &WorkspaceRecord, root_node_id: &str) -> Option<WorkspaceRecord> {
+    let root = ws.nodes.iter().find(|n| n.id == root_node_id)?;
+    let mut keep: HashSet<String> = HashSet::new();
+    keep.insert(root.id.clone());
+    loop {
+        let before = keep.len();
+        for n in &ws.nodes {
+            if n.is_draft == Some(true) {
+                continue;
+            }
+            if let Some(ref pid) = n.parent_id
+                && keep.contains(pid)
+            {
+                keep.insert(n.id.clone());
+            }
+        }
+        if keep.len() == before {
+            break;
+        }
+    }
+    let nodes: Vec<TreeNode> = ws
+        .nodes
+        .iter()
+        .filter(|n| keep.contains(&n.id) && n.is_draft != Some(true))
+        .cloned()
+        .map(|mut n| {
+            if n.id == root.id {
+                n.parent_id = None;
+            }
+            n
+        })
+        .collect();
+    Some(WorkspaceRecord {
+        id: ws.id.clone(),
+        name: root.name.clone(),
+        nodes,
+        envs: ws.envs.clone(),
+        active_env_id: ws.active_env_id.clone(),
+        disk_path: ws.disk_path.clone(),
+        shared_field_notes: ws.shared_field_notes.clone(),
+    })
+}
+
+/// Export a workspace (or scoped subtree) in lossless WePost Native JSON format.
+pub fn export_wepost_json(ws: &WorkspaceRecord) -> String {
+    let nodes: Vec<&TreeNode> = ws
+        .nodes
+        .iter()
+        .filter(|n| n.is_draft != Some(true))
+        .collect();
+    let doc = json!({
+        "wepost_export": "1.0",
+        "name": ws.name,
+        "nodes": nodes,
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
 
 #[cfg(test)]
@@ -459,5 +984,157 @@ mod tests {
         let md = export_markdown_docs(&ws);
         assert!(md.contains("# Demo WS API 文档"));
         assert!(md.contains("订单号"));
+    }
+
+    #[test]
+    fn postman_exporter_serializes_auth_form_params_and_events() {
+        let mut ws = sample_ws();
+        ws.nodes.push(TreeNode {
+            id: "req-2".to_string(),
+            name: "Login Form".to_string(),
+            node_type: "request".to_string(),
+            parent_id: Some("col-1".to_string()),
+            method: Some("POST".to_string()),
+            url: Some("https://api.example.com/login".to_string()),
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: Some("urlencoded".to_string()),
+            form_params: vec![KVItem {
+                id: "f1".to_string(),
+                key: "user".to_string(),
+                value: "alice".to_string(),
+                enabled: true,
+                description: None,
+            }],
+            auth: Some(AuthConfig {
+                auth_type: "bearer".to_string(),
+                token: Some("tok123".to_string()),
+                ..Default::default()
+            }),
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: Some("log('pre');".to_string()),
+            post_script: Some("assertStatus(200);".to_string()),
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        });
+
+        let pm_val: Value = serde_json::from_str(&export_postman_v21(&ws)).unwrap();
+        let login = &pm_val["item"][0]["item"][1];
+        assert_eq!(login["request"]["auth"]["type"], "bearer");
+        assert_eq!(login["request"]["body"]["mode"], "urlencoded");
+        assert_eq!(login["request"]["body"]["urlencoded"][0]["key"], "user");
+        assert_eq!(login["event"][0]["listen"], "prerequest");
+        assert_eq!(login["event"][1]["listen"], "test");
+    }
+
+    #[test]
+    fn openapi_exporter_normalizes_vars_tags_servers_security_and_duplicates() {
+        let mut ws = sample_ws();
+        ws.nodes.push(TreeNode {
+            id: "req-dup".to_string(),
+            name: "Get Order Detail".to_string(),
+            node_type: "request".to_string(),
+            parent_id: Some("col-1".to_string()),
+            method: Some("GET".to_string()),
+            url: Some("https://api.example.com/v1/orders/{{orderId}}".to_string()),
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: Some("none".to_string()),
+            form_params: vec![],
+            auth: Some(AuthConfig {
+                auth_type: "bearer".to_string(),
+                token: Some("t".to_string()),
+                ..Default::default()
+            }),
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        });
+        // Duplicate GET /v1/orders
+        ws.nodes.push(TreeNode {
+            id: "req-dup2".to_string(),
+            name: "List Orders Alt".to_string(),
+            node_type: "request".to_string(),
+            parent_id: Some("col-1".to_string()),
+            method: Some("GET".to_string()),
+            url: Some("https://api.example.com/v1/orders".to_string()),
+            headers: vec![],
+            params: vec![],
+            body: None,
+            body_type: Some("none".to_string()),
+            form_params: vec![],
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        });
+
+        let oa: Value = serde_json::from_str(&export_openapi_3(&ws)).unwrap();
+        assert_eq!(oa["servers"][0]["url"], "https://api.example.com");
+        assert!(oa["paths"]["/v1/orders/{orderId}"]["get"].is_object());
+        assert_eq!(
+            oa["paths"]["/v1/orders/{orderId}"]["get"]["parameters"][0]["in"],
+            "path"
+        );
+        assert_eq!(
+            oa["paths"]["/v1/orders/{orderId}"]["get"]["parameters"][0]["name"],
+            "orderId"
+        );
+        assert_eq!(
+            oa["paths"]["/v1/orders/{orderId}"]["get"]["tags"][0],
+            "Orders"
+        );
+        assert_eq!(
+            oa["components"]["securitySchemes"]["bearerAuth"]["scheme"],
+            "bearer"
+        );
+        // Duplicate GET /v1/orders preserved under disambiguated path
+        assert_eq!(oa["paths"]["/v1/orders"]["get"]["summary"], "Get Order");
+        assert_eq!(
+            oa["paths"]["/v1/orders_dup2"]["get"]["summary"],
+            "List Orders Alt"
+        );
+    }
+
+    #[test]
+    fn markdown_exporter_escapes_table_cells_and_emits_auth_and_form() {
+        let mut ws = sample_ws();
+        ws.nodes[1].params[0].description = Some("a|b\nc".to_string());
+        ws.nodes[1].auth = Some(AuthConfig {
+            auth_type: "apikey".to_string(),
+            api_key_name: Some("X-API-Key".to_string()),
+            api_key_in: Some("header".to_string()),
+            ..Default::default()
+        });
+        ws.nodes[1].body_type = Some("urlencoded".to_string());
+        ws.nodes[1].form_params = vec![KVItem {
+            id: "f1".to_string(),
+            key: "k|1".to_string(),
+            value: "v1\nv2".to_string(),
+            enabled: true,
+            description: Some("line1\nline2".to_string()),
+        }];
+
+        let md = export_markdown_docs(&ws);
+        assert!(md.contains("a\\|b<br>c"));
+        assert!(md.contains("X-API-Key"));
+        assert!(md.contains("Form Body"));
+        assert!(md.contains("k\\|1"));
+        assert!(md.contains("v1<br>v2"));
     }
 }

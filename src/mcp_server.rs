@@ -1,160 +1,996 @@
 use crate::http_engine::execute_request;
+use crate::model::{
+    new_id, AppData, KVItem, TreeNode, WatermarkPluginPreset, WorkspaceRecord,
+};
 use crate::plugins::execute_plugin_node;
-use crate::storage::load_app_data;
+use crate::storage::{load_app_data, save_app_data};
+use crate::vault::{is_sensitive_env_key, is_sensitive_header_name};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+const MAX_MCP_CONCURRENCY: usize = 32;
+const MAX_MCP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const MCP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CACHED_BODY_BYTES: usize = 256 * 1024;
+
+/// Snapshot of the latest HTTP / JRPC / gRPC response for a request, shared live with external AI via MCP.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedResponseSnapshot {
+    pub req_id: String,
+    pub req_name: String,
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub duration_ms: u128,
+    pub size_bytes: usize,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub truncated: bool,
+    pub timestamp_ms: u64,
+    pub error: Option<String>,
+    pub assertions: Vec<(String, bool, String)>,
+    pub script_logs: Vec<String>,
+}
+
+/// Live UI mutation queued by an external AI via MCP so the running WePost window updates immediately.
+#[derive(Clone, Debug)]
+pub enum McpUiMutation {
+    UpdateFieldNotes {
+        req_id: String,
+        notes: HashMap<String, String>,
+        share_workspace: bool,
+        replace: bool,
+    },
+    SetRequestScripts {
+        req_id: String,
+        pre_script: Option<String>,
+        post_script: Option<String>,
+    },
+    SetRequestDocs {
+        req_id: String,
+        docs: String,
+    },
+    UpsertRequest {
+        node: TreeNode,
+        new_collection: Option<TreeNode>,
+        open_in_tab: bool,
+    },
+    SetEnvVars {
+        env_name: Option<String>,
+        set_vars: HashMap<String, String>,
+        delete_keys: Vec<String>,
+    },
+    SaveWatermarkPlugin {
+        plugin: WatermarkPluginPreset,
+        apply: bool,
+        text: Option<String>,
+        subtitle: Option<String>,
+    },
+    SyncExecutedResponse {
+        snapshot: CachedResponseSnapshot,
+    },
+}
+
+/// Thread-safe live bridge between the GPUI desktop app and the embedded Tokio MCP HTTP server.
+pub struct McpBridge {
+    active_ws_id: RwLock<String>,
+    active_req_id: RwLock<Option<String>>,
+    last_responses: RwLock<HashMap<String, CachedResponseSnapshot>>,
+    latest_executed_req_id: RwLock<Option<String>>,
+    pending_mutations: Mutex<Vec<McpUiMutation>>,
+    wakeup_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
+}
+
+impl Default for McpBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpBridge {
+    pub fn new() -> Self {
+        Self {
+            active_ws_id: RwLock::new(String::new()),
+            active_req_id: RwLock::new(None),
+            last_responses: RwLock::new(HashMap::new()),
+            latest_executed_req_id: RwLock::new(None),
+            pending_mutations: Mutex::new(Vec::new()),
+            wakeup_tx: Mutex::new(None),
+        }
+    }
+
+    pub fn register_wakeup(&self, tx: tokio::sync::mpsc::UnboundedSender<()>) {
+        if let Ok(mut g) = self.wakeup_tx.lock() {
+            *g = Some(tx);
+        }
+    }
+
+    pub fn set_active_context(&self, ws_id: String, req_id: Option<String>) {
+        if let Ok(mut w) = self.active_ws_id.write() {
+            *w = ws_id;
+        }
+        if let Ok(mut r) = self.active_req_id.write() {
+            *r = req_id;
+        }
+    }
+
+    pub fn active_req_id(&self) -> Option<String> {
+        self.active_req_id.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn active_ws_id(&self) -> Option<String> {
+        self.active_ws_id
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn record_response(&self, mut snap: CachedResponseSnapshot) {
+        if snap.body.len() > MAX_CACHED_BODY_BYTES {
+            let mut cut = MAX_CACHED_BODY_BYTES;
+            while cut > 0 && !snap.body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            snap.body.truncate(cut);
+            snap.truncated = true;
+        }
+        let rid = snap.req_id.clone();
+        if let Ok(mut map) = self.last_responses.write() {
+            map.insert(rid.clone(), snap);
+            // Bound memory to 64 cached responses
+            if map.len() > 64
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.timestamp_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        if let Ok(mut latest) = self.latest_executed_req_id.write() {
+            *latest = Some(rid);
+        }
+    }
+
+    pub fn get_response(&self, req_id: Option<&str>) -> Option<CachedResponseSnapshot> {
+        let map = self.last_responses.read().ok()?;
+        if let Some(id) = req_id.filter(|s| !s.trim().is_empty()) {
+            return map.get(id).cloned();
+        }
+        if let Some(active) = self.active_req_id()
+            && let Some(hit) = map.get(&active)
+        {
+            return Some(hit.clone());
+        }
+        if let Ok(latest) = self.latest_executed_req_id.read()
+            && let Some(ref lid) = *latest
+        {
+            return map.get(lid).cloned();
+        }
+        None
+    }
+
+    pub fn push_mutation(&self, m: McpUiMutation) {
+        if let Ok(mut q) = self.pending_mutations.lock() {
+            q.push(m);
+        }
+        if let Ok(tx_g) = self.wakeup_tx.lock()
+            && let Some(ref tx) = *tx_g
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn drain_mutations(&self) -> Vec<McpUiMutation> {
+        if let Ok(mut q) = self.pending_mutations.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Shared SVG watermark sanitizer used by both UI and MCP `save_watermark_plugin`.
+pub fn sanitize_custom_watermark_svg(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("SVG template is empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("<svg") || !lower.contains("</svg>") {
+        return Err("Template must contain <svg>...</svg>");
+    }
+    for forbidden in [
+        "<script",
+        "javascript:",
+        "<foreignobject",
+        "<iframe",
+        "onload=",
+        "onerror=",
+        "onclick=",
+        "onmouseover=",
+        "href=\"http",
+        "href='http",
+    ] {
+        if lower.contains(forbidden) {
+            return Err("Unsafe SVG construct rejected");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = (a.len() != b.len()) as u8;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= std::hint::black_box(ab ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let auth = authority.trim();
+    if auth.is_empty()
+        || auth.contains('@')
+        || auth.contains('/')
+        || auth.contains('?')
+        || auth.contains('#')
+        || auth.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+
+    if let Some(rest) = auth.strip_prefix('[') {
+        let Some((host_v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host_v6 != "::1" {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+
+    let (host, port_opt) = match auth.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (auth, None),
+    };
+    if let Some(port_str) = port_opt
+        && (port_str.is_empty() || port_str.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let orig = origin.trim();
+    let rest = if let Some(r) = orig.strip_prefix("http://") {
+        r
+    } else if let Some(r) = orig.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    is_loopback_authority(rest)
+}
+
+fn decode_chunked_body(data: &[u8], max_bytes: usize) -> Result<Option<Vec<u8>>, &'static str> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let Some(rel_crlf) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&data[pos..pos + rel_crlf])
+            .map_err(|_| "invalid chunk size")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| "invalid chunk size hex")?;
+        pos += rel_crlf + 2;
+
+        if chunk_size == 0 {
+            if data[pos..].starts_with(b"\r\n") {
+                return Ok(Some(out));
+            }
+            if data[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err("payload too large");
+        }
+        if data.len() < pos + chunk_size + 2 {
+            return Ok(None);
+        }
+        out.extend_from_slice(&data[pos..pos + chunk_size]);
+        if &data[pos + chunk_size..pos + chunk_size + 2] != b"\r\n" {
+            return Err("missing chunk CRLF");
+        }
+        pos += chunk_size + 2;
+    }
+}
+
+fn redact_request_for_mcp(node: &TreeNode) -> TreeNode {
+    let mut clean = node.clone();
+    if let Some(auth) = clean.auth.as_mut() {
+        if let Some(t) = auth.token.as_mut()
+            && !t.trim().is_empty()
+        {
+            *t = "[REDACTED]".to_string();
+        }
+        if let Some(p) = auth.password.as_mut()
+            && !p.trim().is_empty()
+        {
+            *p = "[REDACTED]".to_string();
+        }
+        if let Some(v) = auth.api_key_value.as_mut()
+            && !v.trim().is_empty()
+        {
+            *v = "[REDACTED]".to_string();
+        }
+        if let Some(s) = auth.oauth2_client_secret.as_mut()
+            && !s.trim().is_empty()
+        {
+            *s = "[REDACTED]".to_string();
+        }
+    }
+    for h in &mut clean.headers {
+        if is_sensitive_header_name(&h.key) && !h.value.trim().is_empty() {
+            h.value = "[REDACTED]".to_string();
+        }
+    }
+    clean
+}
+
+fn redact_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            if is_sensitive_header_name(k) && !v.trim().is_empty() {
+                (k.clone(), "[REDACTED]".to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+fn redact_env_vars(vars: &HashMap<String, String>) -> HashMap<String, String> {
+    vars.iter()
+        .map(|(k, v)| {
+            if is_sensitive_env_key(k) && !v.trim().is_empty() {
+                (k.clone(), "[REDACTED]".to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+fn find_active_ws_idx(data: &AppData, bridge: &McpBridge) -> Option<usize> {
+    let target_id = bridge
+        .active_ws_id()
+        .unwrap_or_else(|| data.active_workspace_id.clone());
+    data.workspaces
+        .iter()
+        .position(|w| w.id == target_id)
+        .or_else(|| (!data.workspaces.is_empty()).then_some(0))
+}
+
+fn resolve_target_req_id(args: &Value, bridge: &McpBridge, ws: &WorkspaceRecord) -> Option<String> {
+    if let Some(id) = args
+        .get("id")
+        .or_else(|| args.get("req_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    if let Some(active) = bridge.active_req_id()
+        && ws.nodes.iter().any(|n| n.id == active && n.is_request())
+    {
+        return Some(active);
+    }
+    ws.nodes.iter().find(|n| n.is_request()).map(|n| n.id.clone())
+}
+
+fn node_folder_path(ws: &WorkspaceRecord, node_id: &str) -> String {
+    let map: HashMap<&str, &TreeNode> = ws.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut parts = Vec::new();
+    let mut cur = map.get(node_id).and_then(|n| n.parent_id.as_deref());
+    let mut guard = 0;
+    while let Some(pid) = cur {
+        guard += 1;
+        if guard > 32 {
+            break;
+        }
+        if let Some(p) = map.get(pid) {
+            parts.push(p.name.clone());
+            cur = p.parent_id.as_deref();
+        } else {
+            break;
+        }
+    }
+    parts.reverse();
+    parts.join(" / ")
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    extra_headers: &str,
+    body: &str,
+) {
+    let http = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = tokio::time::timeout(MCP_IO_TIMEOUT, stream.write_all(http.as_bytes())).await;
+}
 
 /// Built-in local MCP Server (JSON-RPC 2.0 over HTTP on `127.0.0.1:<port>`).
-/// Lets AI coding agents (Antigravity, Claude, Cursor) list and execute WePost API requests.
-pub async fn run_mcp_http_server(port: u16, running: Arc<AtomicBool>) -> Result<(), String> {
+/// Exposes 12 deep read/write tools bridged live into the running WePost desktop UI.
+pub async fn run_mcp_http_server(
+    port: u16,
+    running: Arc<AtomicBool>,
+    bridge: Arc<McpBridge>,
+) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("MCP Server 监听 {addr} 失败: {e}"))?;
+    let semaphore = Arc::new(Semaphore::new(MAX_MCP_CONCURRENCY));
 
     while running.load(Ordering::Relaxed) {
-        let accept = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            listener.accept(),
-        )
-        .await;
+        let accept = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
         let Ok(Ok((mut stream, _))) = accept else {
             continue;
         };
 
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+            write_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "",
+                r#"{"error":"Too many concurrent MCP connections"}"#,
+            )
+            .await;
+            continue;
+        };
+
+        let bridge_req = Arc::clone(&bridge);
         tokio::spawn(async move {
+            let _permit = permit;
             let mut raw_bytes: Vec<u8> = Vec::new();
             let mut tmp = [0u8; 8192];
+            let mut method = String::new();
             let mut content_length: Option<usize> = None;
+            let mut is_chunked = false;
             let mut header_end: Option<usize> = None;
             let mut origin_hdr: Option<String> = None;
+            let mut host_hdr: Option<String> = None;
             let mut auth_hdr: Option<String> = None;
             let mut token_hdr: Option<String> = None;
+            let mut payload_too_large = false;
+            let mut decoded_chunked: Option<Vec<u8>> = None;
+
+            let read_deadline = tokio::time::Instant::now() + MCP_IO_TIMEOUT;
             loop {
-                let Ok(n) = stream.read(&mut tmp).await else {
+                let remaining =
+                    read_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                let Ok(Ok(n)) = tokio::time::timeout(remaining, stream.read(&mut tmp)).await else {
                     return;
                 };
                 if n == 0 {
                     break;
                 }
                 raw_bytes.extend_from_slice(&tmp[..n]);
+
+                if raw_bytes.len() > MAX_MCP_REQUEST_BYTES {
+                    payload_too_large = true;
+                    break;
+                }
+
                 if header_end.is_none()
-                    && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let hdr_str = String::from_utf8_lossy(&raw_bytes[..pos]);
-                        for line in hdr_str.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                let kl = k.trim();
-                                let val = v.trim();
-                                if kl.eq_ignore_ascii_case("content-length") {
-                                    content_length = val.parse::<usize>().ok();
-                                } else if kl.eq_ignore_ascii_case("origin") {
-                                    origin_hdr = Some(val.to_string());
-                                } else if kl.eq_ignore_ascii_case("authorization") {
-                                    auth_hdr = Some(val.to_string());
-                                } else if kl.eq_ignore_ascii_case("x-wepost-token") {
-                                    token_hdr = Some(val.to_string());
-                                }
+                    && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr_str = String::from_utf8_lossy(&raw_bytes[..pos]);
+                    let mut lines = hdr_str.lines();
+                    if let Some(first) = lines.next() {
+                        method = first
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("GET")
+                            .to_ascii_uppercase();
+                    }
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim();
+                            let val = v.trim();
+                            if kl.eq_ignore_ascii_case("content-length") {
+                                content_length = val.parse::<usize>().ok();
+                            } else if kl.eq_ignore_ascii_case("transfer-encoding") {
+                                is_chunked = val
+                                    .split(',')
+                                    .any(|p| p.trim().eq_ignore_ascii_case("chunked"));
+                            } else if kl.eq_ignore_ascii_case("origin") {
+                                origin_hdr = Some(val.to_string());
+                            } else if kl.eq_ignore_ascii_case("host") {
+                                host_hdr = Some(val.to_string());
+                            } else if kl.eq_ignore_ascii_case("authorization") {
+                                auth_hdr = Some(val.to_string());
+                            } else if kl.eq_ignore_ascii_case("x-wepost-token") {
+                                token_hdr = Some(val.to_string());
                             }
                         }
                     }
-                if let Some(he) = header_end {
-                    let target = content_length.unwrap_or(0);
-                    if raw_bytes.len() >= he + target {
+                    if let Some(cl) = content_length
+                        && cl > MAX_MCP_REQUEST_BYTES
+                    {
+                        payload_too_large = true;
                         break;
                     }
                 }
-                if raw_bytes.len() > 2 * 1024 * 1024 {
-                    break;
+
+                if let Some(he) = header_end {
+                    if is_chunked {
+                        match decode_chunked_body(&raw_bytes[he..], MAX_MCP_REQUEST_BYTES) {
+                            Ok(Some(decoded)) => {
+                                decoded_chunked = Some(decoded);
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err("payload too large") => {
+                                payload_too_large = true;
+                                break;
+                            }
+                            Err(_) => {
+                                write_http_response(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "",
+                                    r#"{"error":"Malformed chunked request body"}"#,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    } else {
+                        let target = content_length.unwrap_or(0);
+                        if raw_bytes.len() >= he.saturating_add(target) {
+                            break;
+                        }
+                    }
                 }
             }
-            if raw_bytes.is_empty() {
+
+            if payload_too_large {
+                write_http_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "",
+                    r#"{"error":"Request payload exceeds 2 MB limit"}"#,
+                )
+                .await;
                 return;
             }
-            // Reject cross-origin requests from non-localhost web pages
+            if raw_bytes.is_empty() || header_end.is_none() {
+                return;
+            }
+
+            if let Some(host) = host_hdr.as_deref()
+                && !is_loopback_authority(host)
+            {
+                write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "",
+                    r#"{"error":"Forbidden Host header"}"#,
+                )
+                .await;
+                return;
+            }
+
             let cors_header = match origin_hdr.as_deref() {
-                Some(orig)
-                    if orig.starts_with("http://127.0.0.1")
-                        || orig.starts_with("http://localhost")
-                        || orig.starts_with("https://127.0.0.1")
-                        || orig.starts_with("https://localhost") =>
-                {
-                    format!("Access-Control-Allow-Origin: {orig}\r\n")
+                Some(orig) if is_loopback_origin(orig) => {
+                    format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n")
                 }
                 Some(_) => {
-                    let err_body = r#"{"error":"Forbidden cross-origin request"}"#;
-                    let http = format!(
-                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        err_body.len(),
-                        err_body
-                    );
-                    let _ = stream.write_all(http.as_bytes()).await;
+                    write_http_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "",
+                        r#"{"error":"Forbidden cross-origin request"}"#,
+                    )
+                    .await;
                     return;
                 }
                 None => String::new(),
             };
-            // Optional bearer/header token gate via WEPOST_MCP_TOKEN env var
+
+            if method == "OPTIONS" {
+                let preflight = format!(
+                    "HTTP/1.1 204 No Content\r\n{cors_header}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-WePost-Token\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tokio::time::timeout(MCP_IO_TIMEOUT, stream.write_all(preflight.as_bytes()))
+                    .await;
+                return;
+            }
+
             if let Ok(expected) = std::env::var("WEPOST_MCP_TOKEN") {
                 let expected = expected.trim();
                 if !expected.is_empty() {
+                    let expected_bytes = expected.as_bytes();
                     let bearer_ok = auth_hdr
                         .as_deref()
-                        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-                        .is_some_and(|t| t.trim() == expected);
-                    let header_ok = token_hdr.as_deref().is_some_and(|t| t == expected);
+                        .and_then(|v| {
+                            let t = v.trim();
+                            if t.to_ascii_lowercase().starts_with("bearer ") {
+                                Some(t[7..].trim())
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some_and(|t| constant_time_eq(t.as_bytes(), expected_bytes));
+                    let header_ok = token_hdr
+                        .as_deref()
+                        .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected_bytes));
                     if !bearer_ok && !header_ok {
-                        let err_body = r#"{"error":"Unauthorized: invalid MCP token"}"#;
-                        let http = format!(
-                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            err_body.len(),
-                            err_body
-                        );
-                        let _ = stream.write_all(http.as_bytes()).await;
+                        write_http_response(
+                            &mut stream,
+                            "401 Unauthorized",
+                            &cors_header,
+                            r#"{"error":"Unauthorized: invalid MCP token"}"#,
+                        )
+                        .await;
                         return;
                     }
                 }
             }
-            let body = if let Some(he) = header_end {
-                String::from_utf8_lossy(&raw_bytes[he..]).trim().to_string()
+
+            let body = if let Some(decoded) = decoded_chunked {
+                String::from_utf8_lossy(&decoded).trim().to_string()
+            } else if let Some(he) = header_end {
+                let end = match content_length {
+                    Some(cl) => raw_bytes.len().min(he.saturating_add(cl)),
+                    None => raw_bytes.len(),
+                };
+                String::from_utf8_lossy(&raw_bytes[he..end])
+                    .trim()
+                    .to_string()
             } else {
                 String::new()
             };
 
-            let resp_json = if body.is_empty() {
-                json!({
+            if body.is_empty() {
+                let info = json!({
                     "name": "WePost MCP Server",
                     "version": env!("CARGO_PKG_VERSION"),
                     "protocol": "mcp-jsonrpc-2.0",
-                    "tools": ["list_requests", "get_request", "execute_request"]
+                    "tools": [
+                        "get_active_context",
+                        "get_workspace_overview",
+                        "list_requests",
+                        "get_request",
+                        "execute_request",
+                        "get_last_response",
+                        "update_field_notes",
+                        "set_request_scripts",
+                        "set_request_docs",
+                        "upsert_request",
+                        "manage_env_vars",
+                        "save_watermark_plugin"
+                    ]
                 })
-            } else {
-                handle_jsonrpc(&body).await
-            };
+                .to_string();
+                write_http_response(&mut stream, "200 OK", &cors_header, &info).await;
+                return;
+            }
 
-            let resp_str = resp_json.to_string();
-            let http = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cors_header}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                resp_str.len(),
-                resp_str
-            );
-            let _ = stream.write_all(http.as_bytes()).await;
+            match handle_jsonrpc(&body, &bridge_req).await {
+                JsonRpcOutcome::Accepted => {
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\n{cors_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = tokio::time::timeout(MCP_IO_TIMEOUT, stream.write_all(resp.as_bytes()))
+                        .await;
+                }
+                JsonRpcOutcome::Response(resp_json) => {
+                    let resp_str = resp_json.to_string();
+                    write_http_response(&mut stream, "200 OK", &cors_header, &resp_str).await;
+                }
+            }
         });
     }
     Ok(())
 }
 
-async fn handle_jsonrpc(body: &str) -> Value {
+enum JsonRpcOutcome {
+    Accepted,
+    Response(Value),
+}
+
+fn mcp_tools_schema() -> Value {
+    json!([
+        {
+            "name": "get_active_context",
+            "description": "Get the currently open WePost workspace, active environment (sensitive values redacted), currently focused request tab, and whether a response is cached. Always call this first when the user refers to 'the current request' / '当前接口'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "get_workspace_overview",
+            "description": "Get a compact overview of the active WePost workspace: collections, folders, request counts, environments, installed protocol plugins, and watermark configuration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "list_requests",
+            "description": "List saved API requests in the active WePost workspace with folder path, method, and URL. Supports optional `query` and `collection` filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Case-insensitive filter matched against name, URL, or folder path." },
+                    "collection": { "type": "string", "description": "Optional collection/folder name filter." },
+                    "limit": { "type": "integer", "description": "Max items to return (default 100, max 300)." }
+                }
+            }
+        },
+        {
+            "name": "get_request",
+            "description": "Get full details of a WePost request (sensitive auth tokens & headers redacted). Omit `id` to inspect the currently active request in WePost.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional request ID. Defaults to the currently active request." }
+                }
+            }
+        },
+        {
+            "name": "execute_request",
+            "description": "Execute a saved WePost HTTP or JRPC/plugin request using the active environment, cache the response live into WePost, and return status, duration, headers, and formatted body.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional request ID. Defaults to the currently active request." }
+                }
+            }
+        },
+        {
+            "name": "get_last_response",
+            "description": "Get the most recent cached response (status, duration, headers, formatted body, assertions, script logs, or error) for debugging or writing field notes/assertions. Omit `id` to read the active request's (or most recently executed) response.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional request ID. Defaults to active or most recently executed request." }
+                }
+            }
+        },
+        {
+            "name": "update_field_notes",
+            "description": "Batch-add or update inline JSON response field comments (e.g. {\"orderNo\": \"订单编号\", \"status\": \"状态码\"}) for a request and immediately refresh the live WePost UI. Omit `id` to target the currently active request.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional request ID. Defaults to the currently active request." },
+                    "notes": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Map of JSON field names to concise human-readable descriptions."
+                    },
+                    "share_workspace": { "type": "boolean", "description": "Also merge notes into workspace shared_field_notes so other requests reuse them (default false)." },
+                    "replace": { "type": "boolean", "description": "If true, replace existing notes instead of merging (default false)." }
+                },
+                "required": ["notes"]
+            }
+        },
+        {
+            "name": "set_request_scripts",
+            "description": "Write or update Rhai pre-request and/or post-response scripts for a request and immediately reflect them in WePost UI. Built-in Rhai helpers: getEnv(k), setEnv(k, v), md5(s), sha256(s), hmacSha256(key, msg), base64Encode(s), base64Decode(s), uuid(), timestamp(), log(msg), assertStatus(code), assertJsonPath(path, expected), extractJsonPath(path, envKey), jsonPath(path).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional request ID. Defaults to the currently active request." },
+                    "pre_script": { "type": "string", "description": "Rhai script executed before sending the request (e.g. signing, nonce, timestamp)." },
+                    "post_script": { "type": "string", "description": "Rhai script executed after response arrives (e.g. assertStatus(200), extractJsonPath)." }
+                }
+            }
+        },
+        {
+            "name": "set_request_docs",
+            "description": "Write or update Markdown API documentation for a request and immediately refresh WePost UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional request ID. Defaults to the currently active request." },
+                    "docs": { "type": "string", "description": "Markdown documentation content." }
+                },
+                "required": ["docs"]
+            }
+        },
+        {
+            "name": "upsert_request",
+            "description": "Create a new API request (or update an existing one by `id`) directly from API docs, specs, or natural language, and open it live in WePost.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Existing request ID to update; omit to create a new request." },
+                    "name": { "type": "string", "description": "Display name of the request." },
+                    "method": { "type": "string", "description": "HTTP/protocol method: GET, POST, PUT, DELETE, PATCH, GQL, GRPC, WS, SSE, or PLUGIN." },
+                    "url": { "type": "string", "description": "Request URL (supports {{envVar}} templates)." },
+                    "collection_name": { "type": "string", "description": "Target collection name (auto-created if it doesn't exist)." },
+                    "parent_id": { "type": "string", "description": "Optional parent collection/folder ID." },
+                    "headers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string" },
+                                "value": { "type": "string" },
+                                "enabled": { "type": "boolean" },
+                                "description": { "type": "string" }
+                            },
+                            "required": ["key", "value"]
+                        }
+                    },
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string" },
+                                "value": { "type": "string" },
+                                "enabled": { "type": "boolean" },
+                                "description": { "type": "string" }
+                            },
+                            "required": ["key", "value"]
+                        }
+                    },
+                    "body": { "type": "string" },
+                    "body_type": { "type": "string", "description": "none, json, xml, text, form-data, or urlencoded." },
+                    "form_params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string" },
+                                "value": { "type": "string" },
+                                "enabled": { "type": "boolean" },
+                                "description": { "type": "string" }
+                            },
+                            "required": ["key", "value"]
+                        }
+                    },
+                    "plugin_protocol": { "type": "string" },
+                    "plugin_payload": { "type": "object" },
+                    "pre_script": { "type": "string" },
+                    "post_script": { "type": "string" },
+                    "docs": { "type": "string" },
+                    "response_notes": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "open_in_tab": { "type": "boolean", "description": "Immediately open & focus this request in WePost UI (default true)." }
+                },
+                "required": ["name", "url"]
+            }
+        },
+        {
+            "name": "manage_env_vars",
+            "description": "List environments (sensitive values redacted) or set/delete environment variables in the active or named environment, live-synced to WePost UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_name": { "type": "string", "description": "Optional environment name; defaults to active environment." },
+                    "set_vars": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Variables to create or update."
+                    },
+                    "delete_keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Variable keys to remove."
+                    }
+                }
+            }
+        },
+        {
+            "name": "save_watermark_plugin",
+            "description": "Create or update a custom SVG watermark style plugin in WePost and optionally apply it live right away. Must be valid <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"...\" height=\"...\" viewBox=\"...\">...</svg> with no <script>, event handlers, <foreignObject>, or external URLs. Supported template placeholders: {{text}}, {{subtitle}}, {{env}}, {{date}}, {{time}}, {{workspace}}, {{version}}, {{angle}}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name of the watermark style plugin." },
+                    "description": { "type": "string", "description": "Short description of the visual style." },
+                    "svg_template": { "type": "string", "description": "Complete safe SVG tile markup." },
+                    "apply": { "type": "boolean", "description": "Immediately activate and apply this watermark on the live WePost canvas (default true)." },
+                    "text": { "type": "string", "description": "Optional main watermark text to set alongside applying." },
+                    "subtitle": { "type": "string", "description": "Optional subtitle text to set alongside applying." }
+                },
+                "required": ["name", "svg_template"]
+            }
+        }
+    ])
+}
+
+fn parse_kv_array(val: Option<&Value>) -> Vec<KVItem> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let key = item.get("key")?.as_str()?.trim();
+            if key.is_empty() {
+                return None;
+            }
+            Some(KVItem {
+                id: new_id(),
+                key: key.to_string(),
+                value: item
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                enabled: item
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                description: item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
     let Ok(req) = serde_json::from_str::<Value>(body) else {
-        return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
+        return JsonRpcOutcome::Response(
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+        );
     };
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
     match method {
-        "initialize" => json!({
+        "notifications/initialized" => JsonRpcOutcome::Accepted,
+        "ping" => JsonRpcOutcome::Response(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "initialize" => JsonRpcOutcome::Response(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
@@ -162,146 +998,1027 @@ async fn handle_jsonrpc(body: &str) -> Value {
                 "serverInfo": { "name": "WePost", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": { "tools": {} }
             }
-        }),
-        "tools/list" => json!({
+        })),
+        "tools/list" => JsonRpcOutcome::Response(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": [
-                    {
-                        "name": "list_requests",
-                        "description": "List saved API requests in the active WePost workspace (optional `query` filter).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": { "query": { "type": "string" } }
-                        }
-                    },
-                    {
-                        "name": "get_request",
-                        "description": "Get full details of a WePost request by `id`.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": { "id": { "type": "string" } },
-                            "required": ["id"]
-                        }
-                    },
-                    {
-                        "name": "execute_request",
-                        "description": "Execute a saved WePost HTTP or JRPC request by `id` using the active environment.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": { "id": { "type": "string" } },
-                            "required": ["id"]
-                        }
-                    }
-                ]
+                "tools": mcp_tools_schema()
             }
-        }),
+        })),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(Value::Null);
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let data = load_app_data();
-            let ws = data
-                .workspaces
-                .iter()
-                .find(|w| w.id == data.active_workspace_id)
-                .or_else(|| data.workspaces.first());
+            let mut data = load_app_data();
+            let ws_idx = find_active_ws_idx(&data, bridge);
 
-            let text_out = match (tool, ws) {
-                ("list_requests", Some(ws)) => {
-                    let q = args
-                        .get("query")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let list: Vec<Value> = ws
-                        .nodes
-                        .iter()
-                        .filter(|n| {
-                            n.is_request()
-                                && (q.is_empty()
-                                    || n.name.to_lowercase().contains(&q)
-                                    || n.url_str().to_lowercase().contains(&q))
-                        })
-                        .take(100)
-                        .map(|n| {
-                            json!({
-                                "id": n.id,
-                                "name": n.name,
-                                "method": n.method_str(),
-                                "url": n.url_str()
-                            })
-                        })
-                        .collect();
-                    serde_json::to_string_pretty(&list).unwrap_or_default()
-                }
-                ("get_request", Some(ws)) => {
-                    let rid = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    match ws.nodes.iter().find(|n| n.id == rid) {
-                        Some(n) => serde_json::to_string_pretty(n).unwrap_or_default(),
-                        None => format!("Request `{rid}` not found"),
-                    }
-                }
-                ("execute_request", Some(ws)) => {
-                    let rid = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let env = ws
-                        .envs
-                        .iter()
-                        .find(|e| e.id == ws.active_env_id)
-                        .or_else(|| ws.envs.first())
-                        .cloned();
-                    match ws.nodes.iter().find(|n| n.id == rid).cloned() {
-                        Some(node) => {
-                            let res = if node.method_str().eq_ignore_ascii_case("PLUGIN") {
-                                let vars = env.map(|e| e.vars).unwrap_or_default();
-                                execute_plugin_node(
-                                    node,
-                                    ws.nodes.clone(),
-                                    vars,
-                                    data.proxy_mode.clone(),
-                                    data.proxy_config.clone(),
-                                )
-                                .await
-                            } else {
-                                execute_request(
-                                    node,
-                                    env,
-                                    data.proxy_mode.clone(),
-                                    data.proxy_config.clone(),
-                                    &data.cookies,
-                                )
-                                .await
-                            };
-                            match res {
-                                Ok(r) => serde_json::to_string_pretty(&json!({
-                                    "status": r.status,
-                                    "statusText": r.status_text,
-                                    "durationMs": r.duration_ms,
-                                    "body": r.formatted_body
-                                }))
-                                .unwrap_or_default(),
-                                Err(e) => format!("Execution error: {e}"),
-                            }
-                        }
-                        None => format!("Request `{rid}` not found"),
-                    }
-                }
-                _ => "Unknown tool or empty workspace".to_string(),
+            let (text_out, is_error) = execute_mcp_tool(tool, &args, &mut data, ws_idx, bridge).await;
+
+            let result_obj = if is_error {
+                json!({
+                    "content": [{ "type": "text", "text": text_out }],
+                    "isError": true
+                })
+            } else {
+                json!({
+                    "content": [{ "type": "text", "text": text_out }]
+                })
             };
 
-            json!({
+            JsonRpcOutcome::Response(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "content": [{ "type": "text", "text": text_out }]
-                }
-            })
+                "result": result_obj
+            }))
         }
-        _ => json!({
+        _ => JsonRpcOutcome::Response(json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
+        })),
+    }
+}
+
+async fn execute_mcp_tool(
+    tool: &str,
+    args: &Value,
+    data: &mut AppData,
+    ws_idx: Option<usize>,
+    bridge: &Arc<McpBridge>,
+) -> (String, bool) {
+    match tool {
+        "get_active_context" => {
+            let Some(idx) = ws_idx else {
+                return ("No active workspace found".to_string(), true);
+            };
+            let ws = &data.workspaces[idx];
+            let active_env = ws
+                .envs
+                .iter()
+                .find(|e| e.id == ws.active_env_id)
+                .or_else(|| ws.envs.first());
+            let active_rid = resolve_target_req_id(&json!({}), bridge, ws);
+            let active_req_summary = active_rid.as_deref().and_then(|rid| {
+                ws.nodes.iter().find(|n| n.id == rid).map(|n| {
+                    json!({
+                        "id": n.id,
+                        "name": n.name,
+                        "folderPath": node_folder_path(ws, &n.id),
+                        "method": n.method_str(),
+                        "url": n.url_str(),
+                        "bodyType": n.body_type_str(),
+                        "pluginProtocol": n.plugin_protocol,
+                        "hasPreScript": n.pre_script.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                        "hasPostScript": n.post_script.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                        "hasDocs": n.docs.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                        "fieldNotesCount": n.response_notes.len(),
+                        "hasCachedResponse": bridge.get_response(Some(&n.id)).is_some()
+                    })
+                })
+            });
+            let out = json!({
+                "workspace": {
+                    "id": ws.id,
+                    "name": ws.name,
+                    "requestCount": ws.nodes.iter().filter(|n| n.is_request()).count(),
+                    "sharedFieldNotesCount": ws.shared_field_notes.len()
+                },
+                "activeEnvironment": active_env.map(|e| json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "vars": redact_env_vars(&e.vars)
+                })),
+                "activeRequest": active_req_summary,
+                "openTabsCount": data.open_tabs.len(),
+                "hasAnyCachedResponse": bridge.get_response(None).is_some()
+            });
+            (serde_json::to_string_pretty(&out).unwrap_or_default(), false)
+        }
+
+        "get_workspace_overview" => {
+            let Some(idx) = ws_idx else {
+                return ("No active workspace found".to_string(), true);
+            };
+            let ws = &data.workspaces[idx];
+            let collections: Vec<Value> = ws
+                .nodes
+                .iter()
+                .filter(|n| !n.is_request() && n.parent_id.is_none())
+                .map(|c| {
+                    let direct_children = ws
+                        .nodes
+                        .iter()
+                        .filter(|x| x.parent_id.as_deref() == Some(c.id.as_str()))
+                        .count();
+                    json!({
+                        "id": c.id,
+                        "name": c.name,
+                        "type": c.node_type,
+                        "directChildren": direct_children
+                    })
+                })
+                .collect();
+            let envs: Vec<Value> = ws
+                .envs
+                .iter()
+                .map(|e| {
+                    json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "active": e.id == ws.active_env_id,
+                        "varKeys": e.vars.keys().collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let out = json!({
+                "workspaceName": ws.name,
+                "totalRequests": ws.nodes.iter().filter(|n| n.is_request()).count(),
+                "collections": collections,
+                "environments": envs,
+                "watermark": {
+                    "mode": data.watermark_mode,
+                    "text": data.watermark_text,
+                    "subtitle": data.watermark_subtitle,
+                    "style": data.watermark_style,
+                    "savedPluginsCount": data.watermark_plugins.len()
+                }
+            });
+            (serde_json::to_string_pretty(&out).unwrap_or_default(), false)
+        }
+
+        "list_requests" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let ws = &data.workspaces[idx];
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let col_filter = args
+                .get("collection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 300))
+                .unwrap_or(100);
+            let list: Vec<Value> = ws
+                .nodes
+                .iter()
+                .filter(|n| n.is_request() && n.is_draft != Some(true))
+                .filter_map(|n| {
+                    let fpath = node_folder_path(ws, &n.id);
+                    if !col_filter.is_empty() && !fpath.to_lowercase().contains(&col_filter) {
+                        return None;
+                    }
+                    if !q.is_empty()
+                        && !n.name.to_lowercase().contains(&q)
+                        && !n.url_str().to_lowercase().contains(&q)
+                        && !fpath.to_lowercase().contains(&q)
+                    {
+                        return None;
+                    }
+                    Some(json!({
+                        "id": n.id,
+                        "name": n.name,
+                        "folderPath": fpath,
+                        "method": n.method_str(),
+                        "url": n.url_str(),
+                        "fieldNotesCount": n.response_notes.len(),
+                        "hasScripts": n.pre_script.as_deref().is_some_and(|s| !s.trim().is_empty())
+                            || n.post_script.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    }))
+                })
+                .take(limit)
+                .collect();
+            (serde_json::to_string_pretty(&list).unwrap_or_default(), false)
+        }
+
+        "get_request" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let ws = &data.workspaces[idx];
+            let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
+                return ("No request specified and workspace has no requests".to_string(), true);
+            };
+            match ws.nodes.iter().find(|n| n.id == rid) {
+                Some(n) => {
+                    let redacted = redact_request_for_mcp(n);
+                    (
+                        serde_json::to_string_pretty(&redacted).unwrap_or_default(),
+                        false,
+                    )
+                }
+                None => (format!("Request `{rid}` not found"), true),
+            }
+        }
+
+        "execute_request" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let ws = &data.workspaces[idx];
+            let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
+                return ("No request specified and no active request found".to_string(), true);
+            };
+            let env = ws
+                .envs
+                .iter()
+                .find(|e| e.id == ws.active_env_id)
+                .or_else(|| ws.envs.first())
+                .cloned();
+            match ws.nodes.iter().find(|n| n.id == rid).cloned() {
+                Some(node) if node.is_request() => {
+                    let req_name = node.name.clone();
+                    let req_method = node.method_str().to_string();
+                    let req_url = node.url_str().to_string();
+                    let res = if node.method_str().eq_ignore_ascii_case("PLUGIN") {
+                        let vars = env.map(|e| e.vars).unwrap_or_default();
+                        execute_plugin_node(
+                            node,
+                            ws.nodes.clone(),
+                            vars,
+                            data.proxy_mode.clone(),
+                            data.proxy_config.clone(),
+                        )
+                        .await
+                    } else {
+                        execute_request(
+                            node,
+                            env,
+                            data.proxy_mode.clone(),
+                            data.proxy_config.clone(),
+                            &data.cookies,
+                        )
+                        .await
+                    };
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    match res {
+                        Ok(r) => {
+                            let snap = CachedResponseSnapshot {
+                                req_id: rid.clone(),
+                                req_name,
+                                method: req_method,
+                                url: r.final_url.clone(),
+                                status: r.status,
+                                status_text: r.status_text.clone(),
+                                duration_ms: r.duration_ms as u128,
+                                size_bytes: r.size_bytes,
+                                headers: r.headers.clone(),
+                                body: r.formatted_body.clone(),
+                                truncated: false,
+                                timestamp_ms: ts,
+                                error: None,
+                                assertions: Vec::new(),
+                                script_logs: Vec::new(),
+                            };
+                            bridge.record_response(snap.clone());
+                            bridge.push_mutation(McpUiMutation::SyncExecutedResponse {
+                                snapshot: snap,
+                            });
+                            (
+                                serde_json::to_string_pretty(&json!({
+                                    "reqId": rid,
+                                    "status": r.status,
+                                    "statusText": r.status_text,
+                                    "durationMs": r.duration_ms,
+                                    "sizeBytes": r.size_bytes,
+                                    "headers": redact_response_headers(&r.headers),
+                                    "body": r.formatted_body
+                                }))
+                                .unwrap_or_default(),
+                                false,
+                            )
+                        }
+                        Err(e) => {
+                            let snap = CachedResponseSnapshot {
+                                req_id: rid.clone(),
+                                req_name,
+                                method: req_method,
+                                url: req_url,
+                                status: 0,
+                                status_text: "Error".to_string(),
+                                duration_ms: 0,
+                                size_bytes: 0,
+                                headers: Vec::new(),
+                                body: String::new(),
+                                truncated: false,
+                                timestamp_ms: ts,
+                                error: Some(e.clone()),
+                                assertions: Vec::new(),
+                                script_logs: Vec::new(),
+                            };
+                            bridge.record_response(snap);
+                            (format!("Execution error: {e}"), true)
+                        }
+                    }
+                }
+                Some(_) => (format!("Node `{rid}` is not an executable request"), true),
+                None => (format!("Request `{rid}` not found"), true),
+            }
+        }
+
+        "get_last_response" => {
+            let requested_id = args
+                .get("id")
+                .or_else(|| args.get("req_id"))
+                .and_then(|v| v.as_str());
+            match bridge.get_response(requested_id) {
+                Some(mut snap) => {
+                    snap.headers = redact_response_headers(&snap.headers);
+                    (serde_json::to_string_pretty(&snap).unwrap_or_default(), false)
+                }
+                None => (
+                    "No cached response yet in this session. Ask the user to send the request or call `execute_request` first."
+                        .to_string(),
+                    true,
+                ),
+            }
+        }
+
+        "update_field_notes" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let Some(notes_obj) = args.get("notes").and_then(|v| v.as_object()) else {
+                return ("Missing required object parameter `notes`".to_string(), true);
+            };
+            let share_workspace = args
+                .get("share_workspace")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let replace = args
+                .get("replace")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut notes = HashMap::new();
+            for (k, v) in notes_obj {
+                let key = k.trim();
+                if !key.is_empty()
+                    && let Some(val) = v.as_str()
+                {
+                    notes.insert(key.to_string(), val.trim().to_string());
+                }
+            }
+            if notes.is_empty() {
+                return ("`notes` map contains no valid string entries".to_string(), true);
+            }
+            let ws = &mut data.workspaces[idx];
+            let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
+                return ("No target request found".to_string(), true);
+            };
+            let Some(node) = ws.nodes.iter_mut().find(|n| n.id == rid && n.is_request()) else {
+                return (format!("Request `{rid}` not found"), true);
+            };
+            if replace {
+                node.response_notes.clear();
+            }
+            for (k, v) in &notes {
+                if v.is_empty() {
+                    node.response_notes.remove(k);
+                } else {
+                    node.response_notes.insert(k.clone(), v.clone());
+                }
+            }
+            let req_name = node.name.clone();
+            let total_notes = node.response_notes.len();
+            if share_workspace {
+                for (k, v) in &notes {
+                    if !v.is_empty() {
+                        ws.shared_field_notes.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Err(e) = save_app_data(data) {
+                return (format!("Failed to persist data: {e}"), true);
+            }
+            bridge.push_mutation(McpUiMutation::UpdateFieldNotes {
+                req_id: rid.clone(),
+                notes: notes.clone(),
+                share_workspace,
+                replace,
+            });
+            (
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "reqId": rid,
+                    "reqName": req_name,
+                    "updatedCount": notes.len(),
+                    "totalNotesOnRequest": total_notes,
+                    "sharedToWorkspace": share_workspace
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+
+        "set_request_scripts" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let pre_script = args
+                .get("pre_script")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let post_script = args
+                .get("post_script")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if pre_script.is_none() && post_script.is_none() {
+                return (
+                    "Provide at least one of `pre_script` or `post_script`".to_string(),
+                    true,
+                );
+            }
+            let ws = &mut data.workspaces[idx];
+            let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
+                return ("No target request found".to_string(), true);
+            };
+            let Some(node) = ws.nodes.iter_mut().find(|n| n.id == rid && n.is_request()) else {
+                return (format!("Request `{rid}` not found"), true);
+            };
+            if let Some(ref pre) = pre_script {
+                node.pre_script = if pre.trim().is_empty() {
+                    None
+                } else {
+                    Some(pre.clone())
+                };
+            }
+            if let Some(ref post) = post_script {
+                node.post_script = if post.trim().is_empty() {
+                    None
+                } else {
+                    Some(post.clone())
+                };
+            }
+            let req_name = node.name.clone();
+            if let Err(e) = save_app_data(data) {
+                return (format!("Failed to persist data: {e}"), true);
+            }
+            bridge.push_mutation(McpUiMutation::SetRequestScripts {
+                req_id: rid.clone(),
+                pre_script,
+                post_script,
+            });
+            (
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "reqId": rid,
+                    "reqName": req_name,
+                    "message": "Scripts updated and live-synced to WePost UI"
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+
+        "set_request_docs" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let Some(docs) = args.get("docs").and_then(|v| v.as_str()) else {
+                return ("Missing required string parameter `docs`".to_string(), true);
+            };
+            let ws = &mut data.workspaces[idx];
+            let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
+                return ("No target request found".to_string(), true);
+            };
+            let Some(node) = ws.nodes.iter_mut().find(|n| n.id == rid && n.is_request()) else {
+                return (format!("Request `{rid}` not found"), true);
+            };
+            node.docs = if docs.trim().is_empty() {
+                None
+            } else {
+                Some(docs.to_string())
+            };
+            let req_name = node.name.clone();
+            if let Err(e) = save_app_data(data) {
+                return (format!("Failed to persist data: {e}"), true);
+            }
+            bridge.push_mutation(McpUiMutation::SetRequestDocs {
+                req_id: rid.clone(),
+                docs: docs.to_string(),
+            });
+            (
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "reqId": rid,
+                    "reqName": req_name
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+
+        "upsert_request" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                return ("Missing required parameter `name`".to_string(), true);
+            }
+            let open_in_tab = args
+                .get("open_in_tab")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let existing_id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let ws = &mut data.workspaces[idx];
+            let mut new_collection: Option<TreeNode> = None;
+
+            let parent_id = if let Some(pid) = args
+                .get("parent_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(pid.to_string())
+            } else if let Some(col_name) = args
+                .get("collection_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(found) = ws
+                    .nodes
+                    .iter()
+                    .find(|n| !n.is_request() && n.name.eq_ignore_ascii_case(col_name))
+                {
+                    Some(found.id.clone())
+                } else {
+                    let cid = new_id();
+                    let col = TreeNode::new_collection(cid.clone(), col_name);
+                    ws.nodes.push(col.clone());
+                    new_collection = Some(col);
+                    Some(cid)
+                }
+            } else {
+                ws.nodes
+                    .iter()
+                    .find(|n| !n.is_request() && n.parent_id.is_none())
+                    .map(|n| n.id.clone())
+            };
+
+            let mut node = if let Some(eid) = existing_id
+                && let Some(ex) = ws.nodes.iter().find(|n| n.id == eid && n.is_request()).cloned()
+            {
+                ex
+            } else {
+                TreeNode::new_request(new_id(), name, parent_id.clone())
+            };
+
+            let is_update = existing_id.is_some_and(|eid| ws.nodes.iter().any(|n| n.id == eid));
+            node.name = name.to_string();
+            if !url.is_empty() {
+                node.url = Some(url.to_string());
+            }
+            if let Some(m) = args.get("method").and_then(|v| v.as_str()) {
+                node.method = Some(m.trim().to_uppercase());
+            }
+            if !is_update {
+                node.parent_id = parent_id;
+            }
+            if args.get("headers").is_some() {
+                node.headers = parse_kv_array(args.get("headers"));
+            }
+            if args.get("params").is_some() {
+                node.params = parse_kv_array(args.get("params"));
+            }
+            if args.get("form_params").is_some() {
+                node.form_params = parse_kv_array(args.get("form_params"));
+            }
+            if let Some(b) = args.get("body").and_then(|v| v.as_str()) {
+                node.body = Some(b.to_string());
+                if args.get("body_type").is_none() && !b.trim().is_empty() {
+                    node.body_type = Some("json".to_string());
+                }
+            }
+            if let Some(bt) = args.get("body_type").and_then(|v| v.as_str()) {
+                node.body_type = Some(bt.to_string());
+            }
+            if let Some(pp) = args.get("plugin_protocol").and_then(|v| v.as_str()) {
+                node.plugin_protocol = Some(pp.to_string());
+            }
+            if let Some(pl) = args.get("plugin_payload").and_then(|v| v.as_object()) {
+                let mut map = HashMap::new();
+                for (k, v) in pl {
+                    map.insert(k.clone(), v.clone());
+                }
+                node.plugin_payload = Some(map);
+            }
+            if let Some(pre) = args.get("pre_script").and_then(|v| v.as_str()) {
+                node.pre_script = Some(pre.to_string());
+            }
+            if let Some(post) = args.get("post_script").and_then(|v| v.as_str()) {
+                node.post_script = Some(post.to_string());
+            }
+            if let Some(docs) = args.get("docs").and_then(|v| v.as_str()) {
+                node.docs = Some(docs.to_string());
+            }
+            if let Some(rn) = args.get("response_notes").and_then(|v| v.as_object()) {
+                for (k, v) in rn {
+                    if let Some(s) = v.as_str() {
+                        node.response_notes.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+
+            if let Some(pos) = ws.nodes.iter().position(|n| n.id == node.id) {
+                ws.nodes[pos] = node.clone();
+            } else {
+                ws.nodes.push(node.clone());
+            }
+            if let Err(e) = save_app_data(data) {
+                return (format!("Failed to persist data: {e}"), true);
+            }
+            let out_id = node.id.clone();
+            let out_name = node.name.clone();
+            bridge.push_mutation(McpUiMutation::UpsertRequest {
+                node,
+                new_collection,
+                open_in_tab,
+            });
+            (
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": if is_update { "updated" } else { "created" },
+                    "id": out_id,
+                    "name": out_name,
+                    "openedInTab": open_in_tab
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+
+        "manage_env_vars" => {
+            let Some(idx) = ws_idx else {
+                return ("Empty workspace".to_string(), true);
+            };
+            let env_name = args
+                .get("env_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut set_vars = HashMap::new();
+            if let Some(obj) = args.get("set_vars").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    let key = k.trim();
+                    if !key.is_empty()
+                        && let Some(val) = v.as_str()
+                    {
+                        set_vars.insert(key.to_string(), val.to_string());
+                    }
+                }
+            }
+            let delete_keys: Vec<String> = args
+                .get("delete_keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let ws = &mut data.workspaces[idx];
+            let target_env_idx = if let Some(ref ename) = env_name {
+                ws.envs
+                    .iter()
+                    .position(|e| e.name.eq_ignore_ascii_case(ename))
+            } else {
+                ws.envs
+                    .iter()
+                    .position(|e| e.id == ws.active_env_id)
+                    .or_else(|| (!ws.envs.is_empty()).then_some(0))
+            };
+            let Some(eidx) = target_env_idx else {
+                return ("Target environment not found".to_string(), true);
+            };
+            let mutated = !set_vars.is_empty() || !delete_keys.is_empty();
+            if mutated {
+                let env = &mut ws.envs[eidx];
+                for (k, v) in &set_vars {
+                    env.vars.insert(k.clone(), v.clone());
+                }
+                for k in &delete_keys {
+                    env.vars.remove(k);
+                }
+                if let Err(e) = save_app_data(data) {
+                    return (format!("Failed to persist data: {e}"), true);
+                }
+                bridge.push_mutation(McpUiMutation::SetEnvVars {
+                    env_name: Some(data.workspaces[idx].envs[eidx].name.clone()),
+                    set_vars,
+                    delete_keys,
+                });
+            }
+            let env = &data.workspaces[idx].envs[eidx];
+            (
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "environment": env.name,
+                    "vars": redact_env_vars(&env.vars)
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+
+        "save_watermark_plugin" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let svg_raw = args
+                .get("svg_template")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if name.is_empty() {
+                return ("Missing required parameter `name`".to_string(), true);
+            }
+            let safe_svg = match sanitize_custom_watermark_svg(svg_raw) {
+                Ok(s) => s,
+                Err(e) => return (format!("Invalid SVG watermark template: {e}"), true),
+            };
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("AI-generated SVG watermark plugin")
+                .to_string();
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
+            let text = args.get("text").and_then(|v| v.as_str()).map(str::to_string);
+            let subtitle = args
+                .get("subtitle")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            let plugin = if let Some(existing) = data
+                .watermark_plugins
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+            {
+                existing.description = description;
+                existing.svg_template = safe_svg.clone();
+                existing.clone()
+            } else {
+                let p = WatermarkPluginPreset {
+                    id: new_id(),
+                    name: name.to_string(),
+                    description,
+                    svg_template: safe_svg.clone(),
+                };
+                data.watermark_plugins.push(p.clone());
+                p
+            };
+
+            if apply {
+                data.watermark_mode = "custom_svg".to_string();
+                data.watermark_custom_svg = safe_svg;
+                data.watermark_active_plugin_id = Some(plugin.id.clone());
+                if let Some(ref t) = text {
+                    data.watermark_text = t.clone();
+                }
+                if let Some(ref st) = subtitle {
+                    data.watermark_subtitle = st.clone();
+                }
+            }
+            if let Err(e) = save_app_data(data) {
+                return (format!("Failed to persist data: {e}"), true);
+            }
+            bridge.push_mutation(McpUiMutation::SaveWatermarkPlugin {
+                plugin: plugin.clone(),
+                apply,
+                text,
+                subtitle,
+            });
+            (
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "pluginId": plugin.id,
+                    "name": plugin.name,
+                    "appliedLive": apply
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+
+        _ => (format!("Unknown MCP tool `{tool}`"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AuthConfig, EnvConfig};
+
+    #[test]
+    fn strict_loopback_origin_and_host_validation() {
+        assert!(is_loopback_origin("http://localhost"));
+        assert!(is_loopback_origin("http://localhost:3000"));
+        assert!(is_loopback_origin("https://127.0.0.1:4524"));
+        assert!(is_loopback_origin("http://[::1]:8080"));
+        assert!(is_loopback_authority("localhost:4524"));
+        assert!(is_loopback_authority("127.0.0.1"));
+        assert!(is_loopback_authority("[::1]:4524"));
+
+        assert!(!is_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_loopback_origin("http://127.0.0.1.evil.com:4524"));
+        assert!(!is_loopback_origin("http://localhost@evil.com"));
+        assert!(!is_loopback_origin("http://localhost:99999"));
+        assert!(!is_loopback_origin("http://localhost/path"));
+        assert!(!is_loopback_authority("evil.com:4524"));
+        assert!(!is_loopback_authority("localhost.attacker.tld"));
+    }
+
+    #[test]
+    fn constant_time_eq_and_chunked_decoding() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(chunked, 1024).unwrap().unwrap();
+        assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn get_request_redacts_sensitive_auth_and_headers() {
+        let node = TreeNode {
+            id: "r1".into(),
+            name: "Auth Req".into(),
+            node_type: "request".into(),
+            parent_id: None,
+            method: Some("GET".into()),
+            url: Some("https://api.example.com".into()),
+            headers: vec![
+                KVItem {
+                    id: "h1".into(),
+                    key: "Authorization".into(),
+                    value: "Bearer top-secret".into(),
+                    enabled: true,
+                    description: None,
+                },
+                KVItem {
+                    id: "h2".into(),
+                    key: "X-Api-Key".into(),
+                    value: "key-123".into(),
+                    enabled: true,
+                    description: None,
+                },
+                KVItem {
+                    id: "h3".into(),
+                    key: "Accept".into(),
+                    value: "application/json".into(),
+                    enabled: true,
+                    description: None,
+                },
+            ],
+            params: vec![],
+            body: None,
+            body_type: None,
+            form_params: vec![],
+            auth: Some(AuthConfig {
+                auth_type: "bearer".into(),
+                token: Some("tok-secret".into()),
+                password: Some("pw-secret".into()),
+                api_key_value: Some("api-secret".into()),
+                oauth2_client_secret: Some("oauth-secret".into()),
+                ..Default::default()
+            }),
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        };
+
+        let safe = redact_request_for_mcp(&node);
+        let auth = safe.auth.unwrap();
+        assert_eq!(auth.token.as_deref(), Some("[REDACTED]"));
+        assert_eq!(auth.password.as_deref(), Some("[REDACTED]"));
+        assert_eq!(auth.api_key_value.as_deref(), Some("[REDACTED]"));
+        assert_eq!(auth.oauth2_client_secret.as_deref(), Some("[REDACTED]"));
+        assert_eq!(safe.headers[0].value, "[REDACTED]");
+        assert_eq!(safe.headers[1].value, "[REDACTED]");
+        assert_eq!(safe.headers[2].value, "application/json");
+    }
+
+    #[tokio::test]
+    async fn handles_notifications_initialized_and_ping() {
+        let bridge = Arc::new(McpBridge::new());
+        let notif = handle_jsonrpc(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &bridge,
+        )
+        .await;
+        assert!(matches!(notif, JsonRpcOutcome::Accepted));
+
+        let ping = handle_jsonrpc(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#, &bridge).await;
+        match ping {
+            JsonRpcOutcome::Response(v) => {
+                assert_eq!(v["id"], json!(7));
+                assert_eq!(v["result"], json!({}));
+            }
+            JsonRpcOutcome::Accepted => panic!("expected ping response"),
+        }
+
+        let tools_res =
+            handle_jsonrpc(r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#, &bridge).await;
+        match tools_res {
+            JsonRpcOutcome::Response(v) => {
+                let tools = v["result"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 12);
+                let names: Vec<&str> = tools
+                    .iter()
+                    .filter_map(|t| t["name"].as_str())
+                    .collect();
+                assert!(names.contains(&"get_active_context"));
+                assert!(names.contains(&"get_last_response"));
+                assert!(names.contains(&"update_field_notes"));
+                assert!(names.contains(&"set_request_scripts"));
+                assert!(names.contains(&"upsert_request"));
+                assert!(names.contains(&"save_watermark_plugin"));
+            }
+            JsonRpcOutcome::Accepted => panic!("expected tools/list response"),
+        }
+    }
+
+    #[test]
+    fn bridge_caches_responses_and_queues_mutations() {
+        let bridge = McpBridge::new();
+        bridge.set_active_context("ws1".into(), Some("r1".into()));
+        assert_eq!(bridge.active_ws_id().as_deref(), Some("ws1"));
+        assert_eq!(bridge.active_req_id().as_deref(), Some("r1"));
+
+        bridge.record_response(CachedResponseSnapshot {
+            req_id: "r1".into(),
+            req_name: "Order Detail".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/orders/1".into(),
+            status: 200,
+            status_text: "OK".into(),
+            duration_ms: 42,
+            size_bytes: 18,
+            headers: vec![("Set-Cookie".into(), "sid=abc".into())],
+            body: r#"{"orderNo":"123"}"#.into(),
+            truncated: false,
+            timestamp_ms: 1000,
+            error: None,
+            assertions: vec![],
+            script_logs: vec![],
+        });
+
+        let cached = bridge.get_response(None).unwrap();
+        assert_eq!(cached.status, 200);
+        assert_eq!(cached.req_id, "r1");
+        let redacted_hdrs = redact_response_headers(&cached.headers);
+        assert_eq!(redacted_hdrs[0].1, "[REDACTED]");
+
+        assert!(sanitize_custom_watermark_svg("<svg><script>alert(1)</script></svg>").is_err());
+        assert!(sanitize_custom_watermark_svg(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><text>{{text}}</text></svg>"#
+        )
+        .is_ok());
+
+        let mut env_vars = HashMap::new();
+        env_vars.insert("baseUrl".into(), "https://api.example.com".into());
+        env_vars.insert("api_secret".into(), "top-secret".into());
+        let env = EnvConfig {
+            id: "e1".into(),
+            name: "Dev".into(),
+            vars: env_vars,
+        };
+        let safe_env = redact_env_vars(&env.vars);
+        assert_eq!(safe_env["baseUrl"], "https://api.example.com");
+        assert_eq!(safe_env["api_secret"], "[REDACTED]");
     }
 }

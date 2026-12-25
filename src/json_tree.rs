@@ -1,5 +1,8 @@
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fmt::Write as _;
+
+const MAX_STRING_PREVIEW_CHARS: usize = 180;
 
 #[derive(Clone, Debug)]
 pub struct JsonTreeRow {
@@ -23,13 +26,153 @@ pub enum JsonNodeKind {
     Null,
 }
 
+fn needs_bracket_key(key: &str) -> bool {
+    key.is_empty()
+        || key
+            .chars()
+            .any(|c| matches!(c, '.' | '[' | ']' | '"' | '\'' | '\\') || c.is_whitespace())
+}
+
+fn format_object_child_path(parent: &str, key: &str) -> String {
+    if needs_bracket_key(key) {
+        let mut escaped = String::with_capacity(key.len());
+        for ch in key.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                c if c.is_control() => {
+                    let _ = write!(escaped, "\\u{:04x}", c as u32);
+                }
+                c => escaped.push(c),
+            }
+        }
+        format!("{parent}[\"{escaped}\"]")
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn format_string_preview(s: &str) -> String {
+    let mut preview = String::with_capacity(s.len().min(MAX_STRING_PREVIEW_CHARS * 2) + 2);
+    preview.push('"');
+    let mut taken = 0usize;
+    let mut truncated = false;
+    for ch in s.chars() {
+        if taken >= MAX_STRING_PREVIEW_CHARS {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\n' => preview.push_str("\\n"),
+            '\r' => preview.push_str("\\r"),
+            '\t' => preview.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(preview, "\\u{:04x}", c as u32);
+            }
+            c => preview.push(c),
+        }
+        taken += 1;
+    }
+    if truncated {
+        // Count Unicode scalar values without decoding every codepoint on multi-MB strings.
+        let total_chars = s.bytes().filter(|b| (b & 0xC0) != 0x80).count();
+        let _ = write!(preview, "… ({total_chars} chars)");
+    }
+    preview.push('"');
+    preview
+}
+
 /// Flatten a `serde_json::Value` into visible tree rows respecting `collapsed_paths`.
-pub fn flatten_json_tree(root: &Value, collapsed_paths: &HashSet<String>, max_rows: usize) -> Vec<JsonTreeRow> {
+pub fn flatten_json_tree(
+    root: &Value,
+    collapsed_paths: &HashSet<String>,
+    max_rows: usize,
+) -> Vec<JsonTreeRow> {
     let mut rows = Vec::new();
-    walk_value(root, "$".to_string(), None, 0, collapsed_paths, max_rows, &mut rows);
+    let mut total = 0usize;
+    walk_value(
+        root,
+        "$".to_string(),
+        None,
+        0,
+        collapsed_paths,
+        max_rows,
+        false,
+        &mut rows,
+        &mut total,
+    );
     rows
 }
 
+/// Flatten a `serde_json::Value` into visible tree rows (capped at `max_rows`) and also
+/// return the total number of visible rows in the uncollapsed tree so callers can display
+/// a truncation banner when `total > rows.len()`.
+#[allow(dead_code)]
+pub fn flatten_json_tree_with_total(
+    root: &Value,
+    collapsed_paths: &HashSet<String>,
+    max_rows: usize,
+) -> (Vec<JsonTreeRow>, usize) {
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    walk_value(
+        root,
+        "$".to_string(),
+        None,
+        0,
+        collapsed_paths,
+        max_rows,
+        true,
+        &mut rows,
+        &mut total,
+    );
+    (rows, total)
+}
+
+fn count_visible_nodes(val: &Value, path: Option<&str>, collapsed_paths: &HashSet<String>) -> usize {
+    match val {
+        Value::Object(map) => {
+            if let Some(p) = path
+                && collapsed_paths.contains(p)
+            {
+                return 1;
+            }
+            let mut n = 1;
+            for (k, v) in map {
+                if collapsed_paths.is_empty() {
+                    n += count_visible_nodes(v, None, collapsed_paths);
+                } else {
+                    let cp = format_object_child_path(path.unwrap_or("$"), k);
+                    n += count_visible_nodes(v, Some(&cp), collapsed_paths);
+                }
+            }
+            n
+        }
+        Value::Array(arr) => {
+            if let Some(p) = path
+                && collapsed_paths.contains(p)
+            {
+                return 1;
+            }
+            let mut n = 1;
+            for (idx, v) in arr.iter().enumerate() {
+                if collapsed_paths.is_empty() {
+                    n += count_visible_nodes(v, None, collapsed_paths);
+                } else {
+                    let cp = format!("{}[{idx}]", path.unwrap_or("$"));
+                    n += count_visible_nodes(v, Some(&cp), collapsed_paths);
+                }
+            }
+            n
+        }
+        _ => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_value(
     val: &Value,
     path: String,
@@ -37,11 +180,17 @@ fn walk_value(
     depth: usize,
     collapsed_paths: &HashSet<String>,
     max_rows: usize,
+    count_total: bool,
     out: &mut Vec<JsonTreeRow>,
+    total: &mut usize,
 ) {
     if out.len() >= max_rows {
+        if count_total {
+            *total += count_visible_nodes(val, Some(&path), collapsed_paths);
+        }
         return;
     }
+    *total += 1;
     match val {
         Value::Object(map) => {
             let collapsed = collapsed_paths.contains(&path);
@@ -57,8 +206,21 @@ fn walk_value(
             });
             if !collapsed {
                 for (k, v) in map {
-                    let child_path = format!("{path}.{k}");
-                    walk_value(v, child_path, Some(k.clone()), depth + 1, collapsed_paths, max_rows, out);
+                    if out.len() >= max_rows && !count_total {
+                        break;
+                    }
+                    let child_path = format_object_child_path(&path, k);
+                    walk_value(
+                        v,
+                        child_path,
+                        Some(k.clone()),
+                        depth + 1,
+                        collapsed_paths,
+                        max_rows,
+                        count_total,
+                        out,
+                        total,
+                    );
                 }
             }
         }
@@ -76,6 +238,9 @@ fn walk_value(
             });
             if !collapsed {
                 for (idx, v) in arr.iter().enumerate() {
+                    if out.len() >= max_rows && !count_total {
+                        break;
+                    }
                     let child_path = format!("{path}[{idx}]");
                     walk_value(
                         v,
@@ -84,7 +249,9 @@ fn walk_value(
                         depth + 1,
                         collapsed_paths,
                         max_rows,
+                        count_total,
                         out,
+                        total,
                     );
                 }
             }
@@ -94,7 +261,7 @@ fn walk_value(
                 path,
                 depth,
                 key,
-                value_preview: format!("\"{s}\""),
+                value_preview: format_string_preview(s),
                 raw_scalar: Some(s.clone()),
                 kind: JsonNodeKind::String,
                 is_expandable: false,
@@ -160,5 +327,63 @@ mod tests {
         collapsed.insert("$.data".to_string());
         let after = flatten_json_tree(&v, &collapsed, 100);
         assert!(!after.iter().any(|r| r.path == "$.data.token"));
+    }
+
+    #[test]
+    fn bracket_quotes_special_keys_to_prevent_path_collisions() {
+        let v = serde_json::json!({
+            "a.b": 1,
+            "a": { "b": 2 },
+            "arr[0]": 3,
+            "with space": 4
+        });
+        let collapsed = HashSet::new();
+        let rows = flatten_json_tree(&v, &collapsed, 100);
+        assert!(rows.iter().any(|r| r.path == r#"$["a.b"]"# && r.raw_scalar.as_deref() == Some("1")));
+        assert!(rows.iter().any(|r| r.path == "$.a.b" && r.raw_scalar.as_deref() == Some("2")));
+        assert!(rows.iter().any(|r| r.path == r#"$["arr[0]"]"# && r.raw_scalar.as_deref() == Some("3")));
+        assert!(rows.iter().any(|r| r.path == r#"$["with space"]"# && r.raw_scalar.as_deref() == Some("4")));
+
+        // Verify unique paths across all rows
+        let unique: HashSet<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(unique.len(), rows.len());
+    }
+
+    #[test]
+    fn escapes_control_chars_and_truncates_huge_string_previews() {
+        let multiline = "line1\nline2\r\tend";
+        let huge = "中".repeat(500);
+        let v = serde_json::json!({
+            "ml": multiline,
+            "big": huge
+        });
+        let rows = flatten_json_tree(&v, &HashSet::new(), 100);
+        let ml_row = rows.iter().find(|r| r.path == "$.ml").unwrap();
+        assert_eq!(ml_row.value_preview, r#""line1\nline2\r\tend""#);
+        assert_eq!(ml_row.raw_scalar.as_deref(), Some(multiline));
+
+        let big_row = rows.iter().find(|r| r.path == "$.big").unwrap();
+        assert!(big_row.value_preview.ends_with("… (500 chars)\""));
+        assert_eq!(big_row.value_preview.chars().count(), 1 + 180 + "… (500 chars)".chars().count() + 1);
+        assert_eq!(big_row.raw_scalar.as_deref().map(|s| s.chars().count()), Some(500));
+    }
+
+    #[test]
+    fn flatten_with_total_reports_uncapped_visible_count() {
+        let v = serde_json::json!({
+            "a": [1, 2, 3, 4, 5],
+            "b": { "x": 1, "y": 2 }
+        });
+        let mut collapsed = HashSet::new();
+        // Root(1) + a(1) + 5 items + b(1) + 2 keys = 10 total rows
+        let (rows, total) = flatten_json_tree_with_total(&v, &collapsed, 4);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(total, 10);
+
+        collapsed.insert("$.a".to_string());
+        // Root(1) + a(1, collapsed) + b(1) + 2 keys = 5 total rows
+        let (rows2, total2) = flatten_json_tree_with_total(&v, &collapsed, 3);
+        assert_eq!(rows2.len(), 3);
+        assert_eq!(total2, 5);
     }
 }

@@ -1,13 +1,14 @@
 use crate::model::{CookieRecord, EnvConfig, HttpResponseData, ProxyConfig, TreeNode};
 use futures_util::StreamExt;
 use reqwest::Method;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
     let mut current = input.to_string();
@@ -23,7 +24,20 @@ pub fn resolve_template(input: &str, vars: &HashMap<String, String>) -> String {
                 && bytes[i + 1] == b'{'
                 && let Some(end_rel) = current[i + 2..].find("}}")
             {
-                let key = current[i + 2..i + 2 + end_rel].trim();
+                // Handle triple+ braces like `{{{id}}}` by shifting one `{` out and restarting at inner `{{`.
+                if i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                let inner = &current[i + 2..i + 2 + end_rel];
+                // If another `{{` precedes `}}` (e.g. `{{unclosed {{id}}`), emit prefix and restart at inner `{{`.
+                if let Some(next_open) = inner.find("{{") {
+                    out.push_str(&current[i..i + 2 + next_open]);
+                    i += 2 + next_open;
+                    continue;
+                }
+                let key = inner.trim();
                 let found = vars.get(key).cloned().or_else(|| {
                     vars.iter()
                         .find(|(k, _)| k.trim() == key)
@@ -81,19 +95,527 @@ fn resolve_dynamic_var(key: &str) -> Option<String> {
     }
 }
 
+/// Pretty-format JSON, tolerating unquoted `{{var}}` template placeholders.
+pub fn format_json_pretty(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return serde_json::to_string_pretty(&val).map_err(|e| e.to_string());
+    }
+    // Temporarily replace unquoted `{{...}}` placeholders with unique string sentinels
+    let mut masked = String::with_capacity(trimmed.len() + 32);
+    let mut sentinels: Vec<(String, String)> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            let ch = trimmed[i..].chars().next().unwrap();
+            masked.push(ch);
+            i += ch.len_utf8();
+        } else if b == b'"' {
+            in_str = true;
+            masked.push('"');
+            i += 1;
+        } else if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(end_rel) = trimmed[i + 2..].find("}}") {
+                let tpl = &trimmed[i..i + 4 + end_rel];
+                let sentinel = format!("__WEPOST_TPL_{}__", sentinels.len());
+                masked.push('"');
+                masked.push_str(&sentinel);
+                masked.push('"');
+                sentinels.push((format!("\"{sentinel}\""), tpl.to_string()));
+                i += 4 + end_rel;
+                continue;
+            }
+            masked.push('{');
+            i += 1;
+        } else {
+            let ch = trimmed[i..].chars().next().unwrap();
+            masked.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let val = serde_json::from_str::<serde_json::Value>(&masked).map_err(|e| e.to_string())?;
+    let mut pretty = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    for (quoted_sentinel, orig) in sentinels {
+        pretty = pretty.replace(&quoted_sentinel, &orig);
+    }
+    Ok(pretty)
+}
+
+/// Normalize whitespace inside an XML tag (outside quoted attribute values).
+fn normalize_xml_tag(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    let mut in_quote: Option<char> = None;
+    let mut prev_ws = false;
+    for ch in tag.chars() {
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            prev_ws = false;
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            out.push(ch);
+            prev_ws = false;
+        } else if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            if (ch == '>' || ch == '/') && prev_ws && out.ends_with(' ') && ch == '>' {
+                out.pop();
+            }
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+/// Pretty-format XML / SOAP / HTML with 2-space indentation, preserving inline `<tag>text</tag>`,
+/// comments, CDATA, processing instructions, and `{{var}}` placeholders.
+pub fn format_xml_pretty(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !trimmed.contains('<') || !trimmed.contains('>') {
+        return Err("未检测到有效的 XML 标签".to_string());
+    }
+
+    #[derive(Debug)]
+    enum XmlTok {
+        Pi(String),
+        Doctype(String),
+        Comment(String),
+        Cdata(String),
+        Open(String),
+        Close(String),
+        SelfClose(String),
+        Text(String),
+    }
+
+    let mut tokens: Vec<XmlTok> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let n = bytes.len();
+
+    while i < n {
+        if bytes[i] == b'<' {
+            if trimmed[i..].starts_with("<!--") {
+                if let Some(end) = trimmed[i + 4..].find("-->") {
+                    tokens.push(XmlTok::Comment(trimmed[i..i + 7 + end].to_string()));
+                    i += 7 + end;
+                } else {
+                    return Err("XML 注释未闭合 (缺少 -->)".to_string());
+                }
+            } else if trimmed[i..].starts_with("<![CDATA[") {
+                if let Some(end) = trimmed[i + 9..].find("]]>") {
+                    tokens.push(XmlTok::Cdata(trimmed[i..i + 12 + end].to_string()));
+                    i += 12 + end;
+                } else {
+                    return Err("CDATA 区块未闭合 (缺少 ]]>)".to_string());
+                }
+            } else if trimmed[i..].starts_with("<?") {
+                if let Some(end) = trimmed[i + 2..].find("?>") {
+                    tokens.push(XmlTok::Pi(normalize_xml_tag(&trimmed[i..i + 4 + end])));
+                    i += 4 + end;
+                } else {
+                    return Err("XML 声明未闭合 (缺少 ?>)".to_string());
+                }
+            } else {
+                // Find closing '>' outside quotes (and track [...] inside <!DOCTYPE ...> internal DTD subsets)
+                let is_bang_decl = trimmed[i..].starts_with("<!");
+                let mut j = i + 1;
+                let mut quote: Option<u8> = None;
+                let mut bracket_depth: usize = 0;
+                while j < n {
+                    let b = bytes[j];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if is_bang_decl && b == b'[' {
+                        bracket_depth += 1;
+                    } else if is_bang_decl && b == b']' {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                    } else if b == b'>' && bracket_depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= n {
+                    return Err("XML 标签未闭合 (缺少 >)".to_string());
+                }
+                let raw_tag = &trimmed[i..=j];
+                let norm = normalize_xml_tag(raw_tag);
+                if norm.starts_with("</") {
+                    tokens.push(XmlTok::Close(norm));
+                } else if norm.starts_with("<!") {
+                    tokens.push(XmlTok::Doctype(norm));
+                } else if norm.ends_with("/>") || is_html_void_tag(&norm) {
+                    tokens.push(XmlTok::SelfClose(norm));
+                } else {
+                    tokens.push(XmlTok::Open(norm));
+                }
+                i = j + 1;
+            }
+        } else {
+            let start = i;
+            while i < n && bytes[i] != b'<' {
+                i += 1;
+            }
+            let txt = trimmed[start..i].trim();
+            if !txt.is_empty() {
+                tokens.push(XmlTok::Text(txt.to_string()));
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 64);
+    let mut indent: usize = 0;
+    let mut k = 0usize;
+
+    let push_indent = |buf: &mut String, lvl: usize| {
+        for _ in 0..lvl {
+            buf.push_str("  ");
+        }
+    };
+
+    while k < tokens.len() {
+        match &tokens[k] {
+            XmlTok::Pi(s) | XmlTok::Doctype(s) | XmlTok::Comment(s) | XmlTok::Cdata(s) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push_str(s);
+                k += 1;
+            }
+            XmlTok::SelfClose(s) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push_str(s);
+                k += 1;
+            }
+            XmlTok::Open(open) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push_str(open);
+                // Keep `<tag>text</tag>` or `<tag></tag>` compact on one line
+                if k + 2 < tokens.len()
+                    && let XmlTok::Text(txt) = &tokens[k + 1]
+                    && !txt.contains('\n')
+                    && let XmlTok::Close(close) = &tokens[k + 2]
+                {
+                    out.push_str(txt);
+                    out.push_str(close);
+                    k += 3;
+                    continue;
+                }
+                if k + 1 < tokens.len()
+                    && let XmlTok::Close(close) = &tokens[k + 1]
+                {
+                    out.push_str(close);
+                    k += 2;
+                    continue;
+                }
+                indent += 1;
+                k += 1;
+            }
+            XmlTok::Close(close) => {
+                indent = indent.saturating_sub(1);
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push_str(close);
+                k += 1;
+            }
+            XmlTok::Text(txt) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push_str(txt);
+                k += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_html_void_tag(open_tag: &str) -> bool {
+    let inner = open_tag
+        .trim_start_matches('<')
+        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or("");
+    matches!(
+        inner.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Pretty-format GraphQL queries / mutations / subscriptions with 2-space block indentation.
+pub fn format_graphql_pretty(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    let mut indent = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut in_comment = false;
+    let mut paren_depth = 0usize;
+    let mut at_line_start = true;
+    let mut prev_space = false;
+
+    let push_indent = |buf: &mut String, lvl: usize| {
+        for _ in 0..lvl {
+            buf.push_str("  ");
+        }
+    };
+
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars[i];
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                out.push('\n');
+                at_line_start = true;
+                prev_space = false;
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        // Preserve triple-quoted GraphQL block strings `"""..."""` verbatim
+        if ch == '"' && i + 2 < len && chars[i + 1] == '"' && chars[i + 2] == '"' {
+            if at_line_start {
+                push_indent(&mut out, indent);
+                at_line_start = false;
+            }
+            out.push_str("\"\"\"");
+            i += 3;
+            while i < len {
+                if chars[i] == '\\'
+                    && i + 3 < len
+                    && chars[i + 1] == '"'
+                    && chars[i + 2] == '"'
+                    && chars[i + 3] == '"'
+                {
+                    out.push_str("\\\"\"\"");
+                    i += 4;
+                } else if chars[i] == '"'
+                    && i + 2 < len
+                    && chars[i + 1] == '"'
+                    && chars[i + 2] == '"'
+                {
+                    out.push_str("\"\"\"");
+                    i += 3;
+                    break;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            prev_space = false;
+            continue;
+        }
+        // Preserve `{{var}}` template placeholders intact without splitting braces
+        if ch == '{' && i + 1 < len && chars[i + 1] == '{' {
+            let mut end_idx = None;
+            let mut j = i + 2;
+            while j + 1 < len {
+                if chars[j] == '}' && chars[j + 1] == '}' {
+                    end_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end_idx {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                    at_line_start = false;
+                }
+                for &c in &chars[i..=end + 1] {
+                    out.push(c);
+                }
+                i = end + 2;
+                prev_space = false;
+                continue;
+            }
+        }
+        match ch {
+            '#' => {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                    at_line_start = false;
+                } else if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push('#');
+                in_comment = true;
+                prev_space = false;
+            }
+            '"' => {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                    at_line_start = false;
+                }
+                out.push('"');
+                in_str = true;
+                prev_space = false;
+            }
+            '(' => {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                    at_line_start = false;
+                }
+                paren_depth += 1;
+                out.push('(');
+                prev_space = false;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push(')');
+                prev_space = false;
+            }
+            '{' => {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                } else if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push('{');
+                out.push('\n');
+                indent += 1;
+                at_line_start = true;
+                prev_space = false;
+            }
+            '}' => {
+                indent = indent.saturating_sub(1);
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                if !at_line_start && !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, indent);
+                out.push('}');
+                out.push('\n');
+                at_line_start = true;
+                prev_space = false;
+            }
+            '\n' | '\r' => {
+                if paren_depth > 0 {
+                    if !prev_space && !out.ends_with('(') {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else if !at_line_start {
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    at_line_start = true;
+                    prev_space = false;
+                }
+            }
+            c if c.is_whitespace() => {
+                if !at_line_start && !prev_space && !out.ends_with('(') {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            _ => {
+                if at_line_start {
+                    push_indent(&mut out, indent);
+                    at_line_start = false;
+                }
+                out.push(ch);
+                prev_space = false;
+            }
+        }
+        i += 1;
+    }
+    out.trim_end().to_string()
+}
+
 pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if content_type.contains("event-stream") || trimmed.starts_with("data:") {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("event-stream") || trimmed.starts_with("data:") {
         return format_sse_stream(trimmed);
     }
-    if (content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                return pretty;
-            }
+    if (ct.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(pretty) = format_json_pretty(trimmed)
+    {
+        return pretty;
+    }
+    if (ct.contains("xml") || ct.contains("soap") || ct.contains("html") || trimmed.starts_with('<'))
+        && let Ok(pretty) = format_xml_pretty(trimmed)
+    {
+        return pretty;
+    }
     raw.to_string()
 }
 
@@ -139,35 +661,251 @@ pub fn format_sse_stream(raw: &str) -> String {
     }
 }
 
-/// Extract `Set-Cookie` headers from a response into `CookieRecord` items.
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn parse_month_name(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Parse RFC 7231 / RFC 6265 HTTP date (`Expires` attribute) into Unix timestamp seconds.
+fn parse_http_date(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_dow = trimmed.split_once(',').map(|(_, r)| r.trim()).unwrap_or(trimmed);
+    let tokens: Vec<&str> = after_dow
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    // IMF-fixdate / RFC 850: `21 Oct 2015 07:28:00 GMT` or `21-Oct-15 07:28:00 GMT`
+    let (day, month, year, time_str) = if tokens.len() >= 4
+        && let Ok(d) = tokens[0].parse::<u32>()
+        && let Some(m) = parse_month_name(tokens[1])
+        && let Ok(y_raw) = tokens[2].parse::<i64>()
+    {
+        let y = if y_raw < 70 {
+            2000 + y_raw
+        } else if y_raw < 100 {
+            1900 + y_raw
+        } else {
+            y_raw
+        };
+        (d, m, y, tokens[3])
+    } else if tokens.len() >= 5
+        && let Some(m) = parse_month_name(tokens[1])
+        && let Ok(d) = tokens[2].parse::<u32>()
+        && let Ok(y) = tokens[4].parse::<i64>()
+    {
+        // asctime: `Wed Oct 21 07:28:00 2015`
+        (d, m, y, tokens[3])
+    } else {
+        return None;
+    };
+
+    if !(1..=31).contains(&day) || !(1..=12).contains(&month) || year < 1970 {
+        return None;
+    }
+    let mut tparts = time_str.split(':');
+    let hour: i64 = tparts.next()?.parse().ok()?;
+    let min: i64 = tparts.next()?.parse().ok()?;
+    let sec: i64 = tparts.next()?.parse().ok()?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+/// RFC 6265 cookie matching: domain normalization, path boundary, Secure flag, and expiration.
+pub fn cookie_matches(
+    c: &CookieRecord,
+    host: &str,
+    req_path: &str,
+    is_https: bool,
+    now_secs: i64,
+) -> bool {
+    if c.secure && !is_https {
+        return false;
+    }
+    if let Some(exp) = c.expires_at
+        && exp <= now_secs
+    {
+        return false;
+    }
+    let dom = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let host_lc = host.trim().to_ascii_lowercase();
+    if dom.is_empty() || !(host_lc == dom || host_lc.ends_with(&format!(".{dom}"))) {
+        return false;
+    }
+    let c_path = if c.path.is_empty() { "/" } else { c.path.as_str() };
+    req_path == c_path
+        || c_path == "/"
+        || (req_path.starts_with(c_path)
+            && (c_path.ends_with('/') || req_path.as_bytes().get(c_path.len()) == Some(&b'/')))
+}
+
+/// Extract `Set-Cookie` headers from a response into `CookieRecord` items,
+/// parsing `Domain`, `Path`, `Max-Age`, `Expires`, `Secure`, `HttpOnly`, and `SameSite`.
 pub fn extract_set_cookies(final_url: &str, headers: &[(String, String)]) -> Vec<CookieRecord> {
-    let domain = reqwest::Url::parse(final_url)
+    let req_host = reqwest::Url::parse(final_url)
         .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
-    if domain.is_empty() {
+    if req_host.is_empty() {
         return Vec::new();
     }
+    let now_secs = now_unix_secs();
     let mut out = Vec::new();
     for (k, v) in headers {
         if !k.eq_ignore_ascii_case("set-cookie") {
             continue;
         }
-        let first = v.split(';').next().unwrap_or("").trim();
-        if let Some((name, val)) = first.split_once('=') {
-            let n = name.trim().to_string();
-            if !n.is_empty() {
-                out.push(CookieRecord {
-                    id: crate::model::new_id(),
-                    domain: domain.clone(),
-                    name: n,
-                    value: val.trim().to_string(),
-                    path: "/".to_string(),
-                });
+        let mut parts = v.split(';');
+        let first = parts.next().unwrap_or("").trim();
+        let Some((name, val)) = first.split_once('=') else {
+            continue;
+        };
+        let n = name.trim().to_string();
+        if n.is_empty() {
+            continue;
+        }
+
+        let mut cookie_domain = req_host.clone();
+        let mut domain_rejected = false;
+        let mut path = "/".to_string();
+        let mut secure = false;
+        let mut http_only = false;
+        let mut same_site: Option<String> = None;
+        let mut expires_at: Option<i64> = None;
+        let mut has_max_age = false;
+
+        for attr in parts {
+            let attr = attr.trim();
+            if attr.is_empty() {
+                continue;
+            }
+            let (ak, av) = attr
+                .split_once('=')
+                .map(|(a, b)| (a.trim(), Some(b.trim())))
+                .unwrap_or((attr, None));
+            match ak.to_ascii_lowercase().as_str() {
+                "domain" => {
+                    if let Some(d_raw) = av {
+                        let d = d_raw.trim_start_matches('.').to_ascii_lowercase();
+                        if !d.is_empty() {
+                            if req_host == d || req_host.ends_with(&format!(".{d}")) {
+                                cookie_domain = d;
+                            } else {
+                                domain_rejected = true;
+                            }
+                        }
+                    }
+                }
+                "path" => {
+                    if let Some(p) = av
+                        && p.starts_with('/')
+                    {
+                        path = p.to_string();
+                    }
+                }
+                "max-age" => {
+                    if let Some(ma) = av
+                        && let Ok(secs) = ma.parse::<i64>()
+                    {
+                        has_max_age = true;
+                        expires_at = if secs <= 0 {
+                            Some(0)
+                        } else {
+                            Some(now_secs.saturating_add(secs))
+                        };
+                    }
+                }
+                "expires" => {
+                    if !has_max_age
+                        && let Some(exp_str) = av
+                        && let Some(ts) = parse_http_date(exp_str)
+                    {
+                        expires_at = Some(ts);
+                    }
+                }
+                "secure" => {
+                    secure = true;
+                }
+                "httponly" => {
+                    http_only = true;
+                }
+                "samesite" => {
+                    if let Some(ss) = av
+                        && !ss.is_empty()
+                    {
+                        same_site = Some(ss.to_string());
+                    }
+                }
+                _ => {}
             }
         }
+
+        if domain_rejected {
+            continue;
+        }
+
+        out.push(CookieRecord {
+            id: crate::model::new_id(),
+            domain: cookie_domain,
+            name: n,
+            value: val.trim().to_string(),
+            path,
+            secure,
+            http_only,
+            same_site,
+            expires_at,
+        });
     }
     out
+}
+
+fn has_url_scheme(s: &str) -> bool {
+    let Some(idx) = s.find("://") else {
+        return false;
+    };
+    let scheme = &s[..idx];
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 /// Build the final resolved URL without duplicating query parameters that are already synced into `node.params`.
@@ -176,12 +914,13 @@ pub fn build_final_url(node: &TreeNode, vars: &HashMap<String, String>) -> Resul
     if raw_url.is_empty() {
         return Err("请求 URL 不能为空".to_string());
     }
-    let normalized_url = if raw_url.contains("://") {
+    let normalized_url = if has_url_scheme(&raw_url) {
         raw_url
     } else {
         format!("http://{raw_url}")
     };
 
+    let has_any_param_key = node.params.iter().any(|p| !p.key.trim().is_empty());
     let enabled_params: Vec<(String, String)> = node
         .params
         .iter()
@@ -192,7 +931,7 @@ pub fn build_final_url(node: &TreeNode, vars: &HashMap<String, String>) -> Resul
     let mut req_url = reqwest::Url::parse(&normalized_url)
         .map_err(|e| format!("无效请求 URL: {e}"))?;
 
-    if !node.params.is_empty() {
+    if has_any_param_key {
         req_url.set_query(None);
         if !enabled_params.is_empty() {
             let mut pairs = req_url.query_pairs_mut();
@@ -203,15 +942,206 @@ pub fn build_final_url(node: &TreeNode, vars: &HashMap<String, String>) -> Resul
     }
 
     if let Some(auth) = &node.auth
-        && auth.auth_type == "apikey" && auth.api_key_in.as_deref() == Some("query") {
-            let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("api_key"), vars);
-            let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), vars);
-            if !k.trim().is_empty() {
-                req_url.query_pairs_mut().append_pair(&k, &v);
-            }
+        && auth.auth_type == "apikey"
+        && auth.api_key_in.as_deref() == Some("query")
+    {
+        let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("api_key"), vars);
+        let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), vars);
+        if !k.trim().is_empty() {
+            req_url.query_pairs_mut().append_pair(&k, &v);
         }
+    }
 
     Ok(req_url.to_string())
+}
+
+fn sha256_hex(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for p in parts {
+        hasher.update(p.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn redact_secret(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
+        "••••".to_string()
+    } else {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}••••{tail}")
+    }
+}
+
+fn sanitize_multipart_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            '"' => out.push_str("%22"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn read_upload_file_async(path: std::path::PathBuf) -> Result<Vec<u8>, String> {
+    const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+    let display = path.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("读取上传文件 `{display}` 失败: {e}"))?;
+        if meta.len() > MAX_UPLOAD_BYTES {
+            return Err(format!(
+                "上传文件 `{display}` 超过 50 MB 大小限制 ({} 字节)",
+                meta.len()
+            ));
+        }
+        std::fs::read(&path).map_err(|e| format!("读取上传文件 `{display}` 失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("异步读取上传文件失败: {e}"))?
+}
+
+fn proxy_label_and_url(proxy_mode: &str, proxy_config: &ProxyConfig) -> Result<(String, Option<String>), String> {
+    if proxy_mode == "direct" {
+        Ok(("直连 (Direct)".to_string(), None))
+    } else if proxy_mode == "manual" {
+        let host = proxy_config.host.trim();
+        if host.is_empty() {
+            return Err(
+                "已启用手动代理，但未填写代理服务器地址（请前往「设置 → 网络」配置）".to_string(),
+            );
+        }
+        let scheme = if proxy_config.scheme.trim().is_empty() {
+            "http"
+        } else {
+            proxy_config.scheme.trim()
+        };
+        let port = proxy_config.port.trim();
+        let proxy_url = if port.is_empty() {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        Ok((format!("手动代理 ({proxy_url})"), Some(proxy_url)))
+    } else {
+        Ok(("系统代理 (Auto)".to_string(), None))
+    }
+}
+
+fn build_reqwest_client(
+    proxy_mode: &str,
+    proxy_config: &ProxyConfig,
+    proxy_url_opt: Option<&str>,
+    clamped_timeout: u64,
+    verify_ssl: bool,
+    pool_max_idle: usize,
+) -> Result<reqwest::Client, String> {
+    let mut client_builder = reqwest::Client::builder()
+        .danger_accept_invalid_certs(!verify_ssl)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(clamped_timeout))
+        .pool_max_idle_per_host(pool_max_idle);
+
+    if proxy_mode == "direct" {
+        client_builder = client_builder.no_proxy();
+    } else if proxy_mode == "manual"
+        && let Some(proxy_url) = proxy_url_opt
+    {
+        let mut proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|e| format!("无效的手动代理地址 `{proxy_url}`: {e}"))?;
+        if !proxy_config.username.is_empty() {
+            proxy = proxy.basic_auth(&proxy_config.username, &proxy_config.password);
+        }
+        if !proxy_config.no_proxy.trim().is_empty() {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(proxy_config.no_proxy.trim()));
+        }
+        client_builder = client_builder.no_proxy().proxy(proxy);
+    }
+
+    client_builder
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+async fn fetch_oauth2_token(
+    client: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    scope: &str,
+) -> Result<String, String> {
+    static OAUTH2_CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    let cache = OAUTH2_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = sha256_hex(&[token_url, client_id, client_secret, scope]);
+
+    if let Ok(map) = cache.lock()
+        && let Some((tok, exp)) = map.get(&cache_key)
+        && Instant::now() < *exp
+    {
+        return Ok(tok.clone());
+    }
+
+    let mut dummy = reqwest::Url::parse("http://localhost/").unwrap();
+    {
+        let mut qp = dummy.query_pairs_mut();
+        qp.append_pair("grant_type", "client_credentials");
+        qp.append_pair("client_id", client_id);
+        qp.append_pair("client_secret", client_secret);
+        if !scope.trim().is_empty() {
+            qp.append_pair("scope", scope);
+        }
+    }
+    let form_body = dummy.query().unwrap_or("").to_string();
+    let token_resp = client
+        .post(token_url.trim())
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| format!("OAuth 2.0 获取 Token 失败: {e}"))?;
+    let status = token_resp.status();
+    let token_text = token_resp
+        .text()
+        .await
+        .map_err(|e| format!("读取 OAuth 2.0 响应失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "OAuth 2.0 获取 Token 失败 (HTTP {}): {}",
+            status.as_u16(),
+            token_text.chars().take(512).collect::<String>()
+        ));
+    }
+    let tok_json: serde_json::Value = serde_json::from_str(&token_text)
+        .map_err(|e| format!("解析 OAuth 2.0 Token JSON 失败: {e}"))?;
+    let Some(access_tok) = tok_json.get("access_token").and_then(|v| v.as_str()) else {
+        return Err(format!("OAuth 2.0 响应缺少 access_token: {token_text}"));
+    };
+    let expires_in = tok_json
+        .get("expires_in")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0);
+    let ttl_secs = expires_in.saturating_sub(30);
+    if ttl_secs > 0
+        && let Ok(mut map) = cache.lock()
+    {
+        if map.len() > 64 {
+            let now = Instant::now();
+            map.retain(|_, (_, exp)| *exp > now);
+        }
+        map.insert(
+            cache_key,
+            (
+                access_tok.to_string(),
+                Instant::now() + Duration::from_secs(ttl_secs),
+            ),
+        );
+    }
+    Ok(access_tok.to_string())
 }
 
 pub async fn execute_request(
@@ -249,63 +1179,32 @@ pub async fn execute_request_with_options(
             .map_err(|e| format!("无效 HTTP 方法: {e}"))?
     };
 
-    let mut client_builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(!verify_ssl)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(timeout_secs.clamp(5, 300)));
+    let clamped_timeout = timeout_secs.clamp(5, 300);
+    let (proxy_used_label, proxy_url_opt) = proxy_label_and_url(&proxy_mode, &proxy_config)?;
 
-    let proxy_used_label = if proxy_mode == "direct" {
-        client_builder = client_builder.no_proxy();
-        "直连 (Direct)".to_string()
-    } else if proxy_mode == "manual" {
-        let host = proxy_config.host.trim();
-        if host.is_empty() {
-            return Err("已启用手动代理，但未填写代理服务器地址（请前往「设置 → 网络」配置）".to_string());
-        }
-        let scheme = if proxy_config.scheme.trim().is_empty() {
-            "http"
-        } else {
-            proxy_config.scheme.trim()
-        };
-        let port = proxy_config.port.trim();
-        let proxy_url = if port.is_empty() {
-            format!("{scheme}://{host}")
-        } else {
-            format!("{scheme}://{host}:{port}")
-        };
-        let mut proxy = reqwest::Proxy::all(&proxy_url)
-            .map_err(|e| format!("无效的手动代理地址 `{proxy_url}`: {e}"))?;
-        if !proxy_config.username.is_empty() {
-            proxy = proxy.basic_auth(&proxy_config.username, &proxy_config.password);
-        }
-        if !proxy_config.no_proxy.trim().is_empty() {
-            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(proxy_config.no_proxy.trim()));
-        }
-        client_builder = client_builder.no_proxy().proxy(proxy);
-        format!("手动代理 ({proxy_url})")
-    } else {
-        "系统代理 (Auto)".to_string()
-    };
-
+    // Check CLIENT_POOL before constructing ClientBuilder (keyed on clamped timeout + hashed proxy creds)
+    let cred_hash = sha256_hex(&[&proxy_config.username, &proxy_config.password]);
     let pool_key = format!(
-        "{proxy_mode}|{}|{}|{}|{}|{}|{}|{verify_ssl}|{timeout_secs}",
-        proxy_config.scheme,
-        proxy_config.host,
-        proxy_config.port,
-        proxy_config.username,
-        proxy_config.password,
-        proxy_config.no_proxy
+        "{proxy_mode}|{}|{}|{}|{}|{}|{verify_ssl}|{clamped_timeout}",
+        proxy_config.scheme.trim(),
+        proxy_config.host.trim(),
+        proxy_config.port.trim(),
+        cred_hash,
+        proxy_config.no_proxy.trim()
     );
-    static CLIENT_POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, reqwest::Client>>> =
-        std::sync::OnceLock::new();
-    let pool = CLIENT_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    static CLIENT_POOL: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
+    let pool = CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let client = if let Some(cached) = pool.lock().ok().and_then(|m| m.get(&pool_key).cloned()) {
         cached
     } else {
-        let built = client_builder
-            .pool_max_idle_per_host(16)
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+        let built = build_reqwest_client(
+            &proxy_mode,
+            &proxy_config,
+            proxy_url_opt.as_deref(),
+            clamped_timeout,
+            verify_ssl,
+            16,
+        )?;
         if let Ok(mut m) = pool.lock() {
             if m.len() > 24 {
                 m.clear();
@@ -315,78 +1214,89 @@ pub async fn execute_request_with_options(
         built
     };
 
+    let body_type = node.body_type_str();
+    let is_form_data = !is_gql && body_type == "form-data";
+
     let mut req_builder = client.request(method.clone(), &url_with_params);
     let mut sent_headers: Vec<(String, String)> = Vec::new();
     let mut has_ct = false;
+    let mut has_auth_hdr = false;
+    let mut has_cookie_hdr = false;
     for h in &node.headers {
         if !h.enabled || h.key.trim().is_empty() {
             continue;
         }
         let k = resolve_template(&h.key, &vars);
         let v = resolve_template(&h.value, &vars);
+        // For multipart form-data, always replace any pre-existing Content-Type with the boundary header
+        if is_form_data && k.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
         if k.eq_ignore_ascii_case("content-type") {
             has_ct = true;
+        }
+        if k.eq_ignore_ascii_case("authorization") {
+            has_auth_hdr = true;
+        }
+        if k.eq_ignore_ascii_case("cookie") {
+            has_cookie_hdr = true;
         }
         sent_headers.push((k.clone(), v.clone()));
         req_builder = req_builder.header(k, v);
     }
 
-    // Apply Auth header (Bearer / Basic / API Key in header)
+    // Apply Auth header (Bearer / Basic / API Key / OAuth2), avoiding duplicate Authorization headers
     if let Some(auth) = &node.auth {
         match auth.auth_type.as_str() {
-            "bearer" => {
+            "bearer" if !has_auth_hdr => {
                 let tok = resolve_template(auth.token.as_deref().unwrap_or(""), &vars);
                 if !tok.trim().is_empty() {
+                    sent_headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", redact_secret(tok.trim())),
+                    ));
                     req_builder = req_builder.bearer_auth(tok);
                 }
             }
-            "basic" => {
+            "basic" if !has_auth_hdr => {
                 let user = resolve_template(auth.username.as_deref().unwrap_or(""), &vars);
                 let pass = resolve_template(auth.password.as_deref().unwrap_or(""), &vars);
+                sent_headers.push((
+                    "Authorization".to_string(),
+                    format!("Basic [REDACTED user={user}]"),
+                ));
                 req_builder = req_builder.basic_auth(user, Some(pass));
             }
             "apikey" if auth.api_key_in.as_deref() != Some("query") => {
                 let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
                 let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
-                if !k.trim().is_empty() {
+                let already = sent_headers
+                    .iter()
+                    .any(|(hk, _)| hk.eq_ignore_ascii_case(k.trim()));
+                if !k.trim().is_empty() && !already {
+                    sent_headers.push((k.clone(), redact_secret(&v)));
                     req_builder = req_builder.header(k, v);
                 }
             }
-            "oauth2" => {
+            "oauth2" if !has_auth_hdr => {
                 let token_url = resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
                 let client_id = resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
                 let client_secret = resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
                 let scope = resolve_template(auth.oauth2_scope.as_deref().unwrap_or(""), &vars);
                 if !token_url.trim().is_empty() && !client_id.trim().is_empty() {
-                    let mut dummy = reqwest::Url::parse("http://localhost/").unwrap();
-                    {
-                        let mut qp = dummy.query_pairs_mut();
-                        qp.append_pair("grant_type", "client_credentials");
-                        qp.append_pair("client_id", &client_id);
-                        qp.append_pair("client_secret", &client_secret);
-                        if !scope.trim().is_empty() {
-                            qp.append_pair("scope", &scope);
-                        }
-                    }
-                    let form_body = dummy.query().unwrap_or("").to_string();
-                    let token_resp = client
-                        .post(token_url.trim())
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .body(form_body)
-                        .send()
-                        .await
-                        .map_err(|e| format!("OAuth 2.0 获取 Token 失败: {e}"))?;
-                    let token_text = token_resp
-                        .text()
-                        .await
-                        .map_err(|e| format!("读取 OAuth 2.0 响应失败: {e}"))?;
-                    let tok_json: serde_json::Value = serde_json::from_str(&token_text)
-                        .map_err(|e| format!("解析 OAuth 2.0 Token JSON 失败: {e}"))?;
-                    if let Some(access_tok) = tok_json.get("access_token").and_then(|v| v.as_str()) {
-                        req_builder = req_builder.bearer_auth(access_tok);
-                    } else {
-                        return Err(format!("OAuth 2.0 响应缺少 access_token: {token_text}"));
-                    }
+                    let access_tok = fetch_oauth2_token(
+                        &client,
+                        token_url.trim(),
+                        &client_id,
+                        &client_secret,
+                        &scope,
+                    )
+                    .await?;
+                    sent_headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", redact_secret(&access_tok)),
+                    ));
+                    req_builder = req_builder.bearer_auth(access_tok);
                 }
             }
             _ => {}
@@ -394,28 +1304,35 @@ pub async fn execute_request_with_options(
     }
 
     // Auto-attach matching Cookie Jar entries if user didn't set an explicit Cookie header
-    let has_cookie_hdr = node
-        .headers
-        .iter()
-        .any(|h| h.enabled && h.key.eq_ignore_ascii_case("cookie"));
-    if !has_cookie_hdr && !cookies.is_empty()
+    if !has_cookie_hdr
+        && !cookies.is_empty()
         && let Ok(parsed_url) = reqwest::Url::parse(&url_with_params)
-            && let Some(host) = parsed_url.host_str() {
-                let req_path = parsed_url.path();
-                let matched: Vec<String> = cookies
-                    .iter()
-                    .filter(|c| {
-                        (host == c.domain || host.ends_with(&format!(".{}", c.domain)))
-                            && (c.path.is_empty() || req_path.starts_with(&c.path))
-                    })
-                    .map(|c| format!("{}={}", c.name, c.value))
-                    .collect();
-                if !matched.is_empty() {
-                    req_builder = req_builder.header("Cookie", matched.join("; "));
-                }
-            }
+        && let Some(host) = parsed_url.host_str()
+    {
+        let req_path = parsed_url.path();
+        let is_https = parsed_url.scheme().eq_ignore_ascii_case("https");
+        let now_secs = now_unix_secs();
+        let matched: Vec<(&str, &str)> = cookies
+            .iter()
+            .filter(|c| cookie_matches(c, host, req_path, is_https, now_secs))
+            .map(|c| (c.name.as_str(), c.value.as_str()))
+            .collect();
+        if !matched.is_empty() {
+            let cookie_val = matched
+                .iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let redacted = matched
+                .iter()
+                .map(|(n, _)| format!("{n}=[REDACTED]"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            sent_headers.push(("Cookie".to_string(), redacted));
+            req_builder = req_builder.header("Cookie", cookie_val);
+        }
+    }
 
-    let body_type = node.body_type_str();
     let mut request_body_bytes = 0usize;
     let mut request_body_preview: Option<String> = None;
     if is_gql {
@@ -466,17 +1383,17 @@ pub async fn execute_request_with_options(
                 if !p.enabled || p.key.trim().is_empty() {
                     continue;
                 }
-                let k = resolve_template(&p.key, &vars);
+                let k = sanitize_multipart_param(&resolve_template(&p.key, &vars));
                 let v = resolve_template(&p.value, &vars);
                 multipart_bytes.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
                 if let Some(file_path) = v.strip_prefix('@') {
-                    let path = std::path::Path::new(file_path.trim());
-                    let fname = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file.bin");
-                    let content = std::fs::read(path)
-                        .map_err(|e| format!("读取上传文件 `{file_path}` 失败: {e}"))?;
+                    let path = std::path::PathBuf::from(file_path.trim());
+                    let fname = sanitize_multipart_param(
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file.bin"),
+                    );
+                    let content = read_upload_file_async(path).await?;
                     multipart_bytes.extend_from_slice(
                         format!(
                             "Content-Disposition: form-data; name=\"{k}\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -493,11 +1410,9 @@ pub async fn execute_request_with_options(
                 }
             }
             multipart_bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-            if !has_ct {
-                let ct_val = format!("multipart/form-data; boundary={boundary}");
-                sent_headers.push(("Content-Type".to_string(), ct_val.clone()));
-                req_builder = req_builder.header("Content-Type", ct_val);
-            }
+            let ct_val = format!("multipart/form-data; boundary={boundary}");
+            sent_headers.push(("Content-Type".to_string(), ct_val.clone()));
+            req_builder = req_builder.header("Content-Type", ct_val);
             request_body_bytes = multipart_bytes.len();
             request_body_preview = Some(format!("[multipart/form-data · {} 字节]", multipart_bytes.len()));
             req_builder = req_builder.body(multipart_bytes);
@@ -522,21 +1437,23 @@ pub async fn execute_request_with_options(
 
     let prepare_ms = total_start.elapsed().as_millis() as u64;
     let mut dns_ms: Option<u64> = None;
-    if proxy_mode != "manual"
+    // Only run manual DNS probe in direct mode (never leak host lookups when using auto/manual proxy)
+    if proxy_mode == "direct"
         && let Ok(parsed) = reqwest::Url::parse(&url_with_params)
-            && let Some(host) = parsed.host_str()
-                && host.parse::<std::net::IpAddr>().is_err() {
-                    let port = parsed.port_or_known_default().unwrap_or(80);
-                    let dns_start = Instant::now();
-                    if let Ok(Ok(_)) = tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        tokio::net::lookup_host((host, port)),
-                    )
-                    .await
-                    {
-                        dns_ms = Some(dns_start.elapsed().as_millis() as u64);
-                    }
-                }
+        && let Some(host) = parsed.host_str()
+        && host.parse::<std::net::IpAddr>().is_err()
+    {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let dns_start = Instant::now();
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        {
+            dns_ms = Some(dns_start.elapsed().as_millis() as u64);
+        }
+    }
 
     let send_start = Instant::now();
     let mut resp = req_builder
@@ -558,7 +1475,7 @@ pub async fn execute_request_with_options(
     let mut content_type = String::new();
     let mut response_headers_bytes = 0usize;
     for (k, v) in resp.headers() {
-        let val = v.to_str().unwrap_or("").to_string();
+        let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
         response_headers_bytes += k.as_str().len() + val.len() + 4;
         if k.as_str().eq_ignore_ascii_case("content-type") {
             content_type = val.clone();
@@ -570,44 +1487,93 @@ pub async fn execute_request_with_options(
     const MAX_PRETTY_BYTES: usize = 5 * 1024 * 1024;
 
     let download_start = Instant::now();
-    let is_sse = content_type.to_lowercase().contains("event-stream");
-    let (body, raw_size_bytes) = if let Some(tx) = stream_tx.filter(|_| is_sse) {
+    let ct_lower = content_type.to_lowercase();
+    let is_streaming_ct = ct_lower.contains("event-stream")
+        || ct_lower.contains("x-ndjson")
+        || ct_lower.contains("ndjson")
+        || ct_lower.contains("jsonl");
+    let mut ai_metrics: Option<crate::model::AiStreamMetrics> = None;
+    let (body, raw_size_bytes) = if let Some(tx) = stream_tx.filter(|_| is_streaming_ct) {
         let mut buf: Vec<u8> = Vec::new();
+        let mut acc = crate::ai_stream::AiStreamAccumulator::new(ttfb_ms);
+        let mut last_emit = Instant::now() - Duration::from_millis(100);
+        let mut has_unemitted = false;
+        let mut receiver_alive = true;
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("读取 SSE 流失败: {e}"))?
+            .map_err(|e| format!("读取流式响应失败: {e}"))?
         {
             if buf.len() + chunk.len() > MAX_RESP_BYTES {
                 let remain = MAX_RESP_BYTES.saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..remain]);
+                let slice = &chunk[..remain];
+                let elapsed_now = send_start.elapsed().as_millis() as u64;
+                acc.feed_bytes(slice, elapsed_now);
+                buf.extend_from_slice(slice);
+                has_unemitted = true;
                 break;
             }
+            let elapsed_now = send_start.elapsed().as_millis() as u64;
+            let just_got_ttft = acc.feed_bytes(&chunk, elapsed_now);
             buf.extend_from_slice(&chunk);
-            let partial = String::from_utf8_lossy(&buf).to_string();
-            let formatted = format_sse_stream(&partial);
-            let _ = tx.send(
-                HttpResponseData {
-                    status,
-                    status_text: "Streaming...".to_string(),
-                    duration_ms: total_start.elapsed().as_millis() as u64,
-                    size_bytes: buf.len(),
-                    headers: headers.clone(),
-                    body: partial,
-                    formatted_body: formatted,
-                    content_type: content_type.clone(),
-                    final_url: final_url.clone(),
-                    timeline: None,
-                    cached_pretty_lines: std::sync::Arc::new(Vec::new()),
-                    cached_raw_lines: std::sync::Arc::new(Vec::new()),
-                    cached_json: None,
-                    leak_warnings: Vec::new(),
+            has_unemitted = true;
+            if just_got_ttft || last_emit.elapsed() >= Duration::from_millis(50) {
+                let partial = String::from_utf8_lossy(&buf).to_string();
+                let formatted = format_sse_stream(&partial);
+                let live_ai = acc.snapshot(elapsed_now);
+                if tx
+                    .send(HttpResponseData {
+                        status,
+                        status_text: "Streaming...".to_string(),
+                        duration_ms: total_start.elapsed().as_millis() as u64,
+                        size_bytes: buf.len(),
+                        headers: headers.clone(),
+                        body: partial,
+                        formatted_body: formatted,
+                        content_type: content_type.clone(),
+                        final_url: final_url.clone(),
+                        timeline: None,
+                        ai_metrics: live_ai,
+                        cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+                        cached_raw_lines: std::sync::Arc::new(Vec::new()),
+                        cached_json: None,
+                        leak_warnings: Vec::new(),
+                    })
+                    .is_err()
+                {
+                    receiver_alive = false;
+                    break;
                 }
-                .with_caches(),
-            );
+                last_emit = Instant::now();
+                has_unemitted = false;
+            }
         }
+        let end_elapsed = send_start.elapsed().as_millis() as u64;
+        acc.finish(end_elapsed);
+        ai_metrics = acc.snapshot(end_elapsed);
         let len = buf.len();
-        (String::from_utf8_lossy(&buf).to_string(), len)
+        let decoded = String::from_utf8_lossy(&buf).to_string();
+        if receiver_alive && has_unemitted {
+            let formatted = format_sse_stream(&decoded);
+            let _ = tx.send(HttpResponseData {
+                status,
+                status_text: "Streaming...".to_string(),
+                duration_ms: total_start.elapsed().as_millis() as u64,
+                size_bytes: len,
+                headers: headers.clone(),
+                body: decoded.clone(),
+                formatted_body: formatted,
+                content_type: content_type.clone(),
+                final_url: final_url.clone(),
+                timeline: None,
+                ai_metrics: ai_metrics.clone(),
+                cached_pretty_lines: std::sync::Arc::new(Vec::new()),
+                cached_raw_lines: std::sync::Arc::new(Vec::new()),
+                cached_json: None,
+                leak_warnings: Vec::new(),
+            });
+        }
+        (decoded, len)
     } else {
         let mut buf: Vec<u8> = Vec::new();
         let mut truncated = false;
@@ -634,7 +1600,20 @@ pub async fn execute_request_with_options(
 
     let download_ms = download_start.elapsed().as_millis() as u64;
     let duration_ms = total_start.elapsed().as_millis() as u64;
-    let size_bytes = raw_size_bytes.max(body.len());
+    let size_bytes = raw_size_bytes;
+    if ai_metrics.is_none() {
+        if is_streaming_ct || body.trim_start().starts_with("data:") {
+            let mut acc = crate::ai_stream::AiStreamAccumulator::new(ttfb_ms);
+            acc.feed_bytes(body.as_bytes(), duration_ms);
+            acc.finish(duration_ms);
+            if acc.is_recognized_ai() {
+                ai_metrics = acc.snapshot(duration_ms);
+            }
+        } else {
+            ai_metrics =
+                crate::ai_stream::parse_non_streaming_ai_json(&body, ttfb_ms, duration_ms);
+        }
+    }
     let formatted_body = if body.len() > MAX_PRETTY_BYTES {
         body.clone()
     } else {
@@ -644,6 +1623,11 @@ pub async fn execute_request_with_options(
         prepare_ms,
         dns_ms,
         ttfb_ms,
+        ttft_ms: ai_metrics.as_ref().and_then(|m| m.ttft_ms),
+        generation_ms: ai_metrics
+            .as_ref()
+            .filter(|m| m.ttft_ms.is_some())
+            .map(|m| m.generation_ms),
         download_ms,
         total_ms: duration_ms,
         http_version,
@@ -671,6 +1655,7 @@ pub async fn execute_request_with_options(
         content_type,
         final_url,
         timeline: Some(timeline),
+        ai_metrics,
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
@@ -684,15 +1669,19 @@ pub fn decode_response_bytes(bytes: &[u8], content_type: &str) -> String {
     let ct_lower = content_type.to_lowercase();
     if let Some(pos) = ct_lower.find("charset=") {
         let charset = ct_lower[pos + 8..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
             .split(|c: char| c == ';' || c.is_whitespace() || c == '"' || c == '\'')
             .next()
             .unwrap_or("")
             .trim();
-        if !charset.is_empty() && charset != "utf-8" && charset != "utf8"
-            && let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) {
-                let (decoded, _, _) = enc.decode(bytes);
-                return decoded.into_owned();
-            }
+        if !charset.is_empty()
+            && charset != "utf-8"
+            && charset != "utf8"
+            && let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes())
+        {
+            let (decoded, _, _) = enc.decode(bytes);
+            return decoded.into_owned();
+        }
     }
     String::from_utf8_lossy(bytes).to_string()
 }
@@ -700,23 +1689,90 @@ pub fn decode_response_bytes(bytes: &[u8], content_type: &str) -> String {
 pub fn build_curl_command(node: &TreeNode, env: Option<&EnvConfig>) -> String {
     let vars = env.map(|e| e.vars.clone()).unwrap_or_default();
     let resolve = |s: &str| resolve_template(s, &vars);
+    let esc_sq = |s: &str| s.replace('\'', "'\\''");
     let final_url = build_final_url(node, &vars).unwrap_or_else(|_| resolve(node.url_str()));
-    let mut parts = vec![format!("curl -X {}", node.method_str().to_uppercase())];
-    parts.push(format!("'{}'", final_url.replace('\'', "'\\''")));
+    let method_upper = node.method_str().to_uppercase();
+    let body_type = node.body_type_str();
+    let is_form_data = body_type == "form-data";
+
+    let mut parts = vec![format!("curl -X {}", method_upper)];
+    parts.push(format!("'{}'", esc_sq(&final_url)));
+
+    let mut has_auth = false;
+    let mut has_ct = false;
     for h in &node.headers {
         if h.enabled && !h.key.trim().is_empty() {
+            let k = resolve(&h.key);
+            if is_form_data && k.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("authorization") {
+                has_auth = true;
+            }
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
             parts.push(format!(
                 "-H '{}: {}'",
-                resolve(&h.key).replace('\'', "'\\''"),
-                resolve(&h.value).replace('\'', "'\\''")
+                esc_sq(&k),
+                esc_sq(&resolve(&h.value))
             ));
         }
     }
-    if node.method_str() != "GET" && node.body_type_str() != "none" && !node.body_str().is_empty() {
-        parts.push(format!(
-            "-d '{}'",
-            resolve(node.body_str()).replace('\'', "'\\''")
-        ));
+
+    if let Some(auth) = &node.auth {
+        match auth.auth_type.as_str() {
+            "bearer" if !has_auth => {
+                let tok = resolve(auth.token.as_deref().unwrap_or(""));
+                if !tok.trim().is_empty() {
+                    parts.push(format!("-H 'Authorization: Bearer {}'", esc_sq(tok.trim())));
+                }
+            }
+            "basic" if !has_auth => {
+                let u = resolve(auth.username.as_deref().unwrap_or(""));
+                let p = resolve(auth.password.as_deref().unwrap_or(""));
+                parts.push(format!("-u '{}:{}'", esc_sq(&u), esc_sq(&p)));
+            }
+            "apikey" if auth.api_key_in.as_deref().unwrap_or("header") != "query" => {
+                let k = resolve(auth.api_key_name.as_deref().unwrap_or("X-API-Key"));
+                let v = resolve(auth.api_key_value.as_deref().unwrap_or(""));
+                if !k.trim().is_empty() {
+                    parts.push(format!("-H '{}: {}'", esc_sq(k.trim()), esc_sq(&v)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !matches!(method_upper.as_str(), "GET" | "HEAD") && body_type != "none" {
+        if body_type == "form-data" {
+            for p in &node.form_params {
+                if p.enabled && !p.key.trim().is_empty() {
+                    let k = resolve(&p.key);
+                    let v = resolve(&p.value);
+                    parts.push(format!("-F '{}={}'", esc_sq(k.trim()), esc_sq(&v)));
+                }
+            }
+        } else if body_type == "urlencoded" {
+            if !has_ct {
+                parts.push("-H 'Content-Type: application/x-www-form-urlencoded'".to_string());
+            }
+            let encoded: Vec<String> = node
+                .form_params
+                .iter()
+                .filter(|p| p.enabled && !p.key.trim().is_empty())
+                .map(|p| {
+                    let k = resolve(&p.key);
+                    let v = resolve(&p.value);
+                    format!("{}={}", url_encode_component(&k), url_encode_component(&v))
+                })
+                .collect();
+            if !encoded.is_empty() {
+                parts.push(format!("-d '{}'", esc_sq(&encoded.join("&"))));
+            }
+        } else if !node.body_str().is_empty() {
+            parts.push(format!("-d '{}'", esc_sq(&resolve(node.body_str()))));
+        }
     }
     parts.join(" \\\n  ")
 }
@@ -779,20 +1835,24 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag: String,
+    pub name: String,
+    pub body: String,
+    pub published_at: String,
     pub html_url: String,
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
 }
 
-fn match_platform_asset(assets: &[serde_json::Value]) -> Option<(String, String)> {
-    let patterns: &[&str] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        &["macos-arm64.dmg", "aarch64.dmg", ".dmg"]
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        &["macos-x64.dmg", "x86_64.dmg", ".dmg"]
-    } else if cfg!(target_os = "windows") {
-        &["windows-x64-setup.exe", "-setup.exe", ".exe"]
-    } else {
-        &["linux-amd64.deb", ".deb", ".appimage"]
+fn match_platform_asset_for(
+    assets: &[serde_json::Value],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<(String, String)> {
+    let patterns: &[&str] = match (target_os, target_arch) {
+        ("macos", "aarch64") => &["macos-arm64.dmg", "aarch64.dmg", "arm64.dmg"],
+        ("macos", "x86_64") => &["macos-x64.dmg", "x86_64.dmg", "x64.dmg", "intel.dmg"],
+        ("windows", _) => &["windows-x64-setup.exe", "-setup.exe", ".exe"],
+        _ => &["linux-amd64.deb", ".deb", ".appimage"],
     };
     for pat in patterns {
         for a in assets {
@@ -806,7 +1866,55 @@ fn match_platform_asset(assets: &[serde_json::Value]) -> Option<(String, String)
             }
         }
     }
+    // Secondary macOS check: require explicit matching arch keyword in `.dmg` filename (never opposite arch)
+    if target_os == "macos" {
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let url = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lc = name.to_lowercase();
+            if name.is_empty() || url.is_empty() || !lc.ends_with(".dmg") {
+                continue;
+            }
+            let arch_ok = if target_arch == "aarch64" {
+                (lc.contains("arm64") || lc.contains("aarch64"))
+                    && !lc.contains("x86_64")
+                    && !lc.contains("x64")
+                    && !lc.contains("intel")
+            } else if target_arch == "x86_64" {
+                (lc.contains("x64") || lc.contains("x86_64") || lc.contains("intel"))
+                    && !lc.contains("arm64")
+                    && !lc.contains("aarch64")
+            } else {
+                false
+            };
+            if arch_ok {
+                return Some((name.to_string(), url.to_string()));
+            }
+        }
+    }
     None
+}
+
+fn match_platform_asset(assets: &[serde_json::Value]) -> Option<(String, String)> {
+    match_platform_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn is_trusted_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn sanitize_release_filename(filename: &str) -> Result<String, String> {
+    let safe = std::path::Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| "无效的安装包文件名".to_string())?;
+    Ok(safe.to_string())
 }
 
 /// Query GitHub Releases for the latest WePost version and matching installer asset.
@@ -835,6 +1943,23 @@ pub async fn check_latest_release() -> Result<ReleaseInfo, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&tag)
+        .to_string();
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let published_at = val
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.split('T').next().unwrap_or(s).to_string())
+        .unwrap_or_default();
     let html_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
@@ -851,10 +1976,111 @@ pub async fn check_latest_release() -> Result<ReleaseInfo, String> {
     };
     Ok(ReleaseInfo {
         tag,
+        name,
+        body,
+        published_at,
         html_url,
         asset_name,
         asset_url,
     })
+}
+
+/// Installs the downloaded release artifact and triggers automatic relaunch when supported.
+/// Returns `Ok(true)` if the caller should quit immediately so the updater can replace & relaunch.
+pub fn install_and_relaunch_update(path: &std::path::Path) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "dmg" {
+            // Determine target .app bundle: current running .app bundle if installed in one, else /Applications/WePost.app
+            let target_app = std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    exe.ancestors()
+                        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+                        .map(|p| p.to_path_buf())
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("/Applications/WePost.app"));
+            let pid = std::process::id();
+            let script = r#"
+set -e
+DMG="$1"
+TARGET="$2"
+PARENT_PID="$3"
+MNT="/tmp/wepost_upd_$$"
+mkdir -p "$MNT"
+cleanup() {
+  hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || true
+  rmdir "$MNT" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  kill -0 "$PARENT_PID" 2>/dev/null || break
+  sleep 0.2
+done
+if ! hdiutil attach "$DMG" -nobrowse -quiet -mountpoint "$MNT"; then
+  open "$DMG"
+  exit 0
+fi
+SRC_APP="$(find "$MNT" -maxdepth 2 -name '*.app' -print -quit)"
+if [ -z "$SRC_APP" ]; then
+  open "$DMG"
+  exit 0
+fi
+DEST_DIR="$(dirname "$TARGET")"
+if [ -w "$DEST_DIR" ] || ([ -e "$TARGET" ] && [ -w "$TARGET" ]); then
+  rm -rf "$TARGET.new"
+  ditto "$SRC_APP" "$TARGET.new"
+  rm -rf "$TARGET"
+  mv "$TARGET.new" "$TARGET"
+  xattr -cr "$TARGET" >/dev/null 2>&1 || true
+  cleanup
+  open -n "$TARGET"
+else
+  cleanup
+  open "$DMG"
+fi
+"#;
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .arg("wepost-updater")
+                .arg(path)
+                .arg(&target_app)
+                .arg(pid.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动自动更新脚本失败: {e}"))?;
+            return Ok(true);
+        }
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("打开安装包失败: {e}"))?;
+        Ok(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        return Ok(true);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("打开安装包失败: {e}"))?;
+        Ok(false)
+    }
 }
 
 /// Stream-download a GitHub Release installer into Downloads, updating progress atomics in real time.
@@ -864,6 +2090,11 @@ pub async fn download_release_asset(
     downloaded: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
 ) -> Result<std::path::PathBuf, String> {
+    if !is_trusted_release_url(url) {
+        return Err("安全拦截：更新包下载地址不受信任".to_string());
+    }
+    let safe_filename = sanitize_release_filename(filename)?;
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .user_agent(format!("WePost/{}", env!("CARGO_PKG_VERSION")))
@@ -880,22 +2111,74 @@ pub async fn download_release_asset(
     if let Some(len) = resp.content_length() {
         total.store(len, Ordering::Relaxed);
     }
+
     let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(filename);
-    let part_path = dir.join(format!("{filename}.part"));
-    let mut file = std::fs::File::create(&part_path)
-        .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+    let path = dir.join(&safe_filename);
+    let part_path = dir.join(format!("{safe_filename}.part"));
+
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let dir_bg = dir.clone();
+    let part_bg = part_path.clone();
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = std::fs::create_dir_all(&dir_bg);
+        let mut file = std::fs::File::create(&part_bg)
+            .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+        while let Some(buf) = chunk_rx.blocking_recv() {
+            file.write_all(&buf)
+                .map_err(|e| format!("写入安装包失败: {e}"))?;
+        }
+        file.flush().map_err(|e| format!("写入安装包失败: {e}"))?;
+        Ok(())
+    });
+
     let mut stream = resp.bytes_stream();
+    let mut stream_err: Option<String> = None;
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("读取更新包数据失败: {e}"))?;
-        file.write_all(&chunk)
-            .map_err(|e| format!("写入安装包失败: {e}"))?;
-        downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        match chunk_res {
+            Ok(chunk) => {
+                let len = chunk.len() as u64;
+                if chunk_tx.send(chunk.to_vec()).await.is_err() {
+                    break;
+                }
+                downloaded.fetch_add(len, Ordering::Relaxed);
+            }
+            Err(e) => {
+                stream_err = Some(format!("读取更新包数据失败: {e}"));
+                break;
+            }
+        }
     }
-    file.flush().map_err(|e| format!("写入安装包失败: {e}"))?;
-    drop(file);
-    std::fs::rename(&part_path, &path).map_err(|e| format!("保存安装包失败: {e}"))?;
+    drop(chunk_tx);
+
+    let write_res = writer_handle
+        .await
+        .map_err(|e| format!("写入任务异常: {e}"))
+        .and_then(|r| r);
+
+    if let Some(err) = stream_err {
+        let part_rm = part_path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part_rm)).await;
+        return Err(err);
+    }
+    if let Err(err) = write_res {
+        let part_rm = part_path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part_rm)).await;
+        return Err(err);
+    }
+
+    let part_mv = part_path.clone();
+    let path_mv = path.clone();
+    let rename_res = tokio::task::spawn_blocking(move || {
+        if let Err(e) = std::fs::rename(&part_mv, &path_mv) {
+            let _ = std::fs::remove_file(&part_mv);
+            return Err(format!("保存安装包失败: {e}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("保存安装包任务异常: {e}"))?;
+    rename_res?;
+
     Ok(path)
 }
 
@@ -929,6 +2212,8 @@ pub struct BenchReport {
 }
 
 /// High-concurrency Pure Rust + Tokio load benchmark for the active HTTP request.
+/// Builds a single shared `reqwest::Client` before the benchmark loop and avoids
+/// per-request ClientBuilder construction, manual DNS probing, or response cache building.
 pub async fn run_load_benchmark(
     node: TreeNode,
     env: Option<EnvConfig>,
@@ -940,23 +2225,255 @@ pub async fn run_load_benchmark(
 ) -> BenchReport {
     let conc = concurrency.clamp(1, 200);
     let total = total_requests.clamp(1, 2000);
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(conc));
     let started = Instant::now();
+
+    let empty_fail = || BenchReport {
+        total,
+        ok: 0,
+        fail: total,
+        total_ms: started.elapsed().as_millis().max(1) as u64,
+        qps: 0.0,
+        min_ms: 0,
+        avg_ms: 0,
+        p50_ms: 0,
+        p95_ms: 0,
+        p99_ms: 0,
+        max_ms: 0,
+    };
+
+    let vars = env.map(|e| e.vars).unwrap_or_default();
+    let Ok(url_with_params) = build_final_url(&node, &vars) else {
+        return empty_fail();
+    };
+    let raw_method = node.method_str().to_uppercase();
+    let is_gql = raw_method == "GQL";
+    let Ok(method) = (if is_gql {
+        Ok(Method::POST)
+    } else {
+        Method::from_bytes(raw_method.as_bytes())
+    }) else {
+        return empty_fail();
+    };
+    let Ok((_, proxy_url_opt)) = proxy_label_and_url(&proxy_mode, &proxy_config) else {
+        return empty_fail();
+    };
+    let Ok(client) = build_reqwest_client(
+        &proxy_mode,
+        &proxy_config,
+        proxy_url_opt.as_deref(),
+        30,
+        false,
+        conc,
+    ) else {
+        return empty_fail();
+    };
+
+    // Pre-resolve headers, auth, cookies, and body once before spawning concurrent tasks
+    let body_type = node.body_type_str();
+    let is_form_data = !is_gql && body_type == "form-data";
+    let mut base_headers: Vec<(String, String)> = Vec::new();
+    let mut has_ct = false;
+    let mut has_auth_hdr = false;
+    let mut has_cookie_hdr = false;
+    for h in &node.headers {
+        if !h.enabled || h.key.trim().is_empty() {
+            continue;
+        }
+        let k = resolve_template(&h.key, &vars);
+        let v = resolve_template(&h.value, &vars);
+        if is_form_data && k.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        if k.eq_ignore_ascii_case("authorization") {
+            has_auth_hdr = true;
+        }
+        if k.eq_ignore_ascii_case("cookie") {
+            has_cookie_hdr = true;
+        }
+        base_headers.push((k, v));
+    }
+
+    if let Some(auth) = &node.auth {
+        match auth.auth_type.as_str() {
+            "bearer" if !has_auth_hdr => {
+                let tok = resolve_template(auth.token.as_deref().unwrap_or(""), &vars);
+                if !tok.trim().is_empty() {
+                    base_headers.push(("Authorization".to_string(), format!("Bearer {}", tok.trim())));
+                }
+            }
+            "basic" if !has_auth_hdr => {
+                let user = resolve_template(auth.username.as_deref().unwrap_or(""), &vars);
+                let pass = resolve_template(auth.password.as_deref().unwrap_or(""), &vars);
+                let enc = crate::toolbox::base64_encode(format!("{user}:{pass}").as_bytes());
+                base_headers.push(("Authorization".to_string(), format!("Basic {enc}")));
+            }
+            "apikey" if auth.api_key_in.as_deref() != Some("query") => {
+                let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
+                let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
+                if !k.trim().is_empty()
+                    && !base_headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k.trim()))
+                {
+                    base_headers.push((k, v));
+                }
+            }
+            "oauth2" if !has_auth_hdr => {
+                let token_url = resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
+                let client_id = resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
+                let client_secret = resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
+                let scope = resolve_template(auth.oauth2_scope.as_deref().unwrap_or(""), &vars);
+                if !token_url.trim().is_empty() && !client_id.trim().is_empty() {
+                    if let Ok(tok) = fetch_oauth2_token(&client, token_url.trim(), &client_id, &client_secret, &scope).await {
+                        base_headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
+                    } else {
+                        return empty_fail();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !has_cookie_hdr
+        && !cookies.is_empty()
+        && let Ok(parsed_url) = reqwest::Url::parse(&url_with_params)
+        && let Some(host) = parsed_url.host_str()
+    {
+        let req_path = parsed_url.path();
+        let is_https = parsed_url.scheme().eq_ignore_ascii_case("https");
+        let now_secs = now_unix_secs();
+        let matched: Vec<String> = cookies
+            .iter()
+            .filter(|c| cookie_matches(c, host, req_path, is_https, now_secs))
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        if !matched.is_empty() {
+            base_headers.push(("Cookie".to_string(), matched.join("; ")));
+        }
+    }
+
+    let body_bytes: Option<Vec<u8>> = if is_gql {
+        let query = resolve_template(node.body_str(), &vars);
+        let vars_raw = node
+            .plugin_payload
+            .as_ref()
+            .and_then(|m| m.get("graphql_variables"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("{}");
+        let vars_resolved = resolve_template(vars_raw, &vars);
+        let payload = crate::realtime::build_graphql_payload(&query, &vars_resolved);
+        if !has_ct {
+            base_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+        Some(payload.into_bytes())
+    } else if body_type == "none" {
+        None
+    } else if body_type == "urlencoded" {
+        let encoded: Vec<String> = node
+            .form_params
+            .iter()
+            .filter(|p| p.enabled && !p.key.trim().is_empty())
+            .map(|p| {
+                let k = resolve_template(&p.key, &vars);
+                let v = resolve_template(&p.value, &vars);
+                format!("{}={}", url_encode_component(&k), url_encode_component(&v))
+            })
+            .collect();
+        if !has_ct {
+            base_headers.push((
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ));
+        }
+        Some(encoded.join("&").into_bytes())
+    } else if body_type == "form-data" {
+        let boundary = format!("----WePostBoundary{}", crate::model::new_id().replace('-', ""));
+        let mut multipart_bytes: Vec<u8> = Vec::new();
+        for p in &node.form_params {
+            if !p.enabled || p.key.trim().is_empty() {
+                continue;
+            }
+            let k = sanitize_multipart_param(&resolve_template(&p.key, &vars));
+            let v = resolve_template(&p.value, &vars);
+            multipart_bytes.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            if let Some(file_path) = v.strip_prefix('@') {
+                let path = std::path::PathBuf::from(file_path.trim());
+                let fname = sanitize_multipart_param(
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file.bin"),
+                );
+                let Ok(content) = read_upload_file_async(path).await else {
+                    return empty_fail();
+                };
+                multipart_bytes.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{k}\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                multipart_bytes.extend_from_slice(&content);
+                multipart_bytes.extend_from_slice(b"\r\n");
+            } else {
+                multipart_bytes.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                        .as_bytes(),
+                );
+            }
+        }
+        multipart_bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        base_headers.push((
+            "Content-Type".to_string(),
+            format!("multipart/form-data; boundary={boundary}"),
+        ));
+        Some(multipart_bytes)
+    } else {
+        let raw_body = resolve_template(node.body_str(), &vars);
+        let body = if body_type == "json" {
+            crate::toolbox::strip_json_comments(&raw_body)
+        } else {
+            raw_body
+        };
+        if !has_ct && body_type == "json" {
+            base_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+        Some(body.into_bytes())
+    };
+
+    let shared_url = Arc::new(url_with_params);
+    let shared_headers = Arc::new(base_headers);
+    let shared_body = body_bytes.map(Arc::new);
+    let sem = Arc::new(tokio::sync::Semaphore::new(conc));
     let mut handles = Vec::with_capacity(total);
 
     for _ in 0..total {
         let permit = sem.clone().acquire_owned().await.unwrap();
-        let n = node.clone();
-        let e = env.clone();
-        let pm = proxy_mode.clone();
-        let pc = proxy_config.clone();
-        let ck = cookies.clone();
+        let cli = client.clone();
+        let m = method.clone();
+        let u = Arc::clone(&shared_url);
+        let hdrs = Arc::clone(&shared_headers);
+        let b = shared_body.as_ref().map(Arc::clone);
         handles.push(tokio::spawn(async move {
             let _p = permit;
             let t0 = Instant::now();
-            let res = execute_request(n, e, pm, pc, &ck).await;
+            let mut rb = cli.request(m, u.as_str());
+            for (k, v) in hdrs.iter() {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+            if let Some(bytes) = b {
+                rb = rb.body(bytes.as_ref().clone());
+            }
+            let is_ok = match rb.send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    let _ = resp.bytes().await;
+                    (200..400).contains(&st)
+                }
+                Err(_) => false,
+            };
             let ms = t0.elapsed().as_millis() as u64;
-            let is_ok = res.is_ok_and(|r| (200..400).contains(&r.status));
             (is_ok, ms)
         }));
     }
@@ -1014,50 +2531,18 @@ pub async fn run_load_benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{AuthConfig, KVItem};
 
-    #[test]
-    fn resolves_template_vars() {
-        let mut vars = HashMap::new();
-        vars.insert("baseUrl".into(), "https://api.example.com".into());
-        vars.insert("id".into(), "42".into());
-        assert_eq!(
-            resolve_template("{{baseUrl}}/users/{{ id }}?x={{missing}}", &vars),
-            "https://api.example.com/users/42?x={{missing}}"
-        );
-    }
-
-    #[test]
-    fn pretty_formats_json_body() {
-        let formatted = format_body_pretty(r#"{"a":1,"b":"ok"}"#, "application/json");
-        assert!(formatted.contains("\n  \"a\": 1"));
-    }
-
-    #[test]
-    fn build_final_url_never_duplicates_synced_params() {
-        let node = TreeNode {
+    fn base_node(method: &str, url: &str) -> TreeNode {
+        TreeNode {
             id: "r1".into(),
             name: "Test".into(),
             node_type: "request".into(),
             parent_id: None,
-            method: Some("GET".into()),
-            url: Some("https://api.example.com/items?page=1&size=20".into()),
+            method: Some(method.into()),
+            url: Some(url.into()),
             headers: vec![],
-            params: vec![
-                crate::model::KVItem {
-                    id: "p1".into(),
-                    key: "page".into(),
-                    value: "1".into(),
-                    enabled: true,
-                    description: None,
-                },
-                crate::model::KVItem {
-                    id: "p2".into(),
-                    key: "size".into(),
-                    value: "20".into(),
-                    enabled: true,
-                    description: None,
-                },
-            ],
+            params: vec![],
             body: None,
             body_type: Some("none".into()),
             form_params: vec![],
@@ -1070,9 +2555,154 @@ mod tests {
             saved_example: None,
             response_notes: HashMap::new(),
             is_draft: None,
-        };
+        }
+    }
+
+    #[test]
+    fn resolves_template_vars() {
+        let mut vars = HashMap::new();
+        vars.insert("baseUrl".into(), "https://api.example.com".into());
+        vars.insert("id".into(), "42".into());
+        assert_eq!(
+            resolve_template("{{baseUrl}}/users/{{ id }}?x={{missing}}", &vars),
+            "https://api.example.com/users/42?x={{missing}}"
+        );
+        // Triple braces & unclosed outer braces
+        assert_eq!(resolve_template("{{{id}}}", &vars), "{42}");
+        assert_eq!(resolve_template("{{foo {{id}}", &vars), "{{foo 42");
+    }
+
+    #[test]
+    fn pretty_formats_json_body() {
+        let formatted = format_body_pretty(r#"{"a":1,"b":"ok"}"#, "application/json");
+        assert!(formatted.contains("\n  \"a\": 1"));
+    }
+
+    #[test]
+    fn build_final_url_never_duplicates_synced_params() {
+        let mut node = base_node("GET", "https://api.example.com/items?page=1&size=20");
+        node.params = vec![
+            KVItem {
+                id: "p1".into(),
+                key: "page".into(),
+                value: "1".into(),
+                enabled: true,
+                description: None,
+            },
+            KVItem {
+                id: "p2".into(),
+                key: "size".into(),
+                value: "20".into(),
+                enabled: true,
+                description: None,
+            },
+        ];
         let url = build_final_url(&node, &HashMap::new()).unwrap();
         assert_eq!(url, "https://api.example.com/items?page=1&size=20");
+    }
+
+    #[test]
+    fn build_final_url_strict_scheme_and_empty_param_rows() {
+        // Contains `://` in query param, NOT at start of URL -> must prepend `http://`
+        let mut node = base_node("GET", "localhost:8080/redir?next=https://example.com");
+        // Empty placeholder row must NOT clear existing URL query params
+        node.params = vec![KVItem {
+            id: "empty".into(),
+            key: "   ".into(),
+            value: "".into(),
+            enabled: true,
+            description: None,
+        }];
+        let url = build_final_url(&node, &HashMap::new()).unwrap();
+        assert_eq!(url, "http://localhost:8080/redir?next=https://example.com");
+    }
+
+    #[test]
+    fn cookie_parsing_and_rfc6265_matching() {
+        let headers = vec![
+            (
+                "Set-Cookie".to_string(),
+                "sid=abc; Domain=.Example.COM; Path=/api; Max-Age=3600; Secure; HttpOnly; SameSite=Lax".to_string(),
+            ),
+            (
+                "Set-Cookie".to_string(),
+                "expired=1; Max-Age=0".to_string(),
+            ),
+            (
+                "Set-Cookie".to_string(),
+                "old=2; Expires=Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            ),
+        ];
+        let cookies = extract_set_cookies("https://sub.example.com/api/v1", &headers);
+        assert_eq!(cookies.len(), 3);
+        let sid = &cookies[0];
+        assert_eq!(sid.domain, "example.com");
+        assert_eq!(sid.path, "/api");
+        assert!(sid.secure);
+        assert!(sid.http_only);
+        assert_eq!(sid.same_site.as_deref(), Some("Lax"));
+        assert!(sid.expires_at.unwrap() > 0);
+        assert_eq!(cookies[1].expires_at, Some(0));
+        assert_eq!(cookies[2].expires_at, Some(1445412480));
+
+        let now = now_unix_secs();
+        // Domain + path boundary + Secure checks
+        assert!(cookie_matches(sid, "sub.example.com", "/api", true, now));
+        assert!(cookie_matches(sid, "SUB.EXAMPLE.COM", "/api/users", true, now));
+        assert!(!cookie_matches(sid, "sub.example.com", "/apiv2", true, now));
+        assert!(!cookie_matches(sid, "sub.example.com", "/api/users", false, now));
+        assert!(!cookie_matches(sid, "evil-example.com", "/api", true, now));
+        assert!(!cookie_matches(&cookies[1], "sub.example.com", "/", true, now));
+        assert!(!cookie_matches(&cookies[2], "sub.example.com", "/", true, now));
+    }
+
+    #[test]
+    fn decode_response_bytes_handles_quoted_gbk_charset() {
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode("你好世界");
+        let decoded = decode_response_bytes(&gbk_bytes, "text/html; charset=\"gbk\"");
+        assert_eq!(decoded, "你好世界");
+        let decoded_sq = decode_response_bytes(&gbk_bytes, "text/plain; charset='gbk'");
+        assert_eq!(decoded_sq, "你好世界");
+    }
+
+    #[test]
+    fn updater_validation_and_macos_arch_matching() {
+        assert!(is_trusted_release_url("https://github.com/MikoYeah/WePost/releases/download/v1/a.dmg"));
+        assert!(is_trusted_release_url("https://objects.githubusercontent.com/file"));
+        assert!(is_trusted_release_url("https://release-assets.githubusercontent.com/file"));
+        assert!(!is_trusted_release_url("https://evil.example.com/WePost.dmg"));
+
+        assert_eq!(sanitize_release_filename("../../etc/passwd").unwrap(), "passwd");
+        assert!(sanitize_release_filename("..").is_err());
+
+        let x64_only = vec![serde_json::json!({
+            "name": "WePost-0.3.5-macos-x64.dmg",
+            "browser_download_url": "https://github.com/MikoYeah/WePost/releases/download/v0.3.5/WePost-0.3.5-macos-x64.dmg"
+        })];
+        // Must NOT fall back to x64 dmg on aarch64
+        assert!(match_platform_asset_for(&x64_only, "macos", "aarch64").is_none());
+        assert!(match_platform_asset_for(&x64_only, "macos", "x86_64").is_some());
+    }
+
+    #[test]
+    fn build_curl_command_includes_auth_and_form_bodies() {
+        let mut node = base_node("post", "https://api.example.com/upload");
+        node.auth = Some(AuthConfig {
+            auth_type: "bearer".into(),
+            token: Some("tok123".into()),
+            ..Default::default()
+        });
+        node.body_type = Some("form-data".into());
+        node.form_params = vec![KVItem {
+            id: "f1".into(),
+            key: "name".into(),
+            value: "alice".into(),
+            enabled: true,
+            description: None,
+        }];
+        let curl = build_curl_command(&node, None);
+        assert!(curl.contains("Authorization: Bearer tok123"));
+        assert!(curl.contains("-F 'name=alice'"));
     }
 
     #[test]
@@ -1100,28 +2730,7 @@ mod tests {
             let _ = sock.write_all(resp.as_bytes()).await;
         });
 
-        let node = TreeNode {
-            id: "test-req".into(),
-            name: "Local Test".into(),
-            node_type: "request".into(),
-            parent_id: None,
-            method: Some("GET".into()),
-            url: Some(format!("http://{addr}/ping")),
-            headers: vec![],
-            params: vec![],
-            body: None,
-            body_type: Some("none".into()),
-            form_params: vec![],
-            auth: None,
-            plugin_protocol: None,
-            plugin_payload: None,
-            pre_script: None,
-            post_script: None,
-            docs: None,
-            saved_example: None,
-            response_notes: HashMap::new(),
-            is_draft: None,
-        };
+        let node = base_node("GET", &format!("http://{addr}/ping"));
         let res = execute_request(
             node,
             None,
@@ -1134,5 +2743,36 @@ mod tests {
         assert_eq!(res.status, 200);
         assert!(res.body.contains("\"ok\":true"));
         let _ = srv.await;
+    }
+
+    #[test]
+    fn format_xml_pretty_handles_soap_void_tags_and_doctype_dtd() {
+        let raw = r#"<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"
+   xmlns:blu="http://bluesky.travelsky.com"><soapenv:Header><wsse:Username>{{bdeUsername}}</wsse:Username></soapenv:Header><soapenv:Body><Ping/></soapenv:Body></soapenv:Envelope>"#;
+        let out = format_xml_pretty(raw).unwrap();
+        assert!(out.contains("  <soapenv:Header>\n    <wsse:Username>{{bdeUsername}}</wsse:Username>\n  </soapenv:Header>"));
+        assert!(out.contains("  <soapenv:Body>\n    <Ping/>\n  </soapenv:Body>"));
+
+        let html = "<!DOCTYPE html [<!ENTITY x \"y\">]><html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\"></head><body><br><img src=\"a.png\"><p>hi</p></body></html>";
+        let formatted_html = format_xml_pretty(html).unwrap();
+        assert!(formatted_html.contains("<!DOCTYPE html [<!ENTITY x \"y\">]>"));
+        assert!(formatted_html.contains("    <meta charset=\"utf-8\">\n    <link rel=\"stylesheet\">\n  </head>"));
+    }
+
+    #[test]
+    fn format_json_pretty_tolerates_unquoted_template_vars() {
+        let raw = r#"{"agentId":{{agentId}},"name":"{{user}}"}"#;
+        let out = format_json_pretty(raw).unwrap();
+        assert!(out.contains("\"agentId\": {{agentId}}"));
+        assert!(out.contains("\"name\": \"{{user}}\""));
+    }
+
+    #[test]
+    fn format_graphql_pretty_indents_blocks_and_preserves_block_strings_and_vars() {
+        let raw = "query GetUser($id: ID!) { user(id: {{userId}}, note: \"\"\"line 1\n  line 2 { raw }\"\"\") { id name } }";
+        let out = format_graphql_pretty(raw);
+        assert!(out.contains("{{userId}}"));
+        assert!(out.contains("\"\"\"line 1\n  line 2 { raw }\"\"\""));
+        assert!(out.contains("    id name\n  }\n}"));
     }
 }

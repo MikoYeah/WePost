@@ -13,30 +13,207 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 
-let defaultWorkspace = process.cwd();
+let defaultWorkspace = path.resolve(process.cwd());
+let liveUrl = process.env.WEPOST_MCP_URL || '';
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
   if ((argv[i] === '--workspace' || argv[i] === '-w') && argv[i + 1]) {
     defaultWorkspace = path.resolve(argv[++i]);
+  } else if (argv[i] === '--live') {
+    if (argv[i + 1] && !argv[i + 1].startsWith('-')) {
+      liveUrl = argv[++i];
+    } else {
+      liveUrl = 'http://127.0.0.1:4524';
+    }
   }
 }
 
-function resolveTemplate(str, vars) {
-  return String(str || '').replace(/\{\{(\w+)\}\}/g, (_, k) =>
-    Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : `{{${k}}}`
-  );
+function canonicalizeIfExists(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
 }
 
-function walkWePostFiles(dir) {
+const canonicalDefaultWorkspace = canonicalizeIfExists(defaultWorkspace);
+
+const HTTP_METHOD_BLOCKS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'options']);
+const BRACE_AWARE_BLOCKS = new Set([
+  'body:json',
+  'body',
+  'body:graphql',
+  'body:graphql:vars',
+  'script:post-response',
+  'script:pre-request',
+]);
+
+function isWithinRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function findDeepestExistingAncestor(targetPath) {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    if (fs.existsSync(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) return cur;
+    cur = parent;
+  }
+}
+
+/**
+ * Resolve a path relative to `baseDir` and enforce strict containment inside
+ * `canonicalDefaultWorkspace` (including symlink resolution via `fs.realpathSync`).
+ */
+function assertContainedPath(baseDir, inputPath, label, { requireRelative = false } = {}) {
+  if (typeof inputPath !== 'string' || inputPath.trim() === '') {
+    throw new Error(`Invalid ${label}: path must be a non-empty string`);
+  }
+  if (inputPath.includes('\0')) {
+    throw new Error(`Invalid ${label}: null byte not allowed`);
+  }
+  if (requireRelative && path.isAbsolute(inputPath)) {
+    throw new Error(`Access denied: ${label} must be a relative path within the workspace`);
+  }
+
+  const resolved = path.resolve(baseDir, inputPath);
+  if (!isWithinRoot(canonicalDefaultWorkspace, resolved)) {
+    throw new Error(`Access denied: ${label} escapes workspace root`);
+  }
+  if (!isWithinRoot(baseDir, resolved)) {
+    throw new Error(`Access denied: ${label} escapes workspace boundary`);
+  }
+
+  if (fs.existsSync(resolved)) {
+    const real = fs.realpathSync(resolved);
+    if (!isWithinRoot(canonicalDefaultWorkspace, real) || !isWithinRoot(baseDir, real)) {
+      throw new Error(`Access denied: ${label} resolves outside workspace root`);
+    }
+    return real;
+  }
+
+  // For non-existent target (e.g. new file creation), verify canonical nearest existing ancestor
+  const ancestor = findDeepestExistingAncestor(resolved);
+  const realAncestor = canonicalizeIfExists(ancestor);
+  if (!isWithinRoot(canonicalDefaultWorkspace, realAncestor)) {
+    throw new Error(`Access denied: ${label} parent resolves outside workspace root`);
+  }
+  const tail = path.relative(ancestor, resolved);
+  const canonicalCandidate = path.resolve(realAncestor, tail);
+  if (!isWithinRoot(canonicalDefaultWorkspace, canonicalCandidate)) {
+    throw new Error(`Access denied: ${label} escapes workspace root`);
+  }
+  return canonicalCandidate;
+}
+
+function resolveSafeWorkspace(workspaceArg) {
+  if (!workspaceArg) return canonicalDefaultWorkspace;
+  return assertContainedPath(canonicalDefaultWorkspace, workspaceArg, 'workspace');
+}
+
+function resolveSafeEnvPath(ws, envName) {
+  if (typeof envName !== 'string' || envName.trim() === '') {
+    throw new Error('Invalid env: environment name must be non-empty');
+  }
+  if (envName.includes('/') || envName.includes('\\') || envName.includes('..') || envName.includes('\0')) {
+    throw new Error('Access denied: env name contains invalid path characters');
+  }
+  const envDir = path.resolve(ws, 'environments');
+  const candidate = assertContainedPath(ws, path.join('environments', `${envName}.wepost`), 'env');
+  const canonicalEnvDir = canonicalizeIfExists(envDir);
+  if (!isWithinRoot(canonicalEnvDir, candidate)) {
+    throw new Error('Access denied: env escapes environments directory');
+  }
+  return candidate;
+}
+
+function resolveTemplate(str, vars) {
+  return String(str || '').replace(/\{\{([^}]+)\}\}/g, (match, rawKey) => {
+    const k = rawKey.trim();
+    return Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : match;
+  });
+}
+
+function appendQueryParams(rawUrl, params, vars) {
+  if (!Array.isArray(params) || params.length === 0) return rawUrl;
+  const resolved = [];
+  for (const [k, v] of params) {
+    const rk = resolveTemplate(k, vars);
+    if (!rk) continue;
+    resolved.push([rk, resolveTemplate(v, vars)]);
+  }
+  if (resolved.length === 0) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    for (const [k, v] of resolved) {
+      u.searchParams.append(k, v);
+    }
+    return u.toString();
+  } catch {
+    const sp = new URLSearchParams();
+    for (const [k, v] of resolved) sp.append(k, v);
+    return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}${sp.toString()}`;
+  }
+}
+
+function setHeaderCaseInsensitive(headers, key, value) {
+  const lower = key.toLowerCase();
+  for (const existing of Object.keys(headers)) {
+    if (existing.toLowerCase() === lower) {
+      delete headers[existing];
+    }
+  }
+  headers[key] = value;
+}
+
+function hasHeaderCaseInsensitive(headers, key) {
+  const lower = key.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+function walkWePostFiles(dir, rootBoundary = canonicalDefaultWorkspace) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.startsWith('.') || entry.name === 'environments' || entry.name === 'node_modules') continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkWePostFiles(full));
-    else if (entry.name.endsWith('.wepost')) out.push(full);
+    let real;
+    try {
+      real = fs.realpathSync(full);
+    } catch {
+      continue;
+    }
+    if (!isWithinRoot(rootBoundary, real)) continue;
+    if (entry.isDirectory()) out.push(...walkWePostFiles(real, rootBoundary));
+    else if (entry.name.endsWith('.wepost')) out.push(real);
   }
   return out;
+}
+
+function scanBracesInLine(line, state, supportSingleQuotes) {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (state.inQuote) {
+      if (state.escaped) {
+        state.escaped = false;
+      } else if (ch === '\\') {
+        state.escaped = true;
+      } else if (ch === state.inQuote) {
+        state.inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || (supportSingleQuotes && ch === "'")) {
+      state.inQuote = ch;
+    } else if (ch === '{') {
+      state.depth++;
+    } else if (ch === '}') {
+      state.depth--;
+    }
+  }
 }
 
 function parseWePost(content, filePath) {
@@ -59,6 +236,8 @@ function parseWePost(content, filePath) {
 
   let block = null;
   let lines = [];
+  let braceState = { depth: 0, inQuote: null, escaped: false };
+
   const parseKv = (arr, target) => {
     for (const raw of arr) {
       const t = raw.trim();
@@ -74,7 +253,7 @@ function parseWePost(content, filePath) {
         const idx = l.indexOf(':');
         if (idx !== -1 && l.slice(0, idx).trim() === 'name') req.name = l.slice(idx + 1).trim();
       }
-    } else if (['get', 'post', 'put', 'delete', 'patch'].includes(b)) {
+    } else if (HTTP_METHOD_BLOCKS.has(b)) {
       req.method = b.toUpperCase();
       for (const l of arr) {
         const idx = l.indexOf(':');
@@ -132,7 +311,18 @@ function parseWePost(content, filePath) {
 
   for (const line of content.split(/\r?\n/)) {
     if (block) {
-      if (line === '}') {
+      if (BRACE_AWARE_BLOCKS.has(block)) {
+        const supportSingle = block.startsWith('script:');
+        scanBracesInLine(line, braceState, supportSingle);
+        if (braceState.depth <= 0 && !braceState.inQuote && line.trim() === '}') {
+          flush(block, lines);
+          block = null;
+          lines = [];
+          braceState = { depth: 0, inQuote: null, escaped: false };
+        } else {
+          lines.push(line);
+        }
+      } else if (line === '}') {
         flush(block, lines);
         block = null;
         lines = [];
@@ -142,6 +332,7 @@ function parseWePost(content, filePath) {
       if (t.endsWith('{')) {
         block = t.slice(0, -1).trim().toLowerCase();
         lines = [];
+        braceState = { depth: 1, inQuote: null, escaped: false };
       }
     }
   }
@@ -187,9 +378,10 @@ function runAssertions(rules, res, vars) {
     const expr = r.expression.trim();
     let actual;
     if (expr === 'res.status') actual = res.status;
-    else if (expr === 'res.time') actual = res.durationMs;
+    else if (expr === 'res.time' || expr === 'res.duration') actual = res.durationMs;
     else if (expr.startsWith('res.headers.')) actual = res.headers[expr.slice(12).toLowerCase()];
     else if (expr.startsWith('res.body.')) actual = getPathVal(parsed, expr.slice(9));
+    else if (expr === 'res.body') actual = parsed;
     else actual = getPathVal(parsed, expr);
 
     let passed = false;
@@ -201,7 +393,14 @@ function runAssertions(rules, res, vars) {
       case 'lt': passed = Number(actual) < Number(expected); break;
       case 'lte': passed = Number(actual) <= Number(expected); break;
       case 'contains': passed = String(actual ?? '').includes(expected); break;
+      case 'notContains': passed = !String(actual ?? '').includes(expected); break;
+      case 'matches': passed = new RegExp(expected).test(String(actual ?? '')); break;
       case 'isDefined': passed = actual !== undefined && actual !== null; break;
+      case 'isUndefined': passed = actual === undefined || actual === null; break;
+      case 'isNumber': passed = typeof actual === 'number'; break;
+      case 'isString': passed = typeof actual === 'string'; break;
+      case 'isBoolean': passed = typeof actual === 'boolean'; break;
+      case 'isArray': passed = Array.isArray(actual); break;
       default: passed = String(actual) === expected;
     }
     return { expression: expr, operator: r.operator, expected, actual, passed };
@@ -215,7 +414,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspace: { type: 'string', description: 'Optional workspace directory path (defaults to server workspace)' },
+        workspace: { type: 'string', description: 'Optional workspace directory path (must stay inside server workspace)' },
       },
     },
   },
@@ -225,7 +424,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        file: { type: 'string', description: 'Relative or absolute path to the .wepost request file' },
+        file: { type: 'string', description: 'Relative or absolute path inside the workspace to the .wepost request file' },
         workspace: { type: 'string' },
       },
       required: ['file'],
@@ -247,12 +446,12 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        file: { type: 'string', description: 'Path to .wepost request file (omit for ad-hoc request)' },
+        file: { type: 'string', description: 'Path to .wepost request file inside the workspace (omit for ad-hoc request)' },
         workspace: { type: 'string' },
         env: { type: 'string', description: 'Environment name (file in environments/<name>.wepost)' },
         method: { type: 'string', description: 'HTTP method for ad-hoc request' },
         url: { type: 'string', description: 'URL for ad-hoc request' },
-        headers: { type: 'object', description: 'Optional header overrides' },
+        headers: { type: 'object', description: 'Optional header overrides (take precedence over file headers)' },
         body: { type: 'string', description: 'Optional request body for ad-hoc request' },
       },
     },
@@ -266,7 +465,7 @@ const TOOLS = [
         workspace: { type: 'string' },
         relativePath: { type: 'string', description: 'Target relative path ending in .wepost (e.g. Users/GetUser.wepost)' },
         name: { type: 'string' },
-        method: { type: 'string', description: 'GET, POST, PUT, PATCH, DELETE' },
+        method: { type: 'string', description: 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS' },
         url: { type: 'string' },
         headers: { type: 'object' },
         body: { type: 'string' },
@@ -289,10 +488,10 @@ const TOOLS = [
 ];
 
 async function handleToolCall(name, args = {}) {
-  const ws = args.workspace ? path.resolve(args.workspace) : defaultWorkspace;
+  const ws = resolveSafeWorkspace(args.workspace);
 
   if (name === 'wepost_list_requests') {
-    const files = walkWePostFiles(ws);
+    const files = walkWePostFiles(ws, ws);
     const items = files.map((f) => {
       const parsed = parseWePost(fs.readFileSync(f, 'utf8'), f);
       return {
@@ -308,49 +507,88 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'wepost_get_request') {
-    const full = path.isAbsolute(args.file) ? args.file : path.join(ws, args.file);
-    if (!fs.existsSync(full)) throw new Error(`File not found: ${full}`);
+    const full = assertContainedPath(ws, args.file, 'file');
+    if (!fs.existsSync(full)) throw new Error(`File not found: ${path.relative(ws, full)}`);
     return parseWePost(fs.readFileSync(full, 'utf8'), path.relative(ws, full));
   }
 
   if (name === 'wepost_list_environments') {
     const envDir = path.join(ws, 'environments');
     if (!fs.existsSync(envDir)) return { workspace: ws, environments: [] };
+    const safeEnvDir = assertContainedPath(ws, 'environments', 'environments');
     const envs = fs
-      .readdirSync(envDir)
+      .readdirSync(safeEnvDir)
       .filter((f) => f.endsWith('.wepost'))
       .map((f) => {
-        const vars = parseEnvFile(path.join(envDir, f));
+        const envFile = assertContainedPath(safeEnvDir, f, 'env');
+        const vars = parseEnvFile(envFile);
         return { name: path.basename(f, '.wepost'), keys: Object.keys(vars) };
       });
     return { workspace: ws, environments: envs };
   }
 
   if (name === 'wepost_run_request') {
-    const vars = args.env ? parseEnvFile(path.join(ws, 'environments', `${args.env}.wepost`)) : {};
+    const vars = args.env ? parseEnvFile(resolveSafeEnvPath(ws, args.env)) : {};
     let method = (args.method || 'GET').toUpperCase();
     let url = args.url || '';
-    const headers = { ...(args.headers || {}) };
+    const headers = {};
     let body = args.body;
     let assertions = [];
 
     if (args.file) {
-      const full = path.isAbsolute(args.file) ? args.file : path.join(ws, args.file);
-      if (!fs.existsSync(full)) throw new Error(`File not found: ${full}`);
+      const full = assertContainedPath(ws, args.file, 'file');
+      if (!fs.existsSync(full)) throw new Error(`File not found: ${path.relative(ws, full)}`);
       const req = parseWePost(fs.readFileSync(full, 'utf8'), full);
       method = req.method;
       url = resolveTemplate(req.url, vars);
-      for (const [k, v] of req.headers) headers[k] = resolveTemplate(v, vars);
-      if (req.auth.type === 'bearer' && req.auth.token) {
-        headers['Authorization'] ||= `Bearer ${resolveTemplate(req.auth.token, vars)}`;
+      url = appendQueryParams(url, req.params, vars);
+
+      for (const [k, v] of req.headers) {
+        setHeaderCaseInsensitive(headers, k, resolveTemplate(v, vars));
       }
-      if (req.method !== 'GET') {
+
+      if (req.auth.type === 'bearer' && req.auth.token) {
+        if (!hasHeaderCaseInsensitive(headers, 'Authorization')) {
+          setHeaderCaseInsensitive(headers, 'Authorization', `Bearer ${resolveTemplate(req.auth.token, vars)}`);
+        }
+      } else if (req.auth.type === 'basic') {
+        if (!hasHeaderCaseInsensitive(headers, 'Authorization')) {
+          const u = resolveTemplate(req.auth.username || '', vars);
+          const p = resolveTemplate(req.auth.password || '', vars);
+          setHeaderCaseInsensitive(headers, 'Authorization', `Basic ${Buffer.from(`${u}:${p}`).toString('base64')}`);
+        }
+      } else if (req.auth.type === 'apikey' && req.auth.apiKeyName) {
+        if (req.auth.apiKeyIn === 'query') {
+          url = appendQueryParams(url, [[req.auth.apiKeyName, req.auth.apiKeyValue || '']], vars);
+        } else if (!hasHeaderCaseInsensitive(headers, req.auth.apiKeyName)) {
+          setHeaderCaseInsensitive(headers, req.auth.apiKeyName, resolveTemplate(req.auth.apiKeyValue || '', vars));
+        }
+      }
+
+      if (req.method !== 'GET' && req.method !== 'HEAD' && body === undefined) {
         if (req.bodyType === 'graphql' && req.graphqlQuery) {
-          headers['Content-Type'] ||= 'application/json';
+          if (!hasHeaderCaseInsensitive(headers, 'Content-Type')) {
+            setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
+          }
           const q = resolveTemplate(req.graphqlQuery, vars);
-          body = JSON.stringify({ query: q });
+          let gVars;
+          try {
+            gVars = req.graphqlVariables ? JSON.parse(resolveTemplate(req.graphqlVariables, vars)) : undefined;
+          } catch {
+            gVars = undefined;
+          }
+          body = JSON.stringify(gVars ? { query: q, variables: gVars } : { query: q });
+        } else if (req.bodyType === 'form' && req.formParams.length > 0) {
+          if (!hasHeaderCaseInsensitive(headers, 'Content-Type')) {
+            setHeaderCaseInsensitive(headers, 'Content-Type', 'application/x-www-form-urlencoded');
+          }
+          body = new URLSearchParams(
+            req.formParams.map(([k, v]) => [resolveTemplate(k, vars), resolveTemplate(v, vars)])
+          ).toString();
         } else if (req.body) {
-          if (req.bodyType === 'json') headers['Content-Type'] ||= 'application/json';
+          if (req.bodyType === 'json' && !hasHeaderCaseInsensitive(headers, 'Content-Type')) {
+            setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
+          }
           body = resolveTemplate(req.body, vars);
         }
       }
@@ -359,11 +597,18 @@ async function handleToolCall(name, args = {}) {
       url = resolveTemplate(url, vars);
     }
 
+    // Apply caller args.headers AFTER file headers so explicit overrides always win
+    if (args.headers && typeof args.headers === 'object') {
+      for (const [k, v] of Object.entries(args.headers)) {
+        setHeaderCaseInsensitive(headers, k, resolveTemplate(String(v), vars));
+      }
+    }
+
     const start = Date.now();
     const resp = await fetch(url, {
       method,
       headers,
-      body: method === 'GET' ? undefined : body,
+      body: method === 'GET' || method === 'HEAD' ? undefined : body,
       signal: AbortSignal.timeout(30000),
     });
     const text = await resp.text();
@@ -390,9 +635,18 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'wepost_create_request') {
+    if (typeof args.relativePath !== 'string' || !args.relativePath.trim()) {
+      throw new Error('Invalid relativePath: must be a non-empty relative path');
+    }
     const rel = args.relativePath.endsWith('.wepost') ? args.relativePath : `${args.relativePath}.wepost`;
-    const full = path.resolve(ws, rel);
+    const full = assertContainedPath(ws, rel, 'relativePath', { requireRelative: true });
     fs.mkdirSync(path.dirname(full), { recursive: true });
+    // Re-verify canonical parent after mkdirSync
+    const realParent = fs.realpathSync(path.dirname(full));
+    if (!isWithinRoot(canonicalDefaultWorkspace, realParent) || !isWithinRoot(ws, realParent)) {
+      throw new Error('Access denied: target directory resolves outside workspace root');
+    }
+
     const sections = [
       `meta {\n  name: ${args.name}\n  type: http\n}`,
       `${String(args.method || 'GET').toLowerCase()} {\n  url: ${args.url}\n}`,
@@ -422,67 +676,118 @@ function sendJson(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
-let buffer = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', async (chunk) => {
-  buffer += chunk;
-  let nlIdx;
-  while ((nlIdx = buffer.indexOf('\n')) !== -1) {
-    const line = buffer.slice(0, nlIdx).trim();
-    buffer = buffer.slice(nlIdx + 1);
-    if (!line) continue;
-    let req;
-    try {
-      req = JSON.parse(line);
-    } catch {
-      continue;
-    }
+async function processMessage(req) {
+  const { id, method, params } = req;
 
-    const { id, method, params } = req;
-    if (method === 'notifications/initialized') continue;
-
+  // Live relay mode (`--live` or `WEPOST_MCP_URL`): forwards stdio JSON-RPC directly
+  // to the running WePost desktop app's built-in HTTP MCP Server so stdio-only AI clients
+  // (e.g. Claude Desktop) get real-time UI sync and all 12 live tools.
+  if (liveUrl) {
     try {
-      if (method === 'initialize') {
-        sendJson({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            protocolVersion: '2024-11-05',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'wepost-mcp', version: '0.1.1' },
-          },
-        });
-      } else if (method === 'ping') {
-        sendJson({ jsonrpc: '2.0', id, result: {} });
-      } else if (method === 'tools/list') {
-        sendJson({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
-      } else if (method === 'tools/call') {
-        const result = await handleToolCall(params?.name, params?.arguments);
-        sendJson({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-          },
-        });
-      } else if (id !== undefined) {
-        sendJson({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` },
-        });
+      const headers = { 'Content-Type': 'application/json' };
+      if (process.env.WEPOST_MCP_TOKEN) {
+        headers['X-WePost-Token'] = process.env.WEPOST_MCP_TOKEN;
+      }
+      const res = await fetch(liveUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(req),
+      });
+      if (res.status === 202 || id === undefined) return;
+      const text = await res.text();
+      if (text.trim()) {
+        process.stdout.write(`${text.trim()}\n`);
       }
     } catch (err) {
       if (id !== undefined) {
         sendJson({
           jsonrpc: '2.0',
           id,
-          result: {
-            isError: true,
-            content: [{ type: 'text', text: String(err instanceof Error ? err.message : err) }],
+          error: {
+            code: -32000,
+            message: `Cannot reach live WePost MCP at ${liveUrl} (ensure Built-in MCP Server is enabled in WePost Settings -> Plugins): ${String(err instanceof Error ? err.message : err)}`,
           },
         });
       }
     }
+    return;
+  }
+
+  if (method === 'notifications/initialized') return;
+
+  try {
+    if (method === 'initialize') {
+      sendJson({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'wepost-mcp', version: '0.1.1' },
+        },
+      });
+    } else if (method === 'ping') {
+      sendJson({ jsonrpc: '2.0', id, result: {} });
+    } else if (method === 'tools/list') {
+      sendJson({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+    } else if (method === 'tools/call') {
+      const result = await handleToolCall(params?.name, params?.arguments);
+      sendJson({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        },
+      });
+    } else if (id !== undefined) {
+      sendJson({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      });
+    }
+  } catch (err) {
+    if (id !== undefined) {
+      sendJson({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: String(err instanceof Error ? err.message : err) }],
+        },
+      });
+    }
+  }
+}
+
+let buffer = '';
+let messageQueue = Promise.resolve();
+
+function enqueueLine(rawLine) {
+  const line = rawLine.trim();
+  if (!line) return;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch {
+    return;
+  }
+  messageQueue = messageQueue.then(() => processMessage(req)).catch(() => {});
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let nlIdx;
+  while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+    const line = buffer.slice(0, nlIdx);
+    buffer = buffer.slice(nlIdx + 1);
+    enqueueLine(line);
+  }
+});
+process.stdin.on('end', () => {
+  if (buffer.trim()) {
+    enqueueLine(buffer);
+    buffer = '';
   }
 });

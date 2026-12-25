@@ -34,6 +34,13 @@ pub struct RealtimeSession {
     pub abort_handle: tokio::task::AbortHandle,
 }
 
+impl Drop for RealtimeSession {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::Relaxed);
+        self.abort_handle.abort();
+    }
+}
+
 impl RealtimeSession {
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
@@ -46,33 +53,21 @@ impl RealtimeSession {
         if !self.is_connected() {
             return Err("连接已断开".to_string());
         }
-        let size_bytes = text.len();
         tx.send(text.clone())
             .map_err(|e| format!("发送失败: {e}"))?;
-        if let Ok(mut list) = self.events.lock() {
-            list.push(RealtimeEvent {
-                timestamp: now_hms(),
-                direction: EventDir::Sent,
-                event_type: None,
-                payload: text,
-                size_bytes,
-            });
-        }
+        push_event(&self.events, EventDir::Sent, None, text);
         Ok(())
     }
 
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::Relaxed);
         self.abort_handle.abort();
-        if let Ok(mut list) = self.events.lock() {
-            list.push(RealtimeEvent {
-                timestamp: now_hms(),
-                direction: EventDir::System,
-                event_type: Some("closed".to_string()),
-                payload: "连接已手动断开".to_string(),
-                size_bytes: 0,
-            });
-        }
+        push_event(
+            &self.events,
+            EventDir::System,
+            Some("closed".to_string()),
+            "连接已手动断开".to_string(),
+        );
     }
 
     pub fn snapshot_events(&self) -> Vec<RealtimeEvent> {
@@ -157,55 +152,81 @@ pub fn connect_websocket(
         };
 
         let (mut write, mut read) = ws_stream.split();
-        let events_rx = events_bg.clone();
-        let connected_rx = connected_bg.clone();
 
-        let read_task = tokio::spawn(async move {
-            while let Some(msg_res) = read.next().await {
-                match msg_res {
-                    Ok(Message::Text(txt)) => {
-                        let s = txt.to_string();
-                        push_event(&events_rx, EventDir::Received, Some("text".to_string()), s);
+        loop {
+            tokio::select! {
+                maybe_msg = read.next() => {
+                    match maybe_msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            push_event(&events_bg, EventDir::Received, Some("text".to_string()), txt.to_string());
+                        }
+                        Some(Ok(Message::Binary(bin))) => {
+                            push_event(
+                                &events_bg,
+                                EventDir::Received,
+                                Some("binary".to_string()),
+                                format!("<Binary {} bytes>", bin.len()),
+                            );
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            push_event(&events_bg, EventDir::System, Some("ping".to_string()), "收到 Ping".to_string());
+                            if let Err(e) = write.send(Message::Pong(p)).await {
+                                push_event(&events_bg, EventDir::Error, None, format!("发送 Pong 失败: {e}"));
+                                break;
+                            }
+                            let _ = write.flush().await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            push_event(&events_bg, EventDir::System, Some("pong".to_string()), "收到 Pong".to_string());
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            let reason = frame
+                                .map(|f| format!("{} {}", f.code, f.reason))
+                                .unwrap_or_else(|| "正常关闭".to_string());
+                            push_event(
+                                &events_bg,
+                                EventDir::System,
+                                Some("close".to_string()),
+                                format!("服务端关闭连接: {reason}"),
+                            );
+                            let _ = write.send(Message::Close(None)).await;
+                            let _ = write.flush().await;
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            push_event(&events_bg, EventDir::Error, None, format!("读取错误: {e}"));
+                            break;
+                        }
+                        None => {
+                            push_event(
+                                &events_bg,
+                                EventDir::System,
+                                Some("close".to_string()),
+                                "连接已关闭".to_string(),
+                            );
+                            break;
+                        }
                     }
-                    Ok(Message::Binary(bin)) => {
-                        push_event(
-                            &events_rx,
-                            EventDir::Received,
-                            Some("binary".to_string()),
-                            format!("<Binary {} bytes>", bin.len()),
-                        );
-                    }
-                    Ok(Message::Ping(_)) => {
-                        push_event(&events_rx, EventDir::System, Some("ping".to_string()), "收到 Ping".to_string());
-                    }
-                    Ok(Message::Pong(_)) => {
-                        push_event(&events_rx, EventDir::System, Some("pong".to_string()), "收到 Pong".to_string());
-                    }
-                    Ok(Message::Close(frame)) => {
-                        let reason = frame
-                            .map(|f| format!("{} {}", f.code, f.reason))
-                            .unwrap_or_else(|| "正常关闭".to_string());
-                        push_event(&events_rx, EventDir::System, Some("close".to_string()), format!("服务端关闭连接: {reason}"));
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        push_event(&events_rx, EventDir::Error, None, format!("读取错误: {e}"));
-                        break;
+                }
+                maybe_out = rx.recv() => {
+                    match maybe_out {
+                        Some(out_msg) => {
+                            if let Err(e) = write.send(Message::Text(out_msg.into())).await {
+                                push_event(&events_bg, EventDir::Error, None, format!("发送失败: {e}"));
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = write.send(Message::Close(None)).await;
+                            let _ = write.flush().await;
+                            break;
+                        }
                     }
                 }
             }
-            connected_rx.store(false, Ordering::Relaxed);
-        });
-
-        while let Some(out_msg) = rx.recv().await {
-            if let Err(e) = write.send(Message::Text(out_msg.into())).await {
-                push_event(&events_bg, EventDir::Error, None, format!("发送失败: {e}"));
-                break;
-            }
         }
         connected_bg.store(false, Ordering::Relaxed);
-        read_task.abort();
     });
 
     RealtimeSession {
@@ -215,6 +236,75 @@ pub fn connect_websocket(
         events,
         tx: Some(tx),
         abort_handle: handle.abort_handle(),
+    }
+}
+
+#[derive(Default)]
+struct SseByteDecoder {
+    raw_buf: Vec<u8>,
+    cur_event: Option<String>,
+    cur_data: Vec<String>,
+}
+
+impl SseByteDecoder {
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<(Option<String>, String)> {
+        self.raw_buf.extend_from_slice(bytes);
+        let mut emitted = Vec::new();
+        while let Some(pos) = self.raw_buf.iter().position(|&b| b == b'\n') {
+            let line_end = if pos > 0 && self.raw_buf[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            let line = String::from_utf8_lossy(&self.raw_buf[..line_end]).into_owned();
+            self.raw_buf.drain(..=pos);
+            self.process_line(line, &mut emitted);
+        }
+        emitted
+    }
+
+    fn finish(&mut self) -> Vec<(Option<String>, String)> {
+        let mut emitted = Vec::new();
+        if !self.raw_buf.is_empty() {
+            let line_end = if self.raw_buf.last() == Some(&b'\r') {
+                self.raw_buf.len() - 1
+            } else {
+                self.raw_buf.len()
+            };
+            let line = String::from_utf8_lossy(&self.raw_buf[..line_end]).into_owned();
+            self.raw_buf.clear();
+            if !line.is_empty() {
+                self.process_line(line, &mut emitted);
+            }
+        }
+        if !self.cur_data.is_empty() {
+            let ev = self.cur_event.take().or_else(|| Some("message".to_string()));
+            emitted.push((ev, self.cur_data.join("\n")));
+            self.cur_data.clear();
+        }
+        self.cur_event = None;
+        emitted
+    }
+
+    fn process_line(&mut self, line: String, emitted: &mut Vec<(Option<String>, String)>) {
+        if line.is_empty() {
+            if !self.cur_data.is_empty() {
+                let ev = self.cur_event.take().or_else(|| Some("message".to_string()));
+                emitted.push((ev, self.cur_data.join("\n")));
+                self.cur_data.clear();
+            } else {
+                // Reset pending event type on blank line even if no data lines were seen
+                self.cur_event = None;
+            }
+        } else if let Some(ev) = line.strip_prefix("event:") {
+            self.cur_event = Some(ev.strip_prefix(' ').unwrap_or(ev).trim().to_string());
+        } else if let Some(d) = line.strip_prefix("data:") {
+            // WHATWG SSE spec: strip at most ONE leading U+0020 SPACE after `data:`
+            self.cur_data.push(d.strip_prefix(' ').unwrap_or(d).to_string());
+        } else if !line.starts_with(':') && !line.starts_with("id:") && !line.starts_with("retry:") {
+            // Fallback for non-SSE raw streaming lines (e.g. NDJSON)
+            emitted.push((Some("chunk".to_string()), line));
+        }
     }
 }
 
@@ -245,15 +335,33 @@ pub fn connect_sse(
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut req = client.request(m, &url_bg).header("Accept", "text/event-stream");
+        let has_non_empty_body = body.as_deref().is_some_and(|b| !b.is_empty());
+        let mut m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+        if has_non_empty_body && m == reqwest::Method::GET {
+            m = reqwest::Method::POST;
+        }
+        let has_accept = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+        let has_ct = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+
+        let mut req = client.request(m.clone(), &url_bg);
+        if !has_accept {
+            req = req.header("Accept", "text/event-stream");
+        }
         for (k, v) in headers {
             req = req.header(k, v);
         }
         if let Some(b) = body
-            && !b.is_empty() {
-                req = req.body(b);
+            && !b.is_empty()
+        {
+            if !has_ct && m == reqwest::Method::POST {
+                req = req.header("Content-Type", "application/json");
             }
+            req = req.body(b);
+        }
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -284,36 +392,13 @@ pub fn connect_sse(
         );
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
-        let mut cur_event: Option<String> = None;
-        let mut cur_data: Vec<String> = Vec::new();
+        let mut decoder = SseByteDecoder::default();
 
         while let Some(chunk_res) = stream.next().await {
             match chunk_res {
                 Ok(bytes) => {
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(pos) = buf.find('\n') {
-                        let line = buf[..pos].trim_end_matches('\r').to_string();
-                        buf.drain(..=pos);
-                        if line.is_empty() {
-                            if !cur_data.is_empty() {
-                                let payload = cur_data.join("\n");
-                                push_event(
-                                    &events_bg,
-                                    EventDir::Received,
-                                    cur_event.take().or_else(|| Some("message".to_string())),
-                                    payload,
-                                );
-                                cur_data.clear();
-                            }
-                        } else if let Some(ev) = line.strip_prefix("event:") {
-                            cur_event = Some(ev.trim().to_string());
-                        } else if let Some(d) = line.strip_prefix("data:") {
-                            cur_data.push(d.trim_start().to_string());
-                        } else if !line.starts_with(':') && !line.starts_with("id:") && !line.starts_with("retry:") {
-                            // Fallback for non-SSE raw streaming lines (e.g. NDJSON)
-                            push_event(&events_bg, EventDir::Received, Some("chunk".to_string()), line);
-                        }
+                    for (ev_type, payload) in decoder.feed_bytes(&bytes) {
+                        push_event(&events_bg, EventDir::Received, ev_type, payload);
                     }
                 }
                 Err(e) => {
@@ -323,13 +408,8 @@ pub fn connect_sse(
             }
         }
 
-        if !cur_data.is_empty() {
-            push_event(
-                &events_bg,
-                EventDir::Received,
-                cur_event.take().or_else(|| Some("message".to_string())),
-                cur_data.join("\n"),
-            );
+        for (ev_type, payload) in decoder.finish() {
+            push_event(&events_bg, EventDir::Received, ev_type, payload);
         }
         connected_bg.store(false, Ordering::Relaxed);
         push_event(
@@ -396,5 +476,51 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["variables"]["id"], 42);
         assert!(v["query"].as_str().unwrap().contains("user(id: $id)"));
+    }
+
+    #[test]
+    fn sse_decoder_preserves_split_utf8_cjk_and_leading_spaces() {
+        let mut dec = SseByteDecoder::default();
+        let line = "event: delta\ndata:   你好世界\n\n";
+        let raw = line.as_bytes();
+        // Split right in the middle of the multi-byte UTF-8 sequence for '你'
+        let split_at = "event: delta\ndata:   ".len() + 1;
+        let out1 = dec.feed_bytes(&raw[..split_at]);
+        assert!(out1.is_empty());
+        let out2 = dec.feed_bytes(&raw[split_at..]);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].0.as_deref(), Some("delta"));
+        // Strips at most ONE space after `data:`, preserving the remaining two spaces
+        assert_eq!(out2[0].1, "  你好世界");
+    }
+
+    #[test]
+    fn sse_decoder_resets_event_type_on_blank_line_without_data() {
+        let mut dec = SseByteDecoder::default();
+        let out = dec.feed_bytes(b"event: custom\n\ndata: hello\n\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.as_deref(), Some("message"));
+        assert_eq!(out[0].1, "hello");
+    }
+
+    #[test]
+    fn push_event_and_send_text_enforce_2000_cap() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = rt.spawn(async {});
+        let session = RealtimeSession {
+            protocol: "WS".to_string(),
+            url: "ws://localhost/test".to_string(),
+            connected: Arc::new(AtomicBool::new(true)),
+            events: Arc::new(Mutex::new(Vec::new())),
+            tx: Some(tx),
+            abort_handle: handle.abort_handle(),
+        };
+        for i in 0..2050 {
+            session.send_text(format!("msg-{i}")).unwrap();
+        }
+        let snap = session.snapshot_events();
+        assert_eq!(snap.len(), 2000);
+        assert_eq!(snap.last().unwrap().payload, "msg-2049");
     }
 }

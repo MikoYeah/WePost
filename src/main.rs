@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_stream;
 mod codegen;
 mod curl_import;
 mod exporters;
@@ -29,45 +30,59 @@ mod toolbox;
 mod vault;
 mod wsdl;
 
+use ai_stream::format_ms_compact;
 use codegen::{generate_code, CodeLang};
 use curl_import::{parse_curl_to_node, rebuild_url_with_params, split_url_query};
-use exporters::{export_markdown_docs, export_openapi_3, export_postman_v21};
+use exporters::{
+    build_scoped_workspace, export_markdown_docs, export_openapi_3, export_postman_v21,
+    export_wepost_json,
+};
 use flow_runner::{execute_flow, FlowStep, FlowStepResult};
 use gpui::{
     canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds,
-    ClipboardItem, Context, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent, Menu,
-    MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Render, ScrollHandle,
-    SharedString, SpringAnimation, TitlebarOptions, TouchPhase, UTF16Selection, Window,
-    WindowAppearance, WindowBounds, WindowOptions,
+    ClipboardItem, Context, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight,
+    KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels,
+    Render, ScrollHandle, SharedString, SpringAnimation, TitlebarOptions, TouchPhase,
+    UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use highlight::{
-    compute_json_fold_ranges, detect_body_lang, extract_json_fields, extract_json_key,
-    render_highlighted_line, render_highlighted_line_with_cursor, word_bounds_at,
-    x_to_char_col_proportional, x_to_char_col_sized,
+    compute_json_fold_ranges, compute_xml_comment_starts, detect_body_lang, estimate_code_line_px,
+    extract_json_fields, extract_json_key, last_caret_bounds, render_highlighted_line,
+    render_highlighted_line_with_cursor, render_highlighted_line_with_hit,
+    render_highlighted_line_with_wrap, set_last_caret_bounds, word_bounds_at,
+    x_to_char_col_proportional, x_to_char_col_sized, LineHitBox,
 };
 use http_engine::{
     build_curl_command, check_latest_release, download_release_asset, execute_request,
-    execute_request_with_options, extract_set_cookies, format_bytes, run_load_benchmark,
+    execute_request_with_options, extract_set_cookies, format_bytes, format_graphql_pretty,
+    format_json_pretty, format_xml_pretty, install_and_relaunch_update, run_load_benchmark,
     test_proxy_connection, BenchReport, ReleaseInfo,
 };
-use i18n::{tr, translate_toast};
+use i18n::{
+    locale_display_name, normalize_lang_code, theme_preset_label, tr, translate_toast,
+    SUPPORTED_LOCALES,
+};
 use icons::{icon_svg, WePostAssets};
 use ime::{char_idx_to_utf16, utf16_to_utf8_offset, utf8_byte_to_char_idx, ImeBridge};
-use importers::import_postman_or_openapi;
+use importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 use json_tree::{flatten_json_tree, JsonNodeKind};
 use jsonpath::eval_jsonpath_pretty;
 use markdown::{render_markdown, render_markdown_source_line};
-use mcp_server::run_mcp_http_server;
+use mcp_server::{
+    run_mcp_http_server, sanitize_custom_watermark_svg, CachedResponseSnapshot, McpBridge,
+    McpUiMutation,
+};
 use mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
 use model::{
-    new_id, AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, KVItem, ProxyProfile,
-    ResponseState, TreeNode, WorkspaceRecord,
+    new_id, AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
+    ProxyProfile, ResponseState, TreeNode, WatermarkPluginPreset, WorkspaceRecord,
 };
 use model_gen::{generate_model, ModelLang};
 use motion::{
     animate_modal_card, animate_popover, animate_reveal, animate_toast, render_loading_dots,
-    render_loading_sweep_bar, render_pulse_dot, render_spring_switch, SPRING_GENTLE,
+    render_loading_sweep_bar, render_pulse_dot, render_spring_switch, set_reduce_motion,
+    SPRING_GENTLE,
 };
 use plugins::{
     execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
@@ -83,10 +98,14 @@ use storage::{
     load_app_data, restore_backup, save_app_data, save_app_data_async,
 };
 use theme::{
-    method_color, method_short_label, method_tint_bg, shadow_accent, shadow_canvas, shadow_modal,
-    shadow_popover, shadow_sm, theme_for, AppTheme, FONT_MONO, FONT_UI, MOD_KEY, THEME_PRESETS,
+    method_color, method_short_label, method_tint_bg, shadow_accent, shadow_canvas,
+    shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm, theme_for, AppTheme, ENTER_KEY,
+    FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS,
 };
-use toolbox::{base64_decode, base64_encode, decode_jwt, unescape_json_string};
+use toolbox::{
+    base64_decode, base64_encode, decode_jwt, strip_json_comments, unescape_json_string,
+    url_decode, url_encode,
+};
 use wsdl::fetch_and_parse_wsdl;
 
 gpui::actions!(wepost, [OpenSettings, QuitApp]);
@@ -99,30 +118,39 @@ struct WePostTooltip {
 
 impl gpui::Render for WePostTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, border, fg, kbd_bg, kbd_fg) = if self.is_dark {
+        let (bg, border, fg, kbd_bg, kbd_fg, shadow_col) = if self.is_dark {
             (
-                gpui::rgba(0x2d313bff),
-                gpui::rgba(0x434859ff),
+                gpui::rgba(0x262a34ff),
+                gpui::rgba(0xffffff1c),
                 gpui::rgba(0xedf0f6ff),
-                gpui::rgba(0x1c1e24ff),
-                gpui::rgba(0xb0b7c7ff),
+                gpui::rgba(0xffffff12),
+                gpui::rgba(0xa9b1c2ff),
+                gpui::rgba(0x00000052),
             )
         } else {
             (
-                gpui::rgba(0x1e2028ff),
-                gpui::rgba(0x323644ff),
-                gpui::rgba(0xf4f6faff),
-                gpui::rgba(0x2f3340ff),
-                gpui::rgba(0xc8cedbff),
+                gpui::rgba(0xffffffff),
+                gpui::rgba(0x00000018),
+                gpui::rgba(0x1f2430ff),
+                gpui::rgba(0x0000000b),
+                gpui::rgba(0x5c6475ff),
+                gpui::rgba(0x00000018),
             )
         };
         div()
-            .px(px(8.5))
-            .py(px(4.5))
-            .rounded(px(6.0))
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
             .bg(bg)
             .border_1()
             .border_color(border)
+            .shadow(vec![gpui::BoxShadow {
+                color: shadow_col.into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
             .font_family(FONT_UI)
             .flex()
             .items_center()
@@ -145,6 +173,111 @@ impl gpui::Render for WePostTooltip {
                         .child(sc),
                 )
             })
+    }
+}
+
+struct TabTooltip {
+    method: SharedString,
+    method_fg: gpui::Hsla,
+    method_bg: gpui::Hsla,
+    name: SharedString,
+    url: Option<SharedString>,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    fg: gpui::Hsla,
+    muted: gpui::Hsla,
+    shadow: Vec<gpui::BoxShadow>,
+}
+
+impl gpui::Render for TabTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(360.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow(self.shadow.clone())
+            .font_family(FONT_UI)
+            .flex()
+            .flex_col()
+            .gap(px(3.5))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(self.method_bg)
+                            .flex_shrink_0()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(self.method_fg)
+                            .child(self.method.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.fg)
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(self.name.clone()),
+                    ),
+            )
+            .when_some(self.url.clone(), |d, url| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(self.muted)
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(url),
+                )
+            })
+    }
+}
+
+fn tab_tip_fn(
+    method: impl Into<SharedString>,
+    method_fg: gpui::Hsla,
+    method_bg: gpui::Hsla,
+    name: impl Into<SharedString>,
+    url: Option<String>,
+    theme: &AppTheme,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let method: SharedString = method.into();
+    let name: SharedString = name.into();
+    let url: Option<SharedString> = url.map(Into::into);
+    let bg = theme.bg_elevated;
+    let border = theme.border_subtle;
+    let fg = theme.text_primary;
+    let muted = theme.text_muted;
+    let shadow = shadow_popover(theme);
+    move |_window, cx| {
+        cx.new(|_| TabTooltip {
+            method: method.clone(),
+            method_fg,
+            method_bg,
+            name: name.clone(),
+            url: url.clone(),
+            bg,
+            border,
+            fg,
+            muted,
+            shadow: shadow.clone(),
+        })
+        .into()
     }
 }
 
@@ -200,14 +333,14 @@ impl gpui::Render for DragPreview {
         div()
             .px(px(10.0))
             .py(px(5.0))
-            .rounded(px(7.0))
-            .bg(gpui::rgba(0x262932e8))
+            .rounded(px(8.0))
+            .bg(gpui::rgba(0x1e2027ee))
             .border_1()
-            .border_color(gpui::rgba(0x5e6ad2cc))
+            .border_color(gpui::rgba(0x3b82f6cc))
             .font_family(FONT_UI)
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(gpui::rgba(0xedf0f6ff))
+            .text_color(gpui::rgba(0xf0f3f8ff))
             .whitespace_nowrap()
             .child(self.label.clone())
     }
@@ -242,8 +375,16 @@ enum RespTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiRespViewMode {
+    Rendered,
+    Events,
+    Raw,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Watermark,
     Network,
     Plugins,
     Migration,
@@ -267,6 +408,8 @@ enum PopupMenu {
     TabList,
     ReqMore,
     BodyMode,
+    SidebarAdd,
+    PluginPicker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +505,9 @@ enum ActiveField {
     RespJsonPath,
     SaveRenameFolder,
     WatermarkText,
+    WatermarkSubtitle,
+    WatermarkCustomSvg,
+    WatermarkPluginName,
 }
 
 struct WePostApp {
@@ -416,11 +562,13 @@ struct WePostApp {
     kv_bulk_text: String,
     resp_tab: RespTab,
     resp_raw_mode: bool,
+    ai_resp_view: AiRespViewMode,
+    ai_thinking_collapsed: bool,
     active_field: ActiveField,
     cursor_pos: usize,
     marked_range: Option<std::ops::Range<usize>>,
-    undo_stack: Vec<(ActiveField, String)>,
-    redo_stack: Vec<(ActiveField, String)>,
+    undo_stack: Vec<(Option<String>, ActiveField, String, usize)>,
+    redo_stack: Vec<(Option<String>, ActiveField, String, usize)>,
     popup_menu: PopupMenu,
     ctx_menu: Option<(String, Pixels, Pixels)>,
     tab_ctx_menu: Option<(String, Pixels, Pixels)>,
@@ -430,6 +578,11 @@ struct WePostApp {
     req_body_scroll: ScrollHandle,
     resp_body_scroll: ScrollHandle,
     dragging_scrollbar: Option<(ScrollHandle, f32, f32)>,
+    dragging_h_scrollbar: Option<(ScrollHandle, f32, f32)>,
+    scrollbar_active: HashMap<&'static str, std::time::Instant>,
+    body_mode_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    sidebar_add_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    plugin_picker_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32, f32)>>,
     field_note_modal: Option<(String, String, bool)>,
     field_note_share_ws: bool,
     cmd_palette_open: bool,
@@ -447,7 +600,28 @@ struct WePostApp {
     update_url: Option<String>,
     update_available: Option<ReleaseInfo>,
     update_downloading: bool,
+    update_installing: bool,
+    update_modal_open: bool,
     update_progress: Option<(Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicU64>)>,
+    wm_draft_text: String,
+    wm_draft_subtitle: String,
+    wm_draft_style: String,
+    wm_draft_sub_font: String,
+    wm_draft_divider: bool,
+    wm_draft_angle: i32,
+    wm_draft_opacity: String,
+    wm_draft_density: String,
+    wm_draft_size: String,
+    wm_draft_mode: String,
+    wm_draft_custom_svg: String,
+    wm_draft_plugin_name: String,
+    wm_draft_over_modals: bool,
+    wm_draft_active_plugin_id: Option<String>,
+    wm_open_dropdown: Option<&'static str>,
+    lang_dropdown_open: bool,
+    settings_dd_anchor: std::rc::Rc<std::cell::Cell<(f32, f32, f32)>>,
+    motto_offset: usize,
+    response_seq: u64,
     script_is_post: bool,
     script_results: HashMap<String, ScriptExecutionResult>,
     prod_confirm_open: bool,
@@ -477,7 +651,9 @@ struct WePostApp {
     wsdl_url_input: String,
     wsdl_loading: bool,
     mcp_running_flag: Arc<AtomicBool>,
+    mcp_bridge: Arc<McpBridge>,
     in_flight_tasks: HashMap<String, gpui::Task<()>>,
+    in_flight_aborts: HashMap<String, tokio::task::AbortHandle>,
     find_replace_open: bool,
     find_query: String,
     replace_query: String,
@@ -517,7 +693,11 @@ impl WePostApp {
                 .build()
                 .expect("failed to start tokio runtime"),
         );
-        let data = load_app_data();
+        let mut data = load_app_data();
+        if !data.has_custom_pinned_tabs && data.pinned_req_tabs.is_empty() {
+            data.pinned_req_tabs = vec!["scripts".to_string()];
+        }
+        set_reduce_motion(data.reduce_motion);
         let plugins = list_plugins();
         let mut expanded = HashSet::new();
         let mut open_tabs = Vec::new();
@@ -556,8 +736,8 @@ impl WePostApp {
                     }
                 }
 
-            // Fallbacks if first launch
-            if expanded.is_empty() {
+            // Fallbacks only on first launch before user has saved any expand/collapse state
+            if !data.has_saved_expanded && expanded.is_empty() {
                 for n in &ws.nodes {
                     if !n.is_request() && n.parent_id.is_none() {
                         expanded.insert(n.id.clone());
@@ -592,18 +772,68 @@ impl WePostApp {
             .unwrap_or(ReqTab::Params);
 
         let mcp_running_flag = Arc::new(AtomicBool::new(false));
+        let mcp_bridge = Arc::new(McpBridge::new());
+        mcp_bridge.set_active_context(data.active_workspace_id.clone(), active_req_id.clone());
+        let (mcp_wake_tx, mcp_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        mcp_bridge.register_wakeup(mcp_wake_tx);
+        {
+            let rt_wake = Arc::clone(&rt);
+            let rx_shared = Arc::new(tokio::sync::Mutex::new(mcp_wake_rx));
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let rt_c = Arc::clone(&rt_wake);
+                    let rx_c = Arc::clone(&rx_shared);
+                    let got = cx
+                        .background_executor()
+                        .spawn(async move {
+                            rt_c.block_on(async move {
+                                let mut g = rx_c.lock().await;
+                                g.recv().await
+                            })
+                        })
+                        .await;
+                    if got.is_none() {
+                        break;
+                    }
+                    let ok = this
+                        .update(cx, |app, cx| {
+                            app.apply_mcp_mutations(cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if data.mcp_enabled {
             let port = if data.mcp_port == 0 { 4524 } else { data.mcp_port };
             mcp_running_flag.store(true, Ordering::Relaxed);
             let flag = Arc::clone(&mcp_running_flag);
+            let bridge_srv = Arc::clone(&mcp_bridge);
             let rt_mcp = Arc::clone(&rt);
             rt_mcp.spawn(async move {
-                let _ = run_mcp_http_server(port, flag).await;
+                let _ = run_mcp_http_server(port, flag, bridge_srv).await;
             });
         }
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        let wm_draft_text = data.watermark_text.clone();
+        let wm_draft_subtitle = data.watermark_subtitle.clone();
+        let wm_draft_style = data.watermark_style.clone();
+        let wm_draft_sub_font = data.watermark_sub_font.clone();
+        let wm_draft_divider = data.watermark_divider;
+        let wm_draft_angle = data.watermark_angle;
+        let wm_draft_opacity = data.watermark_opacity.clone();
+        let wm_draft_density = data.watermark_density.clone();
+        let wm_draft_size = data.watermark_size.clone();
+        let wm_draft_mode = data.watermark_mode.clone();
+        let wm_draft_custom_svg = data.watermark_custom_svg.clone();
+        let wm_draft_over_modals = data.watermark_over_modals;
+        let wm_draft_active_plugin_id = data.watermark_active_plugin_id.clone();
 
         Self {
             focus_handle,
@@ -657,6 +887,8 @@ impl WePostApp {
             kv_bulk_text: String::new(),
             resp_tab: RespTab::Body,
             resp_raw_mode: false,
+            ai_resp_view: AiRespViewMode::Rendered,
+            ai_thinking_collapsed: false,
             active_field: ActiveField::None,
             cursor_pos: 0,
             marked_range: None,
@@ -671,6 +903,11 @@ impl WePostApp {
             req_body_scroll: ScrollHandle::new(),
             resp_body_scroll: ScrollHandle::new(),
             dragging_scrollbar: None,
+            dragging_h_scrollbar: None,
+            scrollbar_active: HashMap::new(),
+            body_mode_btn_pos: std::rc::Rc::new(std::cell::Cell::new((280.0, 174.0))),
+            sidebar_add_btn_pos: std::rc::Rc::new(std::cell::Cell::new((210.0, 80.0))),
+            plugin_picker_btn_pos: std::rc::Rc::new(std::cell::Cell::new((420.0, 174.0, 160.0))),
             field_note_modal: None,
             field_note_share_ws: false,
             cmd_palette_open: false,
@@ -688,7 +925,28 @@ impl WePostApp {
             update_url: None,
             update_available: None,
             update_downloading: false,
+            update_installing: false,
+            update_modal_open: false,
             update_progress: None,
+            wm_draft_text,
+            wm_draft_subtitle,
+            wm_draft_style,
+            wm_draft_sub_font,
+            wm_draft_divider,
+            wm_draft_angle,
+            wm_draft_opacity,
+            wm_draft_density,
+            wm_draft_size,
+            wm_draft_mode,
+            wm_draft_custom_svg,
+            wm_draft_plugin_name: String::new(),
+            wm_draft_over_modals,
+            wm_draft_active_plugin_id,
+            wm_open_dropdown: None,
+            lang_dropdown_open: false,
+            settings_dd_anchor: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0, 220.0))),
+            motto_offset: 0,
+            response_seq: 0,
             script_is_post: false,
             script_results: HashMap::new(),
             prod_confirm_open: false,
@@ -718,7 +976,9 @@ impl WePostApp {
             wsdl_url_input: String::new(),
             wsdl_loading: false,
             mcp_running_flag,
+            mcp_bridge,
             in_flight_tasks: HashMap::new(),
+            in_flight_aborts: HashMap::new(),
             find_replace_open: false,
             find_query: String::new(),
             replace_query: String::new(),
@@ -857,8 +1117,21 @@ impl WePostApp {
         parts.join("  /  ")
     }
 
+    fn touch_scrollbar(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.scrollbar_active.insert(id, std::time::Instant::now());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     /// Renders a sleek macOS / Zed-style translucent draggable vertical overlay scrollbar.
-    /// Automatically hides when content fits within the viewport.
+    /// Automatically hides when content fits within the viewport or after 2.5s of inactivity,
+    /// and reappears immediately on scroll or hovering the right edge.
     fn render_v_scrollbar(
         &self,
         id: &'static str,
@@ -878,8 +1151,21 @@ impl WePostApp {
         let travel = (track_h - thumb_h).max(1.0);
         let thumb_top = (cur_y / max_y).clamp(0.0, 1.0) * travel;
 
+        let is_recently_active = self.dragging_scrollbar.is_some()
+            || self
+                .scrollbar_active
+                .get(id)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500));
+
         let mut thumb_col = theme.text_primary;
-        thumb_col.a = if theme.is_dark { 0.24 } else { 0.20 };
+        thumb_col.a = if is_recently_active {
+            if theme.is_dark { 0.26 } else { 0.22 }
+        } else if cfg!(target_os = "macos") {
+            0.0
+        } else {
+            // Windows / Linux mouse-wheel ergonomics: keep scrollbar subtly visible at rest
+            if theme.is_dark { 0.14 } else { 0.13 }
+        };
         let mut thumb_hover = theme.text_primary;
         thumb_hover.a = if theme.is_dark { 0.48 } else { 0.42 };
 
@@ -934,18 +1220,250 @@ impl WePostApp {
             .into_any_element()
     }
 
+    /// Renders a sleek macOS-style translucent draggable horizontal overlay scrollbar
+    /// whenever the scroll container has horizontal overflow (`max_offset().x > 1.0`).
+    fn render_h_scrollbar(
+        &self,
+        id: &'static str,
+        handle: &ScrollHandle,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let max_x: f32 = handle.max_offset().x.into();
+        let vw: f32 = handle.bounds().size.width.into();
+        if max_x <= 1.0 || vw <= 40.0 {
+            return div().into_any_element();
+        }
+        let pad_h = 6.0_f32;
+        let track_w = (vw - pad_h * 2.0 - 10.0).max(24.0);
+        let cur_x = (-f32::from(handle.offset().x)).clamp(0.0, max_x);
+        let thumb_w = ((vw / (vw + max_x)) * track_w).clamp(32.0, track_w);
+        let travel = (track_w - thumb_w).max(1.0);
+        let thumb_left = (cur_x / max_x).clamp(0.0, 1.0) * travel;
+
+        let mut thumb_col = theme.text_primary;
+        thumb_col.a = if theme.is_dark { 0.24 } else { 0.22 };
+        let mut thumb_hover = theme.text_primary;
+        thumb_hover.a = if theme.is_dark { 0.50 } else { 0.45 };
+
+        let h_drag = handle.clone();
+        let h_track = handle.clone();
+        let track_left_px: f32 = handle.bounds().origin.x.into();
+
+        div()
+            .id(SharedString::from(format!("hscroll-track-{id}")))
+            .group("hscroll-grp")
+            .absolute()
+            .left(px(pad_h))
+            .right(px(pad_h + 10.0))
+            .bottom(px(2.0))
+            .h(px(10.0))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let mx: f32 = ev.position.x.into();
+                    let rel = (mx - track_left_px - pad_h - thumb_w * 0.5).clamp(0.0, travel);
+                    let target_x = (rel / travel) * max_x;
+                    let cur_y = h_track.offset().y;
+                    h_track.set_offset(point(px(-target_x), cur_y));
+                    this.dragging_h_scrollbar = Some((h_track.clone(), mx, target_x));
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("hscroll-thumb-{id}")))
+                    .absolute()
+                    .left(px(thumb_left))
+                    .bottom(px(1.5))
+                    .h(px(5.5))
+                    .w(px(thumb_w))
+                    .rounded_full()
+                    .bg(thumb_col)
+                    .group_hover("hscroll-grp", move |s| s.h(px(7.0)).bg(thumb_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let mx: f32 = ev.position.x.into();
+                            let start_x = (-f32::from(h_drag.offset().x)).clamp(0.0, max_x);
+                            this.dragging_h_scrollbar = Some((h_drag.clone(), mx, start_x));
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn persist(&mut self) {
         self.data.open_tabs = self.open_tabs.clone();
         self.data.active_req_id = self.active_req_id.clone();
         self.data.expanded_ids = self.expanded.iter().cloned().collect();
+        self.data.has_saved_expanded = true;
         self.dirty_ids.clear();
+        self.mcp_bridge
+            .set_active_context(self.data.active_workspace_id.clone(), self.active_req_id.clone());
         save_app_data_async(self.data.clone());
+    }
+
+    fn persist_ui_state(&mut self) {
+        self.data.open_tabs = self.open_tabs.clone();
+        self.data.active_req_id = self.active_req_id.clone();
+        self.data.expanded_ids = self.expanded.iter().cloned().collect();
+        self.mcp_bridge
+            .set_active_context(self.data.active_workspace_id.clone(), self.active_req_id.clone());
+        self.data.has_saved_expanded = true;
+        save_app_data_async(self.data.clone());
+    }
+
+    fn persist_sync(&mut self) {
+        self.data.open_tabs = self.open_tabs.clone();
+        self.data.active_req_id = self.active_req_id.clone();
+        self.data.expanded_ids = self.expanded.iter().cloned().collect();
+        self.data.has_saved_expanded = true;
+        self.dirty_ids.clear();
+        let _ = save_app_data(&self.data);
+    }
+
+    fn refresh_sidebar(&mut self, scope_node_id: Option<String>, cx: &mut Context<Self>) {
+        let cur_ws_id = self.data.active_workspace_id.clone();
+        let prev_expanded = self.expanded.clone();
+        let prev_tabs = self.open_tabs.clone();
+        let prev_active = self.active_req_id.clone();
+
+        let mut fresh = load_app_data();
+        if fresh.workspaces.iter().any(|w| w.id == cur_ws_id) {
+            fresh.active_workspace_id = cur_ws_id;
+        }
+        let scope_name = scope_node_id.as_deref().and_then(|sid| {
+            fresh
+                .workspaces
+                .iter()
+                .find(|w| w.id == fresh.active_workspace_id)
+                .and_then(|w| w.nodes.iter().find(|n| n.id == sid))
+                .map(|n| n.name.clone())
+        });
+
+        let mut valid_ids: HashSet<String> = HashSet::new();
+        let mut valid_req_ids: HashSet<String> = HashSet::new();
+        if let Some(ws) = fresh
+            .workspaces
+            .iter()
+            .find(|w| w.id == fresh.active_workspace_id)
+        {
+            for n in &ws.nodes {
+                valid_ids.insert(n.id.clone());
+                if n.is_request() {
+                    valid_req_ids.insert(n.id.clone());
+                }
+            }
+        }
+
+        self.data = fresh;
+        self.plugins = list_plugins();
+        self.expanded = prev_expanded
+            .into_iter()
+            .filter(|id| valid_ids.contains(id))
+            .collect();
+        self.open_tabs = prev_tabs
+            .into_iter()
+            .filter(|id| valid_req_ids.contains(id))
+            .collect();
+        self.active_req_id = prev_active.filter(|id| valid_req_ids.contains(id));
+        if self.active_req_id.is_none() {
+            self.active_req_id = self.open_tabs.first().cloned();
+        }
+        if let Some(ref fid) = self.active_folder_id
+            && !valid_ids.contains(fid)
+        {
+            self.active_folder_id = None;
+        }
+        let msg = if let Some(name) = scope_name {
+            format!("已刷新「{name}」")
+        } else {
+            "已刷新左侧目录与插件".to_string()
+        };
+        self.show_toast(msg, cx);
+        cx.notify();
+    }
+
+    fn sync_wm_draft_from_data(&mut self) {
+        self.wm_draft_text = self.data.watermark_text.clone();
+        self.wm_draft_subtitle = self.data.watermark_subtitle.clone();
+        self.wm_draft_style = self.data.watermark_style.clone();
+        self.wm_draft_sub_font = self.data.watermark_sub_font.clone();
+        self.wm_draft_divider = self.data.watermark_divider;
+        self.wm_draft_angle = self.data.watermark_angle;
+        self.wm_draft_opacity = self.data.watermark_opacity.clone();
+        self.wm_draft_density = self.data.watermark_density.clone();
+        self.wm_draft_size = self.data.watermark_size.clone();
+        self.wm_draft_mode = self.data.watermark_mode.clone();
+        self.wm_draft_custom_svg = self.data.watermark_custom_svg.clone();
+        self.wm_draft_over_modals = self.data.watermark_over_modals;
+        self.wm_draft_active_plugin_id = self.data.watermark_active_plugin_id.clone();
+        self.wm_open_dropdown = None;
+    }
+
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.lang_dropdown_open = false;
+        self.wm_open_dropdown = None;
+        self.active_field = ActiveField::None;
+        self.marked_range = None;
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.settings_open
+            || self.update_modal_open
+            || self.env_modal_open
+            || self.toolbox_open
+            || self.save_modal_open
+            || self.pending_delete_id.is_some()
+            || self.pending_close_tab_id.is_some()
+            || self.power_modal_open
+            || self.find_replace_open
+            || self.shortcuts_open
+            || self.codegen_modal_open
+            || self.cookies_modal_open
+            || self.model_gen_modal_open
+            || self.trash_modal_open
+            || self.prod_confirm_open
+            || self.cmd_palette_open
+            || self.field_note_modal.is_some()
+    }
+
+    fn refresh_native_menus(&self, cx: &mut Context<Self>) {
+        let lang = &self.data.language;
+        let mut app_items = vec![
+            MenuItem::action(tr(lang, "偏好设置...", "Preferences..."), OpenSettings),
+            MenuItem::separator(),
+        ];
+        #[cfg(target_os = "macos")]
+        {
+            app_items.push(MenuItem::os_submenu(
+                "Services",
+                gpui::SystemMenuType::Services,
+            ));
+            app_items.push(MenuItem::separator());
+        }
+        app_items.push(MenuItem::action(
+            tr(lang, "退出 WePost", "Quit WePost"),
+            QuitApp,
+        ));
+        cx.set_menus(vec![
+            Menu::new("WePost").items(app_items),
+            Menu::new("Edit").items(vec![MenuItem::separator()]),
+            Menu::new("Window").items(vec![MenuItem::separator()]),
+        ]);
     }
 
     fn set_active_field(&mut self, field: ActiveField) {
         self.body_sel_anchor = None;
         self.body_sel_end = None;
         self.body_selecting = false;
+        self.marked_range = None;
         self.active_field = field;
         let len = self
             .current_field_text()
@@ -962,6 +1480,14 @@ impl WePostApp {
         }
     }
 
+    fn safe_byte_to_char(s: &str, byte_idx: usize) -> usize {
+        let mut bi = byte_idx.min(s.len());
+        while bi > 0 && !s.is_char_boundary(bi) {
+            bi -= 1;
+        }
+        s[..bi].chars().count()
+    }
+
     fn render_with_caret_el(
         &self,
         text: &str,
@@ -970,9 +1496,95 @@ impl WePostApp {
     ) -> gpui::AnyElement {
         let len = text.chars().count();
         let is_single_line = !text.contains('\n');
+        let accent_theme = theme_for(self.data.dark_mode, &self.data.theme_preset);
+        let caret_color = accent_theme.accent;
+        let sel_color = accent_theme.accent_ring;
 
         if !is_single_line {
-            return div().child(text.to_string()).into_any_element();
+            let pos = self.cursor_pos.min(len);
+            let sel = self
+                .body_selection_range()
+                .map(|(s, e)| (s.min(len), e.min(len)));
+            let mut offset = 0usize;
+            let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(lines.into_iter().enumerate().map(|(li, line)| {
+                    let line_len = line.chars().count();
+                    let line_start = offset;
+                    let line_end = line_start + line_len;
+                    offset = line_end + 1;
+
+                    let caret_col = if focused && pos >= line_start && pos <= line_end {
+                        Some(pos - line_start)
+                    } else {
+                        None
+                    };
+                    let line_sel = sel.and_then(|(s, e)| {
+                        let a = s.max(line_start);
+                        let b = e.min(line_end);
+                        if a < b {
+                            Some((a - line_start, b - line_start))
+                        } else {
+                            None
+                        }
+                    });
+                    let line_click_start = line_start;
+                    let line_click_len = line_len;
+                    let mut row = div()
+                        .id(SharedString::from(format!("ml-ed-row-{li}")))
+                        .w_full()
+                        .min_h(px(17.0))
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus_handle, cx);
+                                let target = line_click_start + line_click_len;
+                                this.cursor_pos = target;
+                                this.body_sel_anchor = Some(target);
+                                this.body_sel_end = Some(target);
+                                this.body_selecting = false;
+                                cx.notify();
+                            }),
+                        );
+                    if let Some((sa, sb)) = line_sel {
+                        let pre: String = line.chars().take(sa).collect();
+                        let mid: String = line.chars().skip(sa).take(sb - sa).collect();
+                        let post: String = line.chars().skip(sb).collect();
+                        row = row
+                            .child(pre)
+                            .child(div().bg(sel_color).rounded(px(2.0)).child(mid))
+                            .child(post);
+                    } else if let Some(cc) = caret_col {
+                        let pre: String = line.chars().take(cc).collect();
+                        let post: String = line.chars().skip(cc).collect();
+                        row = row
+                            .child(pre)
+                            .child(
+                                div()
+                                    .w(px(1.5))
+                                    .h(px(14.5))
+                                    .rounded(px(1.0))
+                                    .bg(caret_color),
+                            )
+                            .child(post);
+                    } else {
+                        row = row.child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line
+                        });
+                    }
+                    row
+                }))
+                .into_any_element();
         }
 
         let char_to_byte = |s: &str, ci: usize| -> usize {
@@ -1026,7 +1638,7 @@ impl WePostApp {
                             this.active_input_origin_x.set(left_x);
                             let rel_x = (click_x - left_x).max(0.0);
                             let bi = shaped.closest_index_for_x(px(rel_x)).min(text_down.len());
-                            text_down[..bi].chars().count().min(len)
+                            Self::safe_byte_to_char(&text_down, bi).min(len)
                         } else {
                             let rel_x = (click_x - this.active_input_origin_x.get()).max(0.0);
                             x_to_char_col_proportional(&text_down, rel_x, 13.0).min(len)
@@ -1099,19 +1711,24 @@ impl WePostApp {
                     move |bounds, sel_px, window, _| {
                         if let Some((x0, x1)) = sel_px {
                             let w = (x1 - x0).max(2.0);
-                            let mut quad = gpui::fill(
-                                gpui::Bounds::new(
-                                    gpui::Point::new(
-                                        bounds.origin.x + px(x0),
-                                        bounds.origin.y + px(0.5),
-                                    ),
-                                    gpui::Size::new(
-                                        px(w),
-                                        (bounds.size.height - px(1.0)).max(px(14.0)),
-                                    ),
+                            let sel_bounds = gpui::Bounds::new(
+                                gpui::Point::new(
+                                    bounds.origin.x + px(x0),
+                                    bounds.origin.y + px(0.5),
                                 ),
-                                gpui::rgba(0x6366f148),
+                                gpui::Size::new(
+                                    px(w),
+                                    (bounds.size.height - px(1.0)).max(px(14.0)),
+                                ),
                             );
+                            set_last_caret_bounds(gpui::Bounds::new(
+                                gpui::Point::new(
+                                    bounds.origin.x + px(x1),
+                                    bounds.origin.y + px(0.5),
+                                ),
+                                gpui::Size::new(px(1.5), (bounds.size.height - px(1.0)).max(px(14.0))),
+                            ));
+                            let mut quad = gpui::fill(sel_bounds, sel_color);
                             quad.corner_radii = px(2.5).into();
                             window.paint_quad(quad);
                         }
@@ -1125,10 +1742,26 @@ impl WePostApp {
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.focus_handle, cx);
-                    if ev.click_count >= 2 {
+                    if ev.click_count >= 3 {
                         this.body_sel_anchor = Some(0);
                         this.body_sel_end = Some(len);
                         this.cursor_pos = len;
+                        this.body_selecting = false;
+                    } else if ev.click_count == 2 {
+                        let click_x: f32 = ev.position.x.into();
+                        let col = if let Ok(g) = probe_down.lock()
+                            && let Some((left_x, ref shaped)) = *g
+                        {
+                            let rel_x = (click_x - left_x).max(0.0);
+                            let bi = shaped.closest_index_for_x(px(rel_x)).min(text_down.len());
+                            Self::safe_byte_to_char(&text_down, bi).min(len)
+                        } else {
+                            this.cursor_pos.min(len)
+                        };
+                        let (ws, we) = word_bounds_at(&text_down, col);
+                        this.body_sel_anchor = Some(ws);
+                        this.body_sel_end = Some(we);
+                        this.cursor_pos = we;
                         this.body_selecting = false;
                     } else {
                         let click_x: f32 = ev.position.x.into();
@@ -1138,7 +1771,7 @@ impl WePostApp {
                             this.active_input_origin_x.set(left_x);
                             let rel_x = (click_x - left_x).max(0.0);
                             let bi = shaped.closest_index_for_x(px(rel_x)).min(text_down.len());
-                            text_down[..bi].chars().count().min(len)
+                            Self::safe_byte_to_char(&text_down, bi).min(len)
                         } else {
                             let rel_x = (click_x - this.active_input_origin_x.get()).max(0.0);
                             x_to_char_col_proportional(&text_down, rel_x, 13.0).min(len)
@@ -1169,16 +1802,15 @@ impl WePostApp {
                                 let cx_px = caret_x_paint.lock().map(|g| *g).unwrap_or(0.0);
                                 let caret_h = px(15.0).min(bounds.size.height.max(px(15.0)));
                                 let top_pad = ((bounds.size.height - caret_h) * 0.5).max(px(0.0));
-                                let mut quad = gpui::fill(
-                                    gpui::Bounds::new(
-                                        gpui::Point::new(
-                                            bounds.origin.x + px(cx_px) - px(0.75),
-                                            bounds.origin.y + top_pad,
-                                        ),
-                                        gpui::Size::new(px(1.5), caret_h),
+                                let caret_bounds = gpui::Bounds::new(
+                                    gpui::Point::new(
+                                        bounds.origin.x + px(cx_px) - px(0.75),
+                                        bounds.origin.y + top_pad,
                                     ),
-                                    gpui::rgba(0x6366f1ff),
+                                    gpui::Size::new(px(1.5), caret_h),
                                 );
+                                set_last_caret_bounds(caret_bounds);
+                                let mut quad = gpui::fill(caret_bounds, caret_color);
                                 quad.corner_radii = px(1.0).into();
                                 window.paint_quad(quad);
                             },
@@ -1201,14 +1833,16 @@ impl WePostApp {
             return;
         }
         if let Some(cur) = self.current_field_text() {
+            let req_scope = self.active_req_id.clone();
             let need_push = self
                 .undo_stack
                 .last()
-                .map(|(f, s)| f != &self.active_field || s != &cur)
+                .map(|(r, f, s, _)| r != &req_scope || f != &self.active_field || s != &cur)
                 .unwrap_or(true);
             if need_push {
-                self.undo_stack.push((self.active_field.clone(), cur));
-                if self.undo_stack.len() > 80 {
+                self.undo_stack
+                    .push((req_scope, self.active_field.clone(), cur, self.cursor_pos));
+                if self.undo_stack.len() > 120 {
                     self.undo_stack.remove(0);
                 }
                 self.redo_stack.clear();
@@ -1339,27 +1973,39 @@ impl WePostApp {
     }
 
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
-        if let Some((field, prev)) = self.undo_stack.pop() {
+        let cur_req = self.active_req_id.clone();
+        if let Some(idx) = self.undo_stack.iter().rposition(|(r, _, _, _)| r == &cur_req) {
+            let (req_scope, field, prev, prev_cursor) = self.undo_stack.remove(idx);
             if let Some(cur) = self.current_field_text() {
-                self.redo_stack.push((self.active_field.clone(), cur));
+                self.redo_stack
+                    .push((req_scope, self.active_field.clone(), cur, self.cursor_pos));
             }
             self.active_field = field;
+            self.marked_range = None;
+            self.body_sel_anchor = None;
+            self.body_sel_end = None;
             let prev_len = prev.chars().count();
             self.mutate_active_field(|s| *s = prev);
-            self.cursor_pos = prev_len;
+            self.cursor_pos = prev_cursor.min(prev_len);
             cx.notify();
         }
     }
 
     fn redo_edit(&mut self, cx: &mut Context<Self>) {
-        if let Some((field, next)) = self.redo_stack.pop() {
+        let cur_req = self.active_req_id.clone();
+        if let Some(idx) = self.redo_stack.iter().rposition(|(r, _, _, _)| r == &cur_req) {
+            let (req_scope, field, next, next_cursor) = self.redo_stack.remove(idx);
             if let Some(cur) = self.current_field_text() {
-                self.undo_stack.push((self.active_field.clone(), cur));
+                self.undo_stack
+                    .push((req_scope, self.active_field.clone(), cur, self.cursor_pos));
             }
             self.active_field = field;
+            self.marked_range = None;
+            self.body_sel_anchor = None;
+            self.body_sel_end = None;
             let next_len = next.chars().count();
             self.mutate_active_field(|s| *s = next);
-            self.cursor_pos = next_len;
+            self.cursor_pos = next_cursor.min(next_len);
             cx.notify();
         }
     }
@@ -1523,11 +2169,14 @@ impl WePostApp {
         }
         self.active_req_id = Some(id);
         self.active_field = ActiveField::None;
+        self.marked_range = None;
         self.popup_menu = PopupMenu::None;
         self.docs_mode = DocsMode::Preview;
         self.resp_sel_anchor = None;
         self.resp_sel_end = None;
         self.resp_selecting = false;
+        self.resp_folded_lines.clear();
+        self.json_collapsed.clear();
         let method_upper = self
             .active_request()
             .map(|r| r.method_str().to_ascii_uppercase())
@@ -1537,29 +2186,53 @@ impl WePostApp {
             "POST" | "PUT" | "PATCH" | "GQL" | "GRPC" | "WS" => ReqTab::Body,
             _ => ReqTab::Params,
         };
+        self.persist_ui_state();
         cx.notify();
     }
 
     fn close_other_tabs_except(&mut self, keep_id: &str, cx: &mut Context<Self>) {
+        let closing: Vec<String> = self
+            .open_tabs
+            .iter()
+            .filter(|t| t.as_str() != keep_id)
+            .cloned()
+            .collect();
+        for cid in closing {
+            if !self.closed_tabs.contains(&cid) {
+                self.closed_tabs.push(cid);
+            }
+        }
         self.open_tabs.retain(|t| t == keep_id);
         self.active_req_id = Some(keep_id.to_string());
+        self.persist_ui_state();
         self.show_toast("已关闭其他标签页", cx);
     }
 
     fn close_tabs_to_right(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(pos) = self.open_tabs.iter().position(|t| t == id) {
+            for cid in self.open_tabs.iter().skip(pos + 1).cloned() {
+                if !self.closed_tabs.contains(&cid) {
+                    self.closed_tabs.push(cid);
+                }
+            }
             self.open_tabs.truncate(pos + 1);
             if let Some(act) = &self.active_req_id
                 && !self.open_tabs.contains(act) {
                     self.active_req_id = Some(id.to_string());
                 }
+            self.persist_ui_state();
             self.show_toast("已关闭右侧标签页", cx);
         }
     }
 
     fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
-        self.open_tabs.clear();
+        for cid in self.open_tabs.drain(..) {
+            if !self.closed_tabs.contains(&cid) {
+                self.closed_tabs.push(cid);
+            }
+        }
         self.active_req_id = None;
+        self.persist_ui_state();
         self.show_toast("已关闭全部标签页", cx);
     }
 
@@ -2404,10 +3077,10 @@ impl WePostApp {
                     ReqTab::Params,
                     if is_plugin { ReqTab::Plugin } else { ReqTab::Body },
                     ReqTab::Headers,
-                    ReqTab::Auth,
                 ];
                 for (key, t) in [
                     ("scripts", ReqTab::Scripts),
+                    ("auth", ReqTab::Auth),
                     ("docs", ReqTab::Docs),
                     ("example", ReqTab::Example),
                 ] {
@@ -2490,6 +3163,7 @@ impl WePostApp {
                 self.closed_tabs.remove(0);
             }
         }
+        self.persist_ui_state();
         cx.notify();
     }
 
@@ -2700,13 +3374,13 @@ impl WePostApp {
         for rn in removed_nodes {
             self.data.trash.insert(0, rn);
         }
-        self.data.trash.truncate(100);
+        self.data.trash.truncate(200);
         for rid in &all_ids {
             self.dirty_ids.remove(rid);
             self.responses.remove(rid);
             self.script_results.remove(rid);
             self.expanded.remove(rid);
-            self.close_tab(rid, cx);
+            self.force_close_tab(rid, cx);
         }
         self.pending_delete_id = None;
         self.persist();
@@ -2720,8 +3394,34 @@ impl WePostApp {
     fn cancel_active_request(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.active_req_id.clone() {
             self.in_flight_tasks.remove(&id);
-            self.responses.insert(id, ResponseState::Idle);
-            self.show_toast("已取消请求", cx);
+            if let Some(abort) = self.in_flight_aborts.remove(&id) {
+                abort.abort();
+            }
+            // If we already received streamed AI tokens, keep partial content & TTFT intact!
+            let kept_partial = match self.responses.get_mut(&id) {
+                Some(ResponseState::Success(res)) if res.ai_metrics.is_some() => {
+                    res.status_text = "Stopped".to_string();
+                    if let Some(ai) = res.ai_metrics.as_mut() {
+                        ai.is_streaming = false;
+                        if ai.finish_reason.is_none() {
+                            ai.finish_reason = Some("cancelled".to_string());
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if !kept_partial {
+                self.responses.insert(id, ResponseState::Idle);
+            }
+            self.show_toast(
+                if kept_partial {
+                    "已停止流式生成（已保留当前输出）"
+                } else {
+                    "已取消请求"
+                },
+                cx,
+            );
         }
     }
 
@@ -2826,22 +3526,88 @@ impl WePostApp {
         cx.notify();
     }
 
-    fn format_request_json(&mut self, cx: &mut Context<Self>) {
+    fn format_request_body(&mut self, cx: &mut Context<Self>) {
         let Some(req) = self.active_request_mut() else {
             return;
         };
+        let method = req.method_str().to_ascii_uppercase();
+        let mode = req.body_type_str().to_ascii_lowercase();
         let raw = req.body.clone().unwrap_or_default();
-        match serde_json::from_str::<serde_json::Value>(raw.trim()) {
-            Ok(val) => {
-                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+
+        if method == "GQL" {
+            let formatted_q = format_graphql_pretty(&raw);
+            req.body = Some(formatted_q);
+            // Also format GraphQL variables JSON if present
+            if let Some(map) = req.plugin_payload.as_mut()
+                && let Some(vars) = map.get("graphql_variables").and_then(|v| v.as_str())
+                && !vars.trim().is_empty()
+                && let Ok(pretty_v) = format_json_pretty(vars)
+            {
+                map.insert(
+                    "graphql_variables".to_string(),
+                    serde_json::Value::String(pretty_v),
+                );
+            }
+            self.mark_active_dirty();
+            self.status_toast = Some("已格式化 GraphQL".to_string());
+            cx.notify();
+            return;
+        }
+
+        if method == "GRPC" || mode == "json" {
+            match format_json_pretty(&raw) {
+                Ok(pretty) => {
                     req.body = Some(pretty);
                     self.mark_active_dirty();
                     self.status_toast = Some("已格式化 JSON".to_string());
                 }
+                Err(e) => {
+                    self.status_toast = Some(format!("JSON 语法错误: {e}"));
+                }
             }
-            Err(e) => {
-                self.status_toast = Some(format!("JSON 语法错误: {e}"));
+            cx.notify();
+            return;
+        }
+
+        if mode == "xml" {
+            match format_xml_pretty(&raw) {
+                Ok(pretty) => {
+                    req.body = Some(pretty);
+                    self.mark_active_dirty();
+                    self.status_toast = Some("已格式化 XML".to_string());
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("XML 语法错误: {e}"));
+                }
             }
+            cx.notify();
+            return;
+        }
+
+        // Text / auto-detect fallback
+        let trimmed = raw.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(pretty) = format_json_pretty(trimmed)
+        {
+            req.body = Some(pretty);
+            self.mark_active_dirty();
+            self.status_toast = Some("已格式化 JSON".to_string());
+        } else if trimmed.starts_with('<')
+            && let Ok(pretty) = format_xml_pretty(trimmed)
+        {
+            req.body = Some(pretty);
+            self.mark_active_dirty();
+            self.status_toast = Some("已格式化 XML".to_string());
+        } else {
+            let cleaned: String = raw
+                .replace("\r\n", "\n")
+                .lines()
+                .map(|l| l.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
+            req.body = Some(cleaned);
+            self.mark_active_dirty();
+            self.status_toast = Some("已整理文本格式".to_string());
         }
         cx.notify();
     }
@@ -3035,37 +3801,48 @@ impl WePostApp {
         let timeout_secs = self.data.timeout_secs;
         let verify_ssl = self.data.verify_ssl;
         let req_id_task = req_id.clone();
+        // Cancel any previous in-flight abort handle for this request
+        if let Some(prev_abort) = self.in_flight_aborts.remove(&req_id) {
+            prev_abort.abort();
+        }
+        let rt_spawn = Arc::clone(&rt);
+        let join_handle = rt_spawn.spawn(async move {
+            if is_plugin {
+                drop(stream_tx);
+                let env_vars = env.map(|e| e.vars).unwrap_or_default();
+                execute_plugin_node(node, all_nodes, env_vars, proxy_mode, proxy_config).await
+            } else {
+                execute_request_with_options(
+                    node,
+                    env,
+                    proxy_mode,
+                    proxy_config,
+                    &cookies,
+                    timeout_secs,
+                    verify_ssl,
+                    Some(stream_tx),
+                )
+                .await
+            }
+        });
+        self.in_flight_aborts
+            .insert(req_id.clone(), join_handle.abort_handle());
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if is_plugin {
-                        drop(stream_tx);
-                        let env_vars = env.map(|e| e.vars).unwrap_or_default();
-                        rt.block_on(execute_plugin_node(
-                            node,
-                            all_nodes,
-                            env_vars,
-                            proxy_mode,
-                            proxy_config,
-                        ))
-                    } else {
-                        rt.block_on(execute_request_with_options(
-                            node,
-                            env,
-                            proxy_mode,
-                            proxy_config,
-                            &cookies,
-                            timeout_secs,
-                            verify_ssl,
-                            Some(stream_tx),
-                        ))
-                    }
+                    rt.block_on(async move {
+                        match join_handle.await {
+                            Ok(res) => res,
+                            Err(_) => Err("请求已取消".to_string()),
+                        }
+                    })
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.in_flight_tasks.remove(&req_id);
+                app.in_flight_aborts.remove(&req_id);
                 match result {
                     Ok(data) => {
                         // Auto-capture Set-Cookie headers into Cookie Jar
@@ -3110,7 +3887,15 @@ impl WePostApp {
                             combined_res.assertions = post_res.assertions;
                             combined_res.logs.extend(post_res.logs);
                         }
+                        let mut assertions_snap = Vec::new();
+                        let mut logs_snap = Vec::new();
                         if !combined_res.assertions.is_empty() || !combined_res.logs.is_empty() {
+                            assertions_snap = combined_res
+                                .assertions
+                                .iter()
+                                .map(|a| (a.name.clone(), a.passed, a.message.clone()))
+                                .collect();
+                            logs_snap = combined_res.logs.clone();
                             app.script_results.insert(req_id.clone(), combined_res);
                         } else {
                             app.script_results.remove(&req_id);
@@ -3125,6 +3910,23 @@ impl WePostApp {
                             .and_then(|w| w.nodes.iter().find(|n| n.id == req_id))
                             .map(|n| (n.name.clone(), n.method_str().to_string()))
                             .unwrap_or_else(|| ("Request".to_string(), "GET".to_string()));
+                        app.mcp_bridge.record_response(CachedResponseSnapshot {
+                            req_id: req_id.clone(),
+                            req_name: req_meta.0.clone(),
+                            method: req_meta.1.clone(),
+                            url: data.final_url.clone(),
+                            status: data.status,
+                            status_text: data.status_text.clone(),
+                            duration_ms: data.duration_ms as u128,
+                            size_bytes: data.size_bytes,
+                            headers: data.headers.clone(),
+                            body: data.formatted_body.clone(),
+                            truncated: false,
+                            timestamp_ms: ts,
+                            error: None,
+                            assertions: assertions_snap,
+                            script_logs: logs_snap,
+                        });
                         app.data.history.insert(
                             0,
                             HistoryEntry {
@@ -3141,11 +3943,46 @@ impl WePostApp {
                             },
                         );
                         app.data.history.truncate(100);
+                        app.response_seq = app.response_seq.wrapping_add(1);
                         app.responses
                             .insert(req_id.clone(), ResponseState::Success(Box::new(data)));
-                        let _ = save_app_data(&app.data);
+                        app.persist();
                     }
                     Err(err) => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let (rname, rmethod, rurl) = app
+                            .active_workspace()
+                            .and_then(|w| w.nodes.iter().find(|n| n.id == req_id))
+                            .map(|n| {
+                                (
+                                    n.name.clone(),
+                                    n.method_str().to_string(),
+                                    n.url_str().to_string(),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Request".to_string(), "GET".to_string(), String::new())
+                            });
+                        app.mcp_bridge.record_response(CachedResponseSnapshot {
+                            req_id: req_id.clone(),
+                            req_name: rname,
+                            method: rmethod,
+                            url: rurl,
+                            status: 0,
+                            status_text: "Error".to_string(),
+                            duration_ms: 0,
+                            size_bytes: 0,
+                            headers: Vec::new(),
+                            body: String::new(),
+                            truncated: false,
+                            timestamp_ms: ts,
+                            error: Some(err.clone()),
+                            assertions: Vec::new(),
+                            script_logs: Vec::new(),
+                        });
                         app.responses
                             .insert(req_id.clone(), ResponseState::Error(err));
                     }
@@ -3294,30 +4131,101 @@ impl WePostApp {
         .detach();
     }
 
+    fn insert_imported_nodes(
+        &mut self,
+        nodes: Vec<TreeNode>,
+        kind: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let col_id = nodes.first().map(|n| n.id.clone());
+        let req_count = nodes.iter().filter(|n| n.is_request()).count();
+        let first_req = nodes.iter().find(|n| n.is_request()).map(|n| n.id.clone());
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.nodes.extend(nodes);
+        }
+        if let Some(cid) = col_id {
+            self.expanded.insert(cid);
+        }
+        self.persist();
+        if let Some(rid) = first_req {
+            self.select_request(rid, cx);
+        }
+        self.show_toast(format!("已从 {kind} 导入 {req_count} 个接口"), cx);
+    }
+
     fn import_postman_or_openapi_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-            self.show_toast("剪贴板为空，请先复制 Postman 或 OpenAPI JSON", cx);
+            self.show_toast(
+                "剪贴板为空，请先复制 Postman / Apifox / Bruno / OpenAPI / cURL 内容",
+                cx,
+            );
             return;
         };
-        match import_postman_or_openapi(&text) {
-            Ok((nodes, kind)) => {
-                let col_id = nodes.first().map(|n| n.id.clone());
-                let req_count = nodes.iter().filter(|n| n.is_request()).count();
-                let first_req = nodes.iter().find(|n| n.is_request()).map(|n| n.id.clone());
-                if let Some(ws) = self.active_workspace_mut() {
-                    ws.nodes.extend(nodes);
-                }
-                if let Some(cid) = col_id {
-                    self.expanded.insert(cid);
-                }
-                self.persist();
-                if let Some(rid) = first_req {
-                    self.select_request(rid, cx);
-                }
-                self.show_toast(format!("已从 {kind} 导入 {req_count} 个接口"), cx);
-            }
+        let trimmed = text.trim();
+        if trimmed.to_lowercase().starts_with("curl ") {
+            self.import_curl_from_clipboard(cx);
+            return;
+        }
+        match import_postman_or_openapi(trimmed) {
+            Ok((nodes, kind)) => self.insert_imported_nodes(nodes, kind, cx),
             Err(e) => self.show_toast(e, cx),
         }
+    }
+
+    fn prompt_import_file_or_dir(
+        &mut self,
+        prompt_title: &'static str,
+        files: bool,
+        directories: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files,
+            directories,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first().cloned()
+            {
+                let res = if p.is_dir() && !files {
+                    import_bruno_dir(&p)
+                } else {
+                    import_from_path(&p)
+                };
+                let _ = cx.update(|cx| {
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok((nodes, kind)) => app.insert_imported_nodes(nodes, kind, cx),
+                        Err(e) => app.show_toast(e, cx),
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_import_git_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 WePost Git 协作导出目录".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.first().cloned()
+            {
+                let res = import_workspace_git_dir(&dir);
+                let _ = cx.update(|cx| {
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(nodes) => app.insert_imported_nodes(nodes, "Git 目录", cx),
+                        Err(e) => app.show_toast(e, cx),
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     fn execute_grpc_node(&mut self, node: TreeNode, cx: &mut Context<Self>) {
@@ -3401,11 +4309,49 @@ impl WePostApp {
                                 req_id: Some(req_id_bg.clone()),
                             },
                         );
+                        app.mcp_bridge.record_response(CachedResponseSnapshot {
+                            req_id: req_id_bg.clone(),
+                            req_name: req_name.clone(),
+                            method: "GRPC".to_string(),
+                            url: data.final_url.clone(),
+                            status: data.status,
+                            status_text: data.status_text.clone(),
+                            duration_ms: data.duration_ms as u128,
+                            size_bytes: data.size_bytes,
+                            headers: data.headers.clone(),
+                            body: data.formatted_body.clone(),
+                            truncated: false,
+                            timestamp_ms: ts,
+                            error: None,
+                            assertions: Vec::new(),
+                            script_logs: Vec::new(),
+                        });
                         app.data.history.truncate(200);
                         app.responses
                             .insert(req_id_bg.clone(), ResponseState::Success(Box::new(data)));
                     }
                     Err(err) => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        app.mcp_bridge.record_response(CachedResponseSnapshot {
+                            req_id: req_id_bg.clone(),
+                            req_name: req_name.clone(),
+                            method: "GRPC".to_string(),
+                            url: String::new(),
+                            status: 0,
+                            status_text: "Error".to_string(),
+                            duration_ms: 0,
+                            size_bytes: 0,
+                            headers: Vec::new(),
+                            body: String::new(),
+                            truncated: false,
+                            timestamp_ms: ts,
+                            error: Some(err.clone()),
+                            assertions: Vec::new(),
+                            script_logs: Vec::new(),
+                        });
                         app.responses
                             .insert(req_id_bg.clone(), ResponseState::Error(err));
                     }
@@ -3476,35 +4422,44 @@ impl WePostApp {
             .and_then(|m| m.get("grpc_plaintext"))
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        match grpc_engine::reflect_grpc_services(&url, plaintext) {
-            Ok(list) => {
-                let count = list.len();
-                self.grpc_discovered_methods = list
-                    .into_iter()
-                    .map(|full| {
-                        let (svc, m) = full.split_once('/').unwrap_or((&full, ""));
-                        grpc_engine::GrpcMethodDef {
-                            service: svc.to_string(),
-                            method: m.to_string(),
-                            full_name: full,
-                            request_type: String::new(),
-                            response_type: String::new(),
-                            sample_json: "{\n  \n}".to_string(),
-                        }
-                    })
-                    .collect();
-                if let Some(first) = self.grpc_discovered_methods.first().cloned()
-                    && let Some(req_mut) = self.active_request_mut() {
+        self.show_toast("正在执行 gRPC 反射探测...", cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { grpc_engine::reflect_grpc_services(&url, plaintext) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(list) => {
+                    let count = list.len();
+                    app.grpc_discovered_methods = list
+                        .into_iter()
+                        .map(|full| {
+                            let (svc, m) = full.split_once('/').unwrap_or((&full, ""));
+                            grpc_engine::GrpcMethodDef {
+                                service: svc.to_string(),
+                                method: m.to_string(),
+                                full_name: full,
+                                request_type: String::new(),
+                                response_type: String::new(),
+                                sample_json: "{\n  \n}".to_string(),
+                            }
+                        })
+                        .collect();
+                    if let Some(first) = app.grpc_discovered_methods.first().cloned()
+                        && let Some(req_mut) = app.active_request_mut()
+                    {
                         let map = req_mut.plugin_payload.get_or_insert_with(HashMap::new);
                         map.insert(
                             "grpc_method".to_string(),
                             serde_json::Value::String(first.full_name),
                         );
                     }
-                self.show_toast(format!("gRPC 反射成功，发现 {count} 个方法"), cx);
-            }
-            Err(e) => self.show_toast(e, cx),
-        }
+                    app.show_toast(format!("gRPC 反射成功，发现 {count} 个方法"), cx);
+                }
+                Err(e) => app.show_toast(e, cx),
+            });
+        })
+        .detach();
     }
 
     fn start_realtime_session(&mut self, node: TreeNode, cx: &mut Context<Self>) {
@@ -3601,57 +4556,128 @@ impl WePostApp {
         }
     }
 
-    fn export_workspace_format(&mut self, fmt: &str, cx: &mut Context<Self>) {
-        let Some(ws) = self.active_workspace().cloned() else {
-            return;
-        };
+    fn export_scoped_workspace_format(
+        &mut self,
+        ws: &WorkspaceRecord,
+        fmt: &str,
+        cx: &mut Context<Self>,
+    ) {
         let safe_name: String = ws
             .name
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
+        let safe_name = if safe_name.trim_matches('_').is_empty() {
+            "wepost_export".to_string()
+        } else {
+            safe_name
+        };
         let (content, filename, label) = match fmt {
             "postman" => (
-                export_postman_v21(&ws),
+                export_postman_v21(ws),
                 format!("{safe_name}.postman_collection.json"),
                 "Postman v2.1 JSON",
             ),
             "openapi" => (
-                export_openapi_3(&ws),
+                export_openapi_3(ws),
                 format!("{safe_name}.openapi.json"),
                 "OpenAPI 3.0 JSON",
             ),
+            "wepost" => (
+                export_wepost_json(ws),
+                format!("{safe_name}.wepost.json"),
+                "WePost 原生备份",
+            ),
             _ => (
-                export_markdown_docs(&ws),
+                export_markdown_docs(ws),
                 format!("{safe_name}.api.md"),
                 "Markdown API 文档",
             ),
         };
         let out_dir = dirs::download_dir().unwrap_or_else(storage::app_data_dir);
-        let out_path = out_dir.join(&filename);
-        match std::fs::write(&out_path, content) {
-            Ok(()) => {
-                let p = out_path.display().to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
-                self.show_toast(format!("已导出 {label} 至 Downloads/{filename}（路径已复制）"), cx);
+        let rx = cx.prompt_for_new_path(&out_dir, Some(&filename));
+        let label_s = label.to_string();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(out_path))) = rx.await {
+                let write_res = std::fs::write(&out_path, content);
+                let _ = cx.update(|cx| {
+                    let _ = this.update(cx, |app, cx| match write_res {
+                        Ok(()) => {
+                            let fname = out_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&filename)
+                                .to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                out_path.display().to_string(),
+                            ));
+                            cx.reveal_path(&out_path);
+                            app.show_toast(format!("已导出 {label_s}：{fname}"), cx);
+                        }
+                        Err(e) => app.show_toast(format!("导出失败: {e}"), cx),
+                    });
+                });
             }
-            Err(e) => self.show_toast(format!("导出失败: {e}"), cx),
-        }
+        })
+        .detach();
+    }
+
+    fn export_workspace_format(&mut self, fmt: &str, cx: &mut Context<Self>) {
+        let Some(ws) = self.active_workspace().cloned() else {
+            return;
+        };
+        self.export_scoped_workspace_format(&ws, fmt, cx);
+    }
+
+    fn export_node_format(&mut self, node_id: &str, fmt: &str, cx: &mut Context<Self>) {
+        let Some(scoped) = self
+            .active_workspace()
+            .and_then(|ws| build_scoped_workspace(ws, node_id))
+        else {
+            self.show_toast("未找到要导出的节点", cx);
+            return;
+        };
+        self.export_scoped_workspace_format(&scoped, fmt, cx);
     }
 
     fn export_git_folder(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = self.active_workspace().cloned() else {
             return;
         };
-        let out_dir = storage::app_data_dir().join("git-export").join(&ws.id);
-        match export_workspace_git_dir(&ws, &out_dir) {
-            Ok(n) => {
-                let path_str = out_dir.display().to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(path_str.clone()));
-                self.show_toast(format!("已导出 {n} 个接口到 Git 目录（路径已复制）"), cx);
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 Git 友好型目录导出位置".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(chosen_dir) = paths.first().cloned()
+            {
+                let res = export_workspace_git_dir(&ws, &chosen_dir);
+                let _ = cx.update(|cx| {
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(n) => {
+                            let path_str = chosen_dir.display().to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(path_str));
+                            cx.reveal_path(&chosen_dir);
+                            app.show_toast(
+                                format!("已导出 {n} 个接口到所选 Git 目录（路径已复制）"),
+                                cx,
+                            );
+                        }
+                        Err(e) => app.show_toast(e, cx),
+                    });
+                });
             }
-            Err(e) => self.show_toast(e, cx),
-        }
+        })
+        .detach();
     }
 
     fn toggle_mcp_server(&mut self, cx: &mut Context<Self>) {
@@ -3665,11 +4691,15 @@ impl WePostApp {
         if next {
             self.mcp_running_flag.store(true, Ordering::Relaxed);
             let flag = Arc::clone(&self.mcp_running_flag);
+            let bridge = Arc::clone(&self.mcp_bridge);
             let rt = Arc::clone(&self.rt);
             rt.spawn(async move {
-                let _ = run_mcp_http_server(port, flag).await;
+                let _ = run_mcp_http_server(port, flag, bridge).await;
             });
-            self.show_toast(format!("内置 MCP Server 已启动: http://127.0.0.1:{port}"), cx);
+            self.show_toast(
+                format!("内置 MCP Server 已启动: http://127.0.0.1:{port}（12 个 AI 工具就绪）"),
+                cx,
+            );
         } else {
             self.mcp_running_flag.store(false, Ordering::Relaxed);
             self.show_toast("内置 MCP Server 已停止", cx);
@@ -3677,8 +4707,219 @@ impl WePostApp {
         self.persist();
     }
 
+    /// Apply live mutations pushed by external AI agents via MCP straight into the running UI.
+    fn apply_mcp_mutations(&mut self, cx: &mut Context<Self>) {
+        let mutations = self.mcp_bridge.drain_mutations();
+        if mutations.is_empty() {
+            return;
+        }
+        let mut toast_msg: Option<String> = None;
+        for m in mutations {
+            match m {
+                McpUiMutation::UpdateFieldNotes {
+                    req_id,
+                    notes,
+                    share_workspace,
+                    replace,
+                } => {
+                    let count = notes.len();
+                    if let Some(ws) = self.active_workspace_mut() {
+                        if let Some(node) = ws.nodes.iter_mut().find(|n| n.id == req_id) {
+                            if replace {
+                                node.response_notes.clear();
+                            }
+                            for (k, v) in &notes {
+                                if v.is_empty() {
+                                    node.response_notes.remove(k);
+                                } else {
+                                    node.response_notes.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        if share_workspace {
+                            for (k, v) in &notes {
+                                if !v.is_empty() {
+                                    ws.shared_field_notes.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                    toast_msg = Some(format!("✨ AI 已同步更新 {count} 条响应字段注释"));
+                }
+                McpUiMutation::SetRequestScripts {
+                    req_id,
+                    pre_script,
+                    post_script,
+                } => {
+                    if let Some(ws) = self.active_workspace_mut()
+                        && let Some(node) = ws.nodes.iter_mut().find(|n| n.id == req_id)
+                    {
+                        if let Some(pre) = pre_script {
+                            node.pre_script = if pre.trim().is_empty() { None } else { Some(pre) };
+                        }
+                        if let Some(post) = post_script {
+                            node.post_script =
+                                if post.trim().is_empty() { None } else { Some(post) };
+                        }
+                    }
+                    toast_msg = Some("✨ AI 已写入前置 / 后置 Rhai 脚本".to_string());
+                }
+                McpUiMutation::SetRequestDocs { req_id, docs } => {
+                    if let Some(ws) = self.active_workspace_mut()
+                        && let Some(node) = ws.nodes.iter_mut().find(|n| n.id == req_id)
+                    {
+                        node.docs = if docs.trim().is_empty() {
+                            None
+                        } else {
+                            Some(docs)
+                        };
+                    }
+                    toast_msg = Some("✨ AI 已更新接口 Markdown 文档".to_string());
+                }
+                McpUiMutation::UpsertRequest {
+                    node,
+                    new_collection,
+                    open_in_tab,
+                } => {
+                    let rid = node.id.clone();
+                    let rname = node.name.clone();
+                    let expand_col_id = new_collection.as_ref().map(|c| c.id.clone());
+                    if let Some(ws) = self.active_workspace_mut() {
+                        if let Some(col) = new_collection
+                            && !ws.nodes.iter().any(|n| n.id == col.id)
+                        {
+                            ws.nodes.push(col);
+                        }
+                        if let Some(pos) = ws.nodes.iter().position(|n| n.id == node.id) {
+                            ws.nodes[pos] = node;
+                        } else {
+                            ws.nodes.push(node);
+                        }
+                    }
+                    if let Some(cid) = expand_col_id {
+                        self.expanded.insert(cid);
+                    }
+                    if open_in_tab {
+                        self.select_request(rid, cx);
+                    }
+                    toast_msg = Some(format!("✨ AI 已同步接口「{rname}」"));
+                }
+                McpUiMutation::SetEnvVars {
+                    env_name,
+                    set_vars,
+                    delete_keys,
+                } => {
+                    let changed_n = set_vars.len() + delete_keys.len();
+                    if let Some(ws) = self.active_workspace_mut() {
+                        let target_env = if let Some(ref ename) = env_name {
+                            ws.envs
+                                .iter_mut()
+                                .find(|e| e.name.eq_ignore_ascii_case(ename))
+                        } else {
+                            let active_id = ws.active_env_id.clone();
+                            ws.envs.iter_mut().find(|e| e.id == active_id)
+                        };
+                        if let Some(env) = target_env {
+                            for (k, v) in set_vars {
+                                env.vars.insert(k, v);
+                            }
+                            for k in delete_keys {
+                                env.vars.remove(&k);
+                            }
+                        }
+                    }
+                    toast_msg = Some(format!("✨ AI 已更新 {changed_n} 项环境变量"));
+                }
+                McpUiMutation::SaveWatermarkPlugin {
+                    plugin,
+                    apply,
+                    text,
+                    subtitle,
+                } => {
+                    let pname = plugin.name.clone();
+                    if let Some(existing) = self
+                        .data
+                        .watermark_plugins
+                        .iter_mut()
+                        .find(|p| p.id == plugin.id || p.name.eq_ignore_ascii_case(&plugin.name))
+                    {
+                        *existing = plugin.clone();
+                    } else {
+                        self.data.watermark_plugins.push(plugin.clone());
+                    }
+                    if apply {
+                        self.data.watermark_mode = "custom_svg".to_string();
+                        self.data.watermark_custom_svg = plugin.svg_template.clone();
+                        self.data.watermark_active_plugin_id = Some(plugin.id.clone());
+                        self.wm_draft_mode = "custom_svg".to_string();
+                        self.wm_draft_custom_svg = plugin.svg_template.clone();
+                        self.wm_draft_active_plugin_id = Some(plugin.id.clone());
+                        if let Some(t) = text {
+                            self.data.watermark_text = t.clone();
+                            self.wm_draft_text = t;
+                        }
+                        if let Some(st) = subtitle {
+                            self.data.watermark_subtitle = st.clone();
+                            self.wm_draft_subtitle = st;
+                        }
+                    }
+                    toast_msg = Some(if apply {
+                        format!("✨ AI 已应用自定义水印插件「{pname}」")
+                    } else {
+                        format!("✨ AI 已保存水印插件「{pname}」")
+                    });
+                }
+                McpUiMutation::SyncExecutedResponse { snapshot } => {
+                    let resp_data = HttpResponseData {
+                        status: snapshot.status,
+                        status_text: snapshot.status_text.clone(),
+                        duration_ms: snapshot.duration_ms as u64,
+                        size_bytes: snapshot.size_bytes,
+                        headers: snapshot.headers.clone(),
+                        body: snapshot.body.clone(),
+                        formatted_body: snapshot.body.clone(),
+                        content_type: snapshot
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| "application/json".to_string()),
+                        final_url: snapshot.url.clone(),
+                        timeline: None,
+                        ai_metrics: None,
+                        cached_pretty_lines: Arc::new(Vec::new()),
+                        cached_raw_lines: Arc::new(Vec::new()),
+                        cached_json: None,
+                        leak_warnings: Vec::new(),
+                    }
+                    .with_caches();
+                    self.response_seq = self.response_seq.wrapping_add(1);
+                    self.responses
+                        .insert(snapshot.req_id.clone(), ResponseState::Success(Box::new(resp_data)));
+                    toast_msg = Some(format!(
+                        "✨ AI 已执行接口「{}」({})",
+                        snapshot.req_name, snapshot.status
+                    ));
+                }
+            }
+        }
+        self.persist();
+        if let Some(msg) = toast_msg {
+            self.show_toast(msg, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn active_response_lines(&self) -> Option<Vec<String>> {
         let req_id = self.active_req_id.as_deref()?;
+        if self.resp_tab == RespTab::Scripts {
+            let sr = self.script_results.get(req_id)?;
+            if !sr.logs.is_empty() {
+                return Some(sr.logs.clone());
+            }
+            return None;
+        }
         let ResponseState::Success(res) = self.responses.get(req_id)? else {
             return None;
         };
@@ -3871,28 +5112,35 @@ impl WePostApp {
                 app.update_progress = None;
                 match res {
                     Ok(path) => {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let _ = std::process::Command::new("open").arg(&path).spawn();
-                        }
-                        #[cfg(target_os = "windows")]
-                        {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &path.to_string_lossy()])
-                                .spawn();
-                        }
-                        #[cfg(target_os = "linux")]
-                        {
-                            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                        }
+                        app.update_installing = true;
                         app.update_status = Some(format!(
-                            "已下载并打开 {}（保存于 {}）",
-                            asset_name,
-                            path.display()
+                            "下载完成，正在自动安装 {} 并重启 WePost...",
+                            asset_name
                         ));
-                        app.show_toast(format!("已下载 {asset_name}，正在打开安装"), cx);
+                        cx.notify();
+                        match install_and_relaunch_update(&path) {
+                            Ok(should_quit) => {
+                                if should_quit {
+                                    app.persist_sync();
+                                    cx.quit();
+                                } else {
+                                    app.update_installing = false;
+                                    app.update_status = Some(format!(
+                                        "已下载并打开安装包 {}",
+                                        asset_name
+                                    ));
+                                    app.show_toast(format!("已打开安装包 {asset_name}"), cx);
+                                }
+                            }
+                            Err(err) => {
+                                app.update_installing = false;
+                                app.update_status = Some(err.clone());
+                                app.show_toast(err, cx);
+                            }
+                        }
                     }
                     Err(err) => {
+                        app.update_installing = false;
                         app.update_status = Some(err.clone());
                         app.show_toast(err, cx);
                     }
@@ -4108,8 +5356,28 @@ impl WePostApp {
             ),
             ActiveField::RespJsonPath => Some(self.resp_jsonpath.clone()),
             ActiveField::SaveRenameFolder => Some(self.save_rename_folder_name.clone()),
-            ActiveField::WatermarkText => Some(self.data.watermark_text.clone()),
+            ActiveField::WatermarkText => Some(self.wm_draft_text.clone()),
+            ActiveField::WatermarkSubtitle => Some(self.wm_draft_subtitle.clone()),
+            ActiveField::WatermarkCustomSvg => Some(self.wm_draft_custom_svg.clone()),
+            ActiveField::WatermarkPluginName => Some(self.wm_draft_plugin_name.clone()),
         }
+    }
+
+    fn is_multiline_field(field: &ActiveField) -> bool {
+        matches!(
+            field,
+            ActiveField::Body
+                | ActiveField::Docs
+                | ActiveField::PluginParams
+                | ActiveField::PreScript
+                | ActiveField::PostScript
+                | ActiveField::ToolboxInput
+                | ActiveField::KvBulk(_)
+                | ActiveField::GqlVars
+                | ActiveField::WsMessageInput
+                | ActiveField::WatermarkText
+                | ActiveField::WatermarkCustomSvg
+        )
     }
 
     fn mutate_active_field(&mut self, f: impl FnOnce(&mut String)) {
@@ -4118,7 +5386,10 @@ impl WePostApp {
             ActiveField::None => {}
             ActiveField::Search => f(&mut self.search_query),
             ActiveField::RespSearch => f(&mut self.resp_search),
-            ActiveField::CmdPalette => f(&mut self.cmd_query),
+            ActiveField::CmdPalette => {
+                f(&mut self.cmd_query);
+                self.cmd_selected_idx = 0;
+            }
             ActiveField::PluginConfig(pid, fkey) => {
                 let mut cur = self
                     .plugins
@@ -4487,8 +5758,16 @@ impl WePostApp {
             ActiveField::RespJsonPath => f(&mut self.resp_jsonpath),
             ActiveField::SaveRenameFolder => f(&mut self.save_rename_folder_name),
             ActiveField::WatermarkText => {
-                f(&mut self.data.watermark_text);
-                self.persist();
+                f(&mut self.wm_draft_text);
+            }
+            ActiveField::WatermarkSubtitle => {
+                f(&mut self.wm_draft_subtitle);
+            }
+            ActiveField::WatermarkCustomSvg => {
+                f(&mut self.wm_draft_custom_svg);
+            }
+            ActiveField::WatermarkPluginName => {
+                f(&mut self.wm_draft_plugin_name);
             }
         }
         if modified_req {
@@ -4504,15 +5783,22 @@ impl WePostApp {
     ) {
         let ks = &event.keystroke;
         let cmd = ks.modifiers.platform || ks.modifiers.control;
+        let modal_open = self.any_modal_open();
 
-        if cmd && ks.key.eq_ignore_ascii_case("enter") {
+        if cmd && ks.key.eq_ignore_ascii_case("q") {
+            self.persist_sync();
+            cx.quit();
+            return;
+        }
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("enter") {
             self.send_active_request(cx);
             return;
         }
         // Keyboard tab switching: Ctrl+Tab / Ctrl+Shift+Tab, Cmd+Shift+[ / ], Cmd+Option+Left / Right
-        if (ks.modifiers.control && ks.key == "tab")
-            || (cmd && ks.modifiers.shift && matches!(ks.key.as_str(), "[" | "]"))
-            || (cmd && ks.modifiers.alt && matches!(ks.key.as_str(), "left" | "right"))
+        if !modal_open
+            && ((ks.modifiers.control && ks.key == "tab")
+                || (cmd && ks.modifiers.shift && matches!(ks.key.as_str(), "[" | "]"))
+                || (cmd && ks.modifiers.alt && matches!(ks.key.as_str(), "left" | "right")))
         {
             let prev = (ks.modifiers.control && ks.key == "tab" && ks.modifiers.shift)
                 || ks.key == "["
@@ -4520,15 +5806,15 @@ impl WePostApp {
             self.switch_open_tab(if prev { -1 } else { 1 }, cx);
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("s") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("s") {
             self.handle_save_request(cx);
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("d") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("d") {
             self.duplicate_active_request(cx);
             return;
         }
-        if cmd && matches!(ks.key.as_str(), "1" | "2" | "3" | "4" | "5") {
+        if !modal_open && cmd && matches!(ks.key.as_str(), "1" | "2" | "3" | "4" | "5") {
             let is_plugin = self
                 .active_request()
                 .is_some_and(|r| r.method_str().eq_ignore_ascii_case("PLUGIN"));
@@ -4542,27 +5828,27 @@ impl WePostApp {
             cx.notify();
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("b") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("b") {
             self.sidebar_open = !self.sidebar_open;
             cx.notify();
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("n") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("n") {
             self.create_new_request(cx);
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("w") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("w") {
             if let Some(id) = self.active_req_id.clone() {
                 self.close_tab(&id, cx);
             }
             return;
         }
-        if cmd && ks.key == "/" {
+        if cmd && ks.key == "/" && self.active_field == ActiveField::None {
             self.shortcuts_open = !self.shortcuts_open;
             cx.notify();
             return;
         }
-        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("h") {
+        if !modal_open && cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("h") {
             self.find_replace_open = !self.find_replace_open;
             if self.find_replace_open {
                 self.set_active_field(ActiveField::FindQuery);
@@ -4572,11 +5858,11 @@ impl WePostApp {
             cx.notify();
             return;
         }
-        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
+        if !modal_open && cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
             self.reopen_last_closed_tab(cx);
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("t") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("t") {
             self.toolbox_open = !self.toolbox_open;
             if self.toolbox_open {
                 if let Some(tok) = self
@@ -4593,9 +5879,10 @@ impl WePostApp {
             cx.notify();
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("k") {
+        if cmd && ks.key.eq_ignore_ascii_case("k") && (!modal_open || self.cmd_palette_open) {
             self.cmd_palette_open = !self.cmd_palette_open;
             self.cmd_query.clear();
+            self.cmd_selected_idx = 0;
             self.popup_menu = PopupMenu::None;
             self.ctx_menu = None;
             if self.cmd_palette_open {
@@ -4614,43 +5901,70 @@ impl WePostApp {
             }
             return;
         }
-        if cmd && (ks.key == "=" || ks.key == "+") {
+        if cmd && ks.key.eq_ignore_ascii_case("y") && self.active_field != ActiveField::None {
+            self.redo_edit(cx);
+            return;
+        }
+        // Windows standard shortcuts: F2 to rename active request, F5 to send active request
+        if !modal_open && self.active_field == ActiveField::None && ks.key.eq_ignore_ascii_case("f2") {
+            if let Some(rid) = self.active_req_id.clone() {
+                self.start_inline_rename(rid, false, cx);
+                return;
+            }
+        }
+        if !modal_open && ks.key.eq_ignore_ascii_case("f5") {
+            self.send_active_request(cx);
+            return;
+        }
+        if !modal_open && cmd && (ks.key == "=" || ks.key == "+") {
             self.adjust_code_zoom(1.5, cx);
             return;
         }
-        if cmd && ks.key == "-" {
+        if !modal_open && cmd && ks.key == "-" {
             self.adjust_code_zoom(-1.5, cx);
             return;
         }
-        if cmd && ks.key == "0" {
+        if !modal_open && cmd && ks.key == "0" {
             self.reset_code_zoom(cx);
             return;
         }
-        if cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("l") {
+        if !modal_open && cmd && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("l") {
             if let Some(id) = self.active_req_id.clone() {
                 self.locate_request_in_sidebar(&id, cx);
             }
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("l") {
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("l") {
             self.set_active_field(ActiveField::Url);
             self.popup_menu = PopupMenu::None;
             cx.notify();
             return;
         }
-        if cmd && ks.key.eq_ignore_ascii_case("f") {
-            self.sidebar_open = true;
-            self.sidebar_tab = SidebarTab::Collections;
-            self.set_active_field(ActiveField::Search);
+        if !modal_open && cmd && ks.key.eq_ignore_ascii_case("f") {
+            if self.active_field == ActiveField::None && self.active_response_lines().is_some() && !ks.modifiers.shift {
+                self.resp_tab = RespTab::Body;
+                self.resp_search_open = true;
+                self.set_active_field(ActiveField::RespSearch);
+            } else {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Collections;
+                self.set_active_field(ActiveField::Search);
+            }
             self.popup_menu = PopupMenu::None;
             cx.notify();
             return;
         }
         if cmd && ks.key == "," {
-            self.settings_open = !self.settings_open;
-            self.env_modal_open = false;
-            self.active_field = ActiveField::None;
-            self.popup_menu = PopupMenu::None;
+            if self.settings_open {
+                self.close_settings();
+            } else {
+                self.settings_open = true;
+                self.sync_wm_draft_from_data();
+                self.plugins = list_plugins();
+                self.env_modal_open = false;
+                self.active_field = ActiveField::None;
+                self.popup_menu = PopupMenu::None;
+            }
             cx.notify();
             return;
         }
@@ -4752,10 +6066,26 @@ impl WePostApp {
             cx.notify();
             return;
         }
+        if self.update_modal_open && ks.key == "escape" {
+            if !self.update_downloading && !self.update_installing {
+                self.update_modal_open = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.settings_open || self.popup_menu != PopupMenu::None {
             if ks.key == "escape" {
-                self.settings_open = false;
-                self.popup_menu = PopupMenu::None;
+                if self.wm_open_dropdown.is_some() {
+                    self.wm_open_dropdown = None;
+                } else if self.lang_dropdown_open {
+                    self.lang_dropdown_open = false;
+                } else if self.settings_open && self.active_field != ActiveField::None {
+                    self.active_field = ActiveField::None;
+                    self.marked_range = None;
+                } else {
+                    self.close_settings();
+                    self.popup_menu = PopupMenu::None;
+                }
                 cx.notify();
                 return;
             }
@@ -4800,7 +6130,15 @@ impl WePostApp {
                             self.import_curl_from_clipboard(cx);
                         }
                     } else {
-                        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                        let mut normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                        if !Self::is_multiline_field(&self.active_field) {
+                            let sep = if matches!(self.active_field, ActiveField::Url | ActiveField::UrlSuffix) {
+                                ""
+                            } else {
+                                " "
+                            };
+                            normalized = normalized.replace('\n', sep);
+                        }
                         self.insert_at_cursor(&normalized);
                         cx.notify();
                     }
@@ -4842,37 +6180,136 @@ impl WePostApp {
                     return;
                 }
             if let Some(text) = self.current_field_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.push_undo_snapshot();
-                self.mutate_active_field(|s| s.clear());
-                self.cursor_pos = 0;
+                if Self::is_multiline_field(&self.active_field) {
+                    // Cut only the current line when nothing is selected in a multiline editor
+                    let chars: Vec<char> = text.chars().collect();
+                    let pos = self.cursor_pos.min(chars.len());
+                    let line_start = chars[..pos]
+                        .iter()
+                        .rposition(|&c| c == '\n')
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    let line_end = chars[pos..]
+                        .iter()
+                        .position(|&c| c == '\n')
+                        .map(|off| pos + off + 1)
+                        .unwrap_or(chars.len());
+                    let cut_str: String = chars[line_start..line_end].iter().collect();
+                    cx.write_to_clipboard(ClipboardItem::new_string(cut_str));
+                    self.push_undo_snapshot();
+                    let remaining: String = chars[..line_start]
+                        .iter()
+                        .chain(chars[line_end..].iter())
+                        .collect();
+                    self.mutate_active_field(|s| *s = remaining);
+                    self.cursor_pos = line_start;
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.push_undo_snapshot();
+                    self.mutate_active_field(|s| s.clear());
+                    self.cursor_pos = 0;
+                }
                 cx.notify();
             }
             return;
         }
-        if cmd && ks.key == "backspace" {
-            self.push_undo_snapshot();
-            self.mutate_active_field(|s| s.clear());
-            self.cursor_pos = 0;
+        if cmd && ks.key == "backspace" && self.active_field != ActiveField::None {
+            if Self::is_multiline_field(&self.active_field) {
+                if let Some(text) = self.current_field_text() {
+                    let chars: Vec<char> = text.chars().collect();
+                    let pos = self.cursor_pos.min(chars.len());
+                    let line_start = chars[..pos]
+                        .iter()
+                        .rposition(|&c| c == '\n')
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    if line_start < pos {
+                        self.push_undo_snapshot();
+                        let remaining: String = chars[..line_start]
+                            .iter()
+                            .chain(chars[pos..].iter())
+                            .collect();
+                        self.mutate_active_field(|s| *s = remaining);
+                        self.cursor_pos = line_start;
+                        self.body_sel_anchor = None;
+                        self.body_sel_end = None;
+                        cx.notify();
+                    }
+                }
+            } else {
+                self.push_undo_snapshot();
+                self.mutate_active_field(|s| s.clear());
+                self.cursor_pos = 0;
+                self.body_sel_anchor = None;
+                self.body_sel_end = None;
+                cx.notify();
+            }
+            return;
+        }
+        if ks.modifiers.alt && ks.key == "backspace" && self.active_field != ActiveField::None {
+            if !self.delete_body_selection_if_any()
+                && let Some(text) = self.current_field_text()
+            {
+                let chars: Vec<char> = text.chars().collect();
+                let pos = self.cursor_pos.min(chars.len());
+                if pos > 0 {
+                    let mut i = pos;
+                    while i > 0 && chars[i - 1].is_whitespace() {
+                        i -= 1;
+                    }
+                    while i > 0 && !chars[i - 1].is_whitespace() {
+                        i -= 1;
+                    }
+                    self.push_undo_snapshot();
+                    let remaining: String =
+                        chars[..i].iter().chain(chars[pos..].iter()).collect();
+                    self.mutate_active_field(|s| *s = remaining);
+                    self.cursor_pos = i;
+                }
+            }
             cx.notify();
             return;
         }
-        if cmd && ks.key == "left" {
-            self.cursor_pos = 0;
-            cx.notify();
-            return;
-        }
-        if cmd && ks.key == "right" {
-            self.cursor_pos = self
-                .current_field_text()
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
-            cx.notify();
+        if cmd && matches!(ks.key.as_str(), "left" | "right") && self.active_field != ActiveField::None {
+            if let Some(text) = self.current_field_text() {
+                let chars: Vec<char> = text.chars().collect();
+                let old = self.cursor_pos.min(chars.len());
+                let new_pos = if Self::is_multiline_field(&self.active_field) {
+                    if ks.key == "left" {
+                        chars[..old]
+                            .iter()
+                            .rposition(|&c| c == '\n')
+                            .map(|i| i + 1)
+                            .unwrap_or(0)
+                    } else {
+                        chars[old..]
+                            .iter()
+                            .position(|&c| c == '\n')
+                            .map(|off| old + off)
+                            .unwrap_or(chars.len())
+                    }
+                } else if ks.key == "left" {
+                    0
+                } else {
+                    chars.len()
+                };
+                if ks.modifiers.shift {
+                    if self.body_sel_anchor.is_none() {
+                        self.body_sel_anchor = Some(old);
+                    }
+                    self.body_sel_end = Some(new_pos);
+                } else {
+                    self.body_sel_anchor = None;
+                    self.body_sel_end = None;
+                }
+                self.cursor_pos = new_pos;
+                cx.notify();
+            }
             return;
         }
 
         if self.active_field == ActiveField::None {
-            if cmd && ks.key.eq_ignore_ascii_case("a") && self.resp_sel_end.is_some() {
+            if cmd && ks.key.eq_ignore_ascii_case("a") {
                 if let Some(lines) = self.active_response_lines()
                     && !lines.is_empty() {
                         let last_row = lines.len() - 1;
@@ -4970,6 +6407,8 @@ impl WePostApp {
                         | ActiveField::WsMessageInput
                         | ActiveField::Docs
                         | ActiveField::PluginParams
+                        | ActiveField::WatermarkText
+                        | ActiveField::WatermarkCustomSvg
                 ) {
                     if let Some(text) = self.current_field_text() {
                         let old = self.cursor_pos;
@@ -5034,6 +6473,8 @@ impl WePostApp {
                         | ActiveField::WsMessageInput
                         | ActiveField::Docs
                         | ActiveField::PluginParams
+                        | ActiveField::WatermarkText
+                        | ActiveField::WatermarkCustomSvg
                 ) {
                     if let Some(text) = self.current_field_text() {
                         let old = self.cursor_pos;
@@ -5158,15 +6599,40 @@ impl WePostApp {
                 self.cursor_pos = new_pos;
                 cx.notify();
             }
-            "home" => {
-                self.cursor_pos = 0;
-                cx.notify();
-            }
-            "end" => {
-                self.cursor_pos = self
-                    .current_field_text()
-                    .map(|s| s.chars().count())
-                    .unwrap_or(0);
+            "home" | "end" => {
+                if let Some(text) = self.current_field_text() {
+                    let chars: Vec<char> = text.chars().collect();
+                    let old = self.cursor_pos.min(chars.len());
+                    let new_pos = if Self::is_multiline_field(&self.active_field) {
+                        if ks.key == "home" {
+                            chars[..old]
+                                .iter()
+                                .rposition(|&c| c == '\n')
+                                .map(|i| i + 1)
+                                .unwrap_or(0)
+                        } else {
+                            chars[old..]
+                                .iter()
+                                .position(|&c| c == '\n')
+                                .map(|off| old + off)
+                                .unwrap_or(chars.len())
+                        }
+                    } else if ks.key == "home" {
+                        0
+                    } else {
+                        chars.len()
+                    };
+                    if ks.modifiers.shift {
+                        if self.body_sel_anchor.is_none() {
+                            self.body_sel_anchor = Some(old);
+                        }
+                        self.body_sel_end = Some(new_pos);
+                    } else {
+                        self.body_sel_anchor = None;
+                        self.body_sel_end = None;
+                    }
+                    self.cursor_pos = new_pos;
+                }
                 cx.notify();
             }
             "backspace" => {
@@ -5211,20 +6677,85 @@ impl WePostApp {
                     | ActiveField::DocsLine(_)
                     | ActiveField::PluginParams
                     | ActiveField::PreScript
-                    | ActiveField::PostScript => {
-                        self.insert_at_cursor("  ");
+                    | ActiveField::PostScript
+                    | ActiveField::GqlVars
+                    | ActiveField::WatermarkCustomSvg => {
+                        if ks.modifiers.shift {
+                            // Outdent current line by up to 2 spaces
+                            if let Some(text) = self.current_field_text() {
+                                let chars: Vec<char> = text.chars().collect();
+                                let pos = self.cursor_pos.min(chars.len());
+                                let ls = chars[..pos]
+                                    .iter()
+                                    .rposition(|&c| c == '\n')
+                                    .map(|i| i + 1)
+                                    .unwrap_or(0);
+                                let mut remove = 0usize;
+                                while remove < 2 && ls + remove < chars.len() && chars[ls + remove] == ' ' {
+                                    remove += 1;
+                                }
+                                if remove > 0 {
+                                    self.push_undo_snapshot();
+                                    let out: String = chars[..ls]
+                                        .iter()
+                                        .chain(chars[ls + remove..].iter())
+                                        .collect();
+                                    self.mutate_active_field(|s| *s = out);
+                                    self.cursor_pos = pos.saturating_sub(remove);
+                                }
+                            }
+                        } else {
+                            self.insert_at_cursor("  ");
+                        }
+                    }
+                    ActiveField::FindQuery => self.set_active_field(ActiveField::ReplaceQuery),
+                    ActiveField::ReplaceQuery if ks.modifiers.shift => {
+                        self.set_active_field(ActiveField::FindQuery)
                     }
                     ActiveField::PluginService => self.set_active_field(ActiveField::PluginMethod),
-                    ActiveField::PluginMethod => self.set_active_field(ActiveField::PluginParams),
+                    ActiveField::PluginMethod => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::PluginService
+                    } else {
+                        ActiveField::PluginParams
+                    }),
                     ActiveField::NewEnvKey => self.set_active_field(ActiveField::NewEnvVal),
+                    ActiveField::NewEnvVal if ks.modifiers.shift => {
+                        self.set_active_field(ActiveField::NewEnvKey)
+                    }
                     ActiveField::ProxyHost => self.set_active_field(ActiveField::ProxyPort),
-                    ActiveField::ProxyPort => self.set_active_field(ActiveField::ProxyUser),
-                    ActiveField::ProxyUser => self.set_active_field(ActiveField::ProxyPass),
-                    ActiveField::ProxyPass => self.set_active_field(ActiveField::ProxyNoProxy),
+                    ActiveField::ProxyPort => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ProxyHost
+                    } else {
+                        ActiveField::ProxyUser
+                    }),
+                    ActiveField::ProxyUser => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ProxyPort
+                    } else {
+                        ActiveField::ProxyPass
+                    }),
+                    ActiveField::ProxyPass => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ProxyUser
+                    } else {
+                        ActiveField::ProxyNoProxy
+                    }),
                     ActiveField::ParamKey(i) => self.set_active_field(ActiveField::ParamVal(i)),
-                    ActiveField::ParamVal(i) => self.set_active_field(ActiveField::ParamKey(i + 1)),
+                    ActiveField::ParamVal(i) => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ParamKey(i)
+                    } else {
+                        ActiveField::ParamKey(i + 1)
+                    }),
                     ActiveField::HeaderKey(i) => self.set_active_field(ActiveField::HeaderVal(i)),
-                    ActiveField::HeaderVal(i) => self.set_active_field(ActiveField::HeaderKey(i + 1)),
+                    ActiveField::HeaderVal(i) => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::HeaderKey(i)
+                    } else {
+                        ActiveField::HeaderKey(i + 1)
+                    }),
+                    ActiveField::FormKey(i) => self.set_active_field(ActiveField::FormVal(i)),
+                    ActiveField::FormVal(i) => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::FormKey(i)
+                    } else {
+                        ActiveField::FormKey(i + 1)
+                    }),
                     _ => {}
                 }
                 cx.notify();
@@ -5284,15 +6815,48 @@ impl WePostApp {
                     cx.notify();
                 } else if matches!(
                     self.active_field,
-                    ActiveField::Body
-                        | ActiveField::Docs
-                        | ActiveField::PluginParams
-                        | ActiveField::PreScript
-                        | ActiveField::PostScript
-                        | ActiveField::ToolboxInput
-                        | ActiveField::KvBulk(_)
+                    ActiveField::FindQuery | ActiveField::ReplaceQuery
                 ) {
-                    self.insert_at_cursor("\n");
+                    self.run_global_find_replace(cx);
+                } else if Self::is_multiline_field(&self.active_field) {
+                    let indent = if matches!(
+                        self.active_field,
+                        ActiveField::Body
+                            | ActiveField::PreScript
+                            | ActiveField::PostScript
+                            | ActiveField::GqlVars
+                            | ActiveField::PluginParams
+                            | ActiveField::WatermarkCustomSvg
+                    ) {
+                        self.current_field_text()
+                            .map(|txt| {
+                                let chars: Vec<char> = txt.chars().collect();
+                                let pos = self.cursor_pos.min(chars.len());
+                                let ls = chars[..pos]
+                                    .iter()
+                                    .rposition(|&c| c == '\n')
+                                    .map(|i| i + 1)
+                                    .unwrap_or(0);
+                                let line_prefix: String = chars[ls..pos]
+                                    .iter()
+                                    .take_while(|c| **c == ' ' || **c == '\t')
+                                    .collect();
+                                let last_non_ws = chars[ls..pos]
+                                    .iter()
+                                    .rev()
+                                    .find(|c| !c.is_whitespace())
+                                    .copied();
+                                if matches!(last_non_ws, Some('{') | Some('[')) {
+                                    format!("\n{line_prefix}  ")
+                                } else {
+                                    format!("\n{line_prefix}")
+                                }
+                            })
+                            .unwrap_or_else(|| "\n".to_string())
+                    } else {
+                        "\n".to_string()
+                    };
+                    self.insert_at_cursor(&indent);
                     cx.notify();
                 }
             }
@@ -5390,12 +6954,14 @@ impl WePostApp {
         let r_sm = px(theme.radius_sm);
 
         #[cfg(target_os = "macos")]
-        let left_pad = if fullscreen { px(14.0) } else { px(78.0) };
+        let (left_pad, right_pad) = (if fullscreen { px(14.0) } else { px(78.0) }, px(12.0));
         #[cfg(not(target_os = "macos"))]
-        let left_pad = px(14.0);
+        let (left_pad, right_pad) = (px(14.0), px(0.0));
+        let is_maximized = window.is_maximized();
 
         div()
             .id("topbar-drag")
+            .window_control_area(gpui::WindowControlArea::Drag)
             .h(px(40.0))
             .w_full()
             .flex_shrink_0()
@@ -5404,7 +6970,7 @@ impl WePostApp {
             .justify_between()
             .gap(px(12.0))
             .pl(left_pad)
-            .pr(px(12.0))
+            .pr(right_pad)
             .bg(theme.bg_window)
             .when(!theme.is_soft_style, |d| {
                 d.border_b_1().border_color(theme.border_hairline)
@@ -5427,6 +6993,22 @@ impl WePostApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .when(!self.data.show_workspace_switcher && !cfg!(target_os = "macos"), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon_svg("icons/layers.svg", px(13.0), theme.accent))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_secondary)
+                                        .child("WePost"),
+                                ),
+                        )
+                    })
                     .when(self.data.show_workspace_switcher, |d| {
                         d.child(
                             div()
@@ -5604,7 +7186,9 @@ impl WePostApp {
                                 }),
                             ),
                     )
-                    .child(
+                    .child({
+                        let cur_is_dark = theme.is_dark;
+                        let lang = &self.data.language;
                         div()
                             .id("btn-toggle-theme")
                             .w(px(26.0))
@@ -5616,16 +7200,16 @@ impl WePostApp {
                             .justify_center()
                             .cursor_pointer()
                             .tooltip(tip_fn(
-                                if theme.is_dark {
-                                    "切换为浅色模式"
+                                if cur_is_dark {
+                                    tr(lang, "切换为浅色模式", "Switch to Light Mode")
                                 } else {
-                                    "切换为深色模式"
+                                    tr(lang, "切换为深色模式", "Switch to Dark Mode")
                                 },
                                 None,
-                                theme.is_dark,
+                                cur_is_dark,
                             ))
                             .child(icon_svg(
-                                if theme.is_dark {
+                                if cur_is_dark {
                                     "icons/sun.svg"
                                 } else {
                                     "icons/moon.svg"
@@ -5635,15 +7219,9 @@ impl WePostApp {
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let next_dark = if this.data.theme_mode == "dark" {
-                                        false
-                                    } else if this.data.theme_mode == "light" {
-                                        true
-                                    } else {
-                                        !this.data.dark_mode
-                                    };
+                                    let next_dark = !cur_is_dark;
                                     this.data.dark_mode = next_dark;
                                     this.data.theme_mode = if next_dark {
                                         "dark".to_string()
@@ -5653,48 +7231,159 @@ impl WePostApp {
                                     this.persist();
                                     cx.notify();
                                 }),
-                            ),
-                    )
+                            )
+                    })
+                    .child({
+                        let lang = &self.data.language;
+                        div()
+                            .id("btn-open-settings")
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(r_sm)
+                            .bg(if self.settings_open {
+                                theme.accent_soft
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(tip_fn(
+                                tr(lang, "偏好设置", "Preferences"),
+                                Some(format!("{MOD_KEY},")),
+                                theme.is_dark,
+                            ))
+                            .child(icon_svg(
+                                "icons/settings.svg",
+                                px(14.0),
+                                if self.settings_open {
+                                    theme.accent
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.settings_open {
+                                        this.close_settings();
+                                    } else {
+                                        this.settings_open = true;
+                                        this.sync_wm_draft_from_data();
+                                        this.plugins = list_plugins();
+                                        this.env_modal_open = false;
+                                        this.popup_menu = PopupMenu::None;
+                                        this.active_field = ActiveField::None;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                    })
                     .when(!cfg!(target_os = "macos"), |d| {
+                        let lang = &self.data.language;
+                        let win_close_hover = gpui::rgba(0xc42b1cff);
                         d.child(
                             div()
-                                .id("btn-open-settings")
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(r_sm)
-                                .bg(if self.settings_open {
-                                    theme.accent_soft
-                                } else {
-                                    gpui::transparent_black()
-                                })
+                                .w(px(1.0))
+                                .h(px(14.0))
+                                .ml(px(6.0))
+                                .mr(px(2.0))
+                                .bg(theme.border_hairline),
+                        )
+                        .child(
+                            div()
+                                .id("btn-win-minimize")
+                                .window_control_area(gpui::WindowControlArea::Min)
+                                .w(px(46.0))
+                                .h(px(40.0))
                                 .hover(|s| s.bg(theme.bg_hover))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .child(icon_svg(
-                                    "icons/settings.svg",
-                                    px(14.0),
-                                    if self.settings_open {
-                                        theme.accent
-                                    } else {
-                                        theme.text_muted
-                                    },
+                                .tooltip(tip_fn(
+                                    tr(lang, "最小化", "Minimize"),
+                                    None,
+                                    theme.is_dark,
                                 ))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.settings_open = !this.settings_open;
-                                        this.env_modal_open = false;
-                                        this.popup_menu = PopupMenu::None;
-                                        this.active_field = ActiveField::None;
-                                        if this.settings_open {
-                                            this.plugins = list_plugins();
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
+                                .child(icon_svg(
+                                    "icons/win-minimize.svg",
+                                    px(11.0),
+                                    theme.text_secondary,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.minimize_window();
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-win-maximize")
+                                .window_control_area(gpui::WindowControlArea::Max)
+                                .w(px(46.0))
+                                .h(px(40.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .tooltip(tip_fn(
+                                    if is_maximized {
+                                        tr(lang, "向下还原", "Restore")
+                                    } else {
+                                        tr(lang, "最大化", "Maximize")
+                                    },
+                                    None,
+                                    theme.is_dark,
+                                ))
+                                .child(icon_svg(
+                                    if is_maximized {
+                                        "icons/win-restore.svg"
+                                    } else {
+                                        "icons/win-maximize.svg"
+                                    },
+                                    px(11.0),
+                                    theme.text_secondary,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.zoom_window();
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-win-close")
+                                .window_control_area(gpui::WindowControlArea::Close)
+                                .group("win-close-btn")
+                                .w(px(46.0))
+                                .h(px(40.0))
+                                .hover(move |s| s.bg(win_close_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .tooltip(tip_fn(
+                                    tr(lang, "关闭", "Close"),
+                                    None,
+                                    theme.is_dark,
+                                ))
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/win-close.svg")
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.text_secondary)
+                                        .group_hover("win-close-btn", |s| {
+                                            s.text_color(gpui::white())
+                                        }),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.remove_window();
+                                }),
                         )
                     }),
             )
@@ -5889,27 +7578,58 @@ impl WePostApp {
                                         }),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let add_open = self.popup_menu == PopupMenu::SidebarAdd;
+                                let add_pos_cell = self.sidebar_add_btn_pos.clone();
                                 div()
                                     .id("btn-new-req")
+                                    .relative()
                                     .w(px(24.0))
                                     .h(px(24.0))
                                     .rounded(r_sm)
+                                    .bg(if add_open {
+                                        theme.bg_hover
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .hover(|s| s.bg(theme.bg_hover))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .tooltip(tip_fn("新建请求", Some(format!("{MOD_KEY}N")), theme.is_dark))
+                                    .tooltip(tip_fn(
+                                        "新建 / 导入 / 导出",
+                                        None,
+                                        theme.is_dark,
+                                    ))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                let bx: f32 = bounds.origin.x.into();
+                                                let by: f32 =
+                                                    (bounds.origin.y + bounds.size.height).into();
+                                                add_pos_cell.set((bx, by + 4.0));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
                                     .child(icon_svg("icons/plus.svg", px(14.0), theme.text_secondary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.create_new_request(cx);
+                                            this.popup_menu =
+                                                if this.popup_menu == PopupMenu::SidebarAdd {
+                                                    PopupMenu::None
+                                                } else {
+                                                    PopupMenu::SidebarAdd
+                                                };
+                                            cx.notify();
                                         }),
-                                    ),
-                            ),
+                                    )
+                            }),
                     ),
             )
             .child(
@@ -5933,6 +7653,7 @@ impl WePostApp {
                             } else {
                                 theme.border_hairline
                             })
+                            .when(search_focused, |d| d.shadow(shadow_focus_ring(theme)))
                             .flex()
                             .items_center()
                             .gap(px(7.0))
@@ -5953,7 +7674,13 @@ impl WePostApp {
                                     .whitespace_nowrap()
                                     .truncate()
                                     .child(if self.search_query.is_empty() && !search_focused {
-                                        div().child("搜索接口名或 URL...").into_any_element()
+                                        div()
+                                            .child(tr(
+                                                &self.data.language,
+                                                "搜索接口名或 URL...",
+                                                "Search requests or URL...",
+                                            ))
+                                            .into_any_element()
                                     } else {
                                         self.render_with_caret_el(
                                             &self.search_query,
@@ -5996,9 +7723,10 @@ impl WePostApp {
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.active_field = ActiveField::Search;
+                                    window.focus(&this.focus_handle, cx);
+                                    this.set_active_field(ActiveField::Search);
                                     cx.notify();
                                 }),
                             ),
@@ -6206,7 +7934,7 @@ impl WePostApp {
                         div()
                             .id("sidebar-tree-scroll")
                             .track_scroll(&self.sidebar_scroll)
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .on_scroll(cx.listener(|this, _, _, cx| this.touch_scrollbar("sidebar", cx)))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -6226,6 +7954,54 @@ impl WePostApp {
                             cx.notify();
                         }),
                     )
+                    .when(rows.is_empty(), |d| {
+                        let lang = &self.data.language;
+                        let is_searching = !self.search_query.trim().is_empty();
+                        d.child(
+                            div()
+                                .py(px(36.0))
+                                .px(px(14.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(if is_searching {
+                                            tr(lang, "暂无匹配接口", "No matching requests")
+                                        } else {
+                                            tr(lang, "新建集合", "New Collection")
+                                        }),
+                                )
+                                .when(is_searching, |dd| {
+                                    dd.child(
+                                        div()
+                                            .id("btn-empty-clear-search")
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(theme.accent_soft)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.accent)
+                                            .child(tr(lang, "清空搜索", "Clear Search"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.search_query.clear();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
                     .children(rows.into_iter().map(|(node, depth)| {
                         let is_req = node.is_request();
                         let is_active = if is_req {
@@ -6405,7 +8181,11 @@ impl WePostApp {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .tooltip(tip_fn("确认重命名", Some("↵".into()), theme.is_dark))
+                                        .tooltip(tip_fn(
+                                            "确认重命名",
+                                            Some(ENTER_KEY.into()),
+                                            theme.is_dark,
+                                        ))
                                         .child(icon_svg("icons/check.svg", px(14.5), theme.status_ok))
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -6527,6 +8307,7 @@ impl WePostApp {
                                             } else {
                                                 this.expanded.insert(chev_id.clone());
                                             }
+                                            this.persist_ui_state();
                                             cx.notify();
                                         }),
                                     ),
@@ -6588,7 +8369,7 @@ impl WePostApp {
             } else {
                 theme.bg_window
             })
-            .when(soft, |d| d.rounded_t(px(theme.radius_lg)))
+            .when(soft, |d| d.rounded_t(px(theme.radius_lg - 1.0)))
             .border_b_1()
             .border_color(theme.border_hairline)
             .child(
@@ -6602,8 +8383,14 @@ impl WePostApp {
                     .flex()
                     .items_center()
                     .gap(if soft { px(5.0) } else { px(0.0) })
-                    .children(self.open_tabs.iter().filter_map(|tab_id| {
-                        let node = ws?.nodes.iter().find(|n| &n.id == tab_id)?;
+                    .children({
+                        let node_map: HashMap<&str, &TreeNode> = ws
+                            .map(|w| w.nodes.iter().map(|n| (n.id.as_str(), n)).collect())
+                            .unwrap_or_default();
+                        let tab_min_w = if self.open_tabs.len() > 7 { 84.0 } else { 104.0 };
+                        let tab_max_w = if self.open_tabs.len() > 10 { 168.0 } else { 206.0 };
+                        let rendered_tabs: Vec<gpui::AnyElement> = self.open_tabs.iter().filter_map(|tab_id| {
+                        let node = *node_map.get(tab_id.as_str())?;
                         let is_active = self.active_req_id.as_deref() == Some(tab_id.as_str());
                         let is_dirty =
                             self.dirty_ids.contains(tab_id) || node.is_draft == Some(true);
@@ -6622,18 +8409,29 @@ impl WePostApp {
                         let id_drag_tab = tab_id.clone();
                         let id_drop_tab = tab_id.clone();
                         let tab_drag_label = node.name.clone();
+                        let tab_tip_name = node.name.clone();
+                        let tab_tip_url = (!node.url_str().is_empty()).then(|| node.url_str().to_string());
+                        let tab_tip_bg = method_tint_bg(theme, raw_m);
                         let tab_drop_accent = theme.accent;
                         let tab_base = div()
                             .id(SharedString::from(format!("tab-{tab_id}")))
                             .group("req-tab-item")
                             .relative()
-                            .max_w(px(210.0))
-                            .min_w(px(110.0))
+                            .max_w(px(tab_max_w))
+                            .min_w(px(tab_min_w))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(6.0))
                             .cursor_pointer()
+                            .tooltip(tab_tip_fn(
+                                short_m,
+                                m_col,
+                                tab_tip_bg,
+                                tab_tip_name,
+                                tab_tip_url,
+                                theme,
+                            ))
                             .when(!is_renaming_tab, |d| {
                                 d.on_drag(
                                     DragTabId {
@@ -6685,7 +8483,7 @@ impl WePostApp {
                         let styled_tab = if soft {
                             tab_base
                                 .h(px(28.0))
-                                .px(px(11.0))
+                                .px(px(10.0))
                                 .rounded(px(theme.radius_sm + 1.0))
                                 .bg(if is_active {
                                     theme.bg_surface
@@ -6694,11 +8492,22 @@ impl WePostApp {
                                 })
                                 .border_1()
                                 .border_color(if is_active {
-                                    theme.border_hairline
+                                    theme.border_subtle
                                 } else {
                                     gpui::transparent_black()
                                 })
-                                .when(is_active, |d| d.shadow(shadow_sm(theme)))
+                                .when(is_active, |d| {
+                                    d.shadow(shadow_sm(theme)).child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(0.0))
+                                            .left(px(10.0))
+                                            .right(px(10.0))
+                                            .h(px(2.0))
+                                            .rounded_full()
+                                            .bg(theme.accent),
+                                    )
+                                })
                                 .hover(|s| {
                                     if is_active {
                                         s.bg(theme.bg_surface)
@@ -6709,7 +8518,7 @@ impl WePostApp {
                         } else {
                             tab_base
                                 .h_full()
-                                .px(px(13.0))
+                                .px(px(12.0))
                                 .bg(if is_active {
                                     theme.bg_surface
                                 } else {
@@ -6821,6 +8630,7 @@ impl WePostApp {
                                             }),
                                         ),
                                 )
+                                .into_any_element()
                         } else {
                             styled_tab
                                 .child(
@@ -6884,8 +8694,11 @@ impl WePostApp {
                                             }),
                                         ),
                                 )
+                                .into_any_element()
                         })
-                    })),
+                    }).collect();
+                        rendered_tabs
+                    }),
             )
             .child(
                 div()
@@ -6987,7 +8800,8 @@ impl WePostApp {
                     .cloned()
                     .map(|val| (raw_prefix, val, suffix))
             });
-        let is_loading = matches!(self.responses.get(&req.id), Some(ResponseState::Loading));
+        let is_loading = matches!(self.responses.get(&req.id), Some(ResponseState::Loading))
+            || self.in_flight_tasks.contains_key(&req.id);
 
         let mut url_tokens: Vec<(String, bool, Option<String>)> = Vec::new();
         {
@@ -7383,6 +9197,15 @@ impl WePostApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.accent_fg)
                                 .whitespace_nowrap()
+                                .tooltip(tip_fn(
+                                    if is_stop {
+                                        tr(&self.data.language, "取消", "Cancel")
+                                    } else {
+                                        tr(&self.data.language, "发送", "Send")
+                                    },
+                                    Some(format!("{MOD_KEY}{ENTER_KEY}")),
+                                    theme.is_dark,
+                                ))
                                 .when(is_stop, |d| {
                                     d.child(render_loading_dots("send-dots", theme.accent_fg, 4.0))
                                         .child(if is_rt_conn {
@@ -7700,378 +9523,653 @@ impl WePostApp {
                         div()
                             .id(scroll_id)
                             .track_scroll(&self.req_kv_scroll)
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .on_scroll(cx.listener(|this, _, _, cx| this.touch_scrollbar("req-kv", cx)))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                     .child(
                         div()
                             .w_full()
+                            .p(px(12.0))
                             .flex()
                             .flex_col()
-                            .child(
+                            .child({
+                                let all_enabled =
+                                    !items.is_empty() && items.iter().all(|i| i.enabled);
+                                let has_items = !items.is_empty();
                                 div()
-                                    .h(px(34.0))
-                                    .px(px(16.0))
-                                    .bg(theme.bg_canvas)
-                                    .border_b_1()
+                                    .w_full()
+                                    .rounded(px(theme.radius_md))
+                                    .border_1()
                                     .border_color(theme.border_hairline)
+                                    .bg(theme.bg_surface)
+                                    .overflow_hidden()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_muted)
-                                    .child(div().w(px(20.0)).flex_shrink_0())
-                                    .child(div().flex_1().child(key_col_title))
-                                    .child(div().flex_1().child("值"))
-                                    .when(show_desc, |d| d.child(div().flex_1().child("备注")))
+                                    .flex_col()
                                     .child(
                                         div()
+                                            .h(px(32.0))
+                                            .rounded_t(px(theme.radius_md - 1.0))
+                                            .bg(theme.bg_canvas)
+                                            .border_b_1()
+                                            .border_color(theme.border_hairline)
                                             .flex()
                                             .items_center()
-                                            .gap(px(2.0))
-                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
                                             .child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "btn-kv-paste-{is_header}"
-                                                    )))
-                                                    .w(px(24.0))
-                                                    .h(px(24.0))
-                                                    .rounded(px(theme.radius_sm))
-                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .w(px(36.0))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_r_1()
+                                                    .border_color(theme.border_hairline)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .cursor_pointer()
-                                                    .tooltip(tip_fn("从剪贴板批量粘贴", None, theme.is_dark))
-                                                    .child(icon_svg(
-                                                        "icons/clipboard.svg",
-                                                        px(13.0),
-                                                        theme.text_muted,
-                                                    ))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.paste_kv_bulk_from_clipboard(
-                                                                is_header, cx,
-                                                            );
-                                                        }),
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "kv-chk-all-{is_header}"
+                                                            )))
+                                                            .w(px(15.0))
+                                                            .h(px(15.0))
+                                                            .rounded(px(4.0))
+                                                            .border_1()
+                                                            .border_color(if all_enabled {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.border_subtle
+                                                            })
+                                                            .bg(if all_enabled {
+                                                                theme.accent
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .opacity(if has_items { 1.0 } else { 0.45 })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .when(all_enabled, |d| {
+                                                                d.child(icon_svg(
+                                                                    "icons/check.svg",
+                                                                    px(10.0),
+                                                                    theme.accent_fg,
+                                                                ))
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if let Some(req) =
+                                                                        this.active_request_mut()
+                                                                    {
+                                                                        let list = if is_header {
+                                                                            &mut req.headers
+                                                                        } else {
+                                                                            &mut req.params
+                                                                        };
+                                                                        if !list.is_empty() {
+                                                                            let next = !list
+                                                                                .iter()
+                                                                                .all(|i| i.enabled);
+                                                                            for r in list.iter_mut()
+                                                                            {
+                                                                                r.enabled = next;
+                                                                            }
+                                                                            this.mark_active_dirty();
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "btn-kv-bulk-{is_header}"
-                                                    )))
-                                                    .w(px(24.0))
-                                                    .h(px(24.0))
-                                                    .rounded(px(theme.radius_sm))
-                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .px(px(10.0))
+                                                    .border_r_1()
+                                                    .border_color(theme.border_hairline)
                                                     .flex()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .tooltip(tip_fn("批量文本编辑", None, theme.is_dark))
-                                                    .child(icon_svg(
-                                                        "icons/code.svg",
-                                                        px(13.5),
-                                                        theme.text_muted,
-                                                    ))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_kv_bulk(is_header, cx);
-                                                        }),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                            .children((0..row_count).map(|idx| {
-                                let is_ghost = idx >= items.len();
-                                let (key_str, val_str, desc_str, enabled) =
-                                    if let Some(item) = items.get(idx) {
-                                        (
-                                            item.key.clone(),
-                                            item.value.clone(),
-                                            item.description.clone().unwrap_or_default(),
-                                            item.enabled,
-                                        )
-                                    } else {
-                                        (String::new(), String::new(), String::new(), true)
-                                    };
-                                let k_field = if is_header {
-                                    ActiveField::HeaderKey(idx)
-                                } else {
-                                    ActiveField::ParamKey(idx)
-                                };
-                                let v_field = if is_header {
-                                    ActiveField::HeaderVal(idx)
-                                } else {
-                                    ActiveField::ParamVal(idx)
-                                };
-                                let d_field = if is_header {
-                                    ActiveField::HeaderDesc(idx)
-                                } else {
-                                    ActiveField::ParamDesc(idx)
-                                };
-                                let k_focus = self.active_field == k_field;
-                                let v_focus = self.active_field == v_field;
-                                let d_focus = self.active_field == d_field;
-                                let is_last = idx + 1 == row_count;
-
-                                let mut row = div()
-                                    .h(px(36.0))
-                                    .px(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .hover(|s| s.bg(theme.bg_subtle))
-                                    .opacity(if enabled { 1.0 } else { 0.45 });
-                                if !is_last {
-                                    row = row.border_b_1().border_color(theme.border_hairline);
-                                }
-
-                                row.child(if is_ghost {
-                                    div().w(px(20.0)).flex_shrink_0().into_any_element()
-                                } else {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "kv-chk-{}-{}",
-                                            is_header, idx
-                                        )))
-                                        .w(px(16.0))
-                                        .h(px(16.0))
-                                        .mx(px(2.0))
-                                        .rounded(px(4.0))
-                                        .flex_shrink_0()
-                                        .border_1()
-                                        .border_color(if enabled {
-                                            theme.accent
-                                        } else {
-                                            theme.border_subtle
-                                        })
-                                        .bg(if enabled {
-                                            theme.accent
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .when(enabled, |d| {
-                                            d.child(icon_svg(
-                                                "icons/check.svg",
-                                                px(11.0),
-                                                theme.accent_fg,
-                                            ))
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(req) = this.active_request_mut() {
-                                                    let list = if is_header {
-                                                        &mut req.headers
-                                                    } else {
-                                                        &mut req.params
-                                                    };
-                                                    if let Some(r) = list.get_mut(idx) {
-                                                        r.enabled = !r.enabled;
-                                                        this.mark_active_dirty();
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .into_any_element()
-                                })
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "kv-k-{}-{}",
-                                            is_header, idx
-                                        )))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(24.0))
-                                        .px(px(6.0))
-                                        .rounded(px(4.0))
-                                        .bg(if k_focus {
-                                            theme.bg_input
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .border_1()
-                                        .border_color(if k_focus {
-                                            theme.border_focus
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .cursor_text()
-                                        .text_size(px(13.0))
-                                        .text_color(if key_str.is_empty() && !k_focus {
-                                            theme.text_muted
-                                        } else {
-                                            theme.text_primary
-                                        })
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(if key_str.is_empty() && !k_focus {
-                                            div()
-                                                .child(if is_ghost {
-                                                    if is_header {
-                                                        "输入新请求头名..."
-                                                    } else {
-                                                        "输入新参数名..."
-                                                    }
+                                                    .child(key_col_title),
+                                            )
+                                            .child({
+                                                let mut val_hdr = div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .px(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(tr(&self.data.language, "值", "Value"));
+                                                if show_desc {
+                                                    val_hdr = val_hdr
+                                                        .border_r_1()
+                                                        .border_color(theme.border_hairline);
                                                 } else {
-                                                    "Key"
-                                                })
-                                                .into_any_element()
-                                        } else {
-                                            self.render_with_caret_el(&key_str, k_focus, cx)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.set_active_field(k_field.clone());
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "kv-v-{}-{}",
-                                            is_header, idx
-                                        )))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(24.0))
-                                        .px(px(6.0))
-                                        .rounded(px(4.0))
-                                        .bg(if v_focus {
-                                            theme.bg_input
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .border_1()
-                                        .border_color(if v_focus {
-                                            theme.border_focus
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .cursor_text()
-                                        .text_size(px(13.0))
-                                        .text_color(if val_str.is_empty() && !v_focus {
-                                            theme.text_muted
-                                        } else {
-                                            theme.text_primary
-                                        })
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(if val_str.is_empty() && !v_focus {
-                                            div().child("Value").into_any_element()
-                                        } else {
-                                            self.render_with_caret_el(&val_str, v_focus, cx)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.set_active_field(v_field.clone());
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .when(show_desc, |d| {
-                                    d.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "kv-d-{}-{}",
-                                                is_header, idx
-                                            )))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(24.0))
-                                            .px(px(6.0))
-                                            .rounded(px(4.0))
-                                            .bg(if d_focus {
-                                                theme.bg_input
-                                            } else {
-                                                gpui::transparent_black()
+                                                    val_hdr = val_hdr.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(2.0))
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "btn-kv-paste-{is_header}"
+                                                                    )))
+                                                                    .w(px(22.0))
+                                                                    .h(px(22.0))
+                                                                    .rounded(px(theme.radius_sm))
+                                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .tooltip(tip_fn(
+                                                                        "从剪贴板批量粘贴",
+                                                                        None,
+                                                                        theme.is_dark,
+                                                                    ))
+                                                                    .child(icon_svg(
+                                                                        "icons/clipboard.svg",
+                                                                        px(12.5),
+                                                                        theme.text_muted,
+                                                                    ))
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.paste_kv_bulk_from_clipboard(
+                                                                                is_header, cx,
+                                                                            );
+                                                                        }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "btn-kv-bulk-{is_header}"
+                                                                    )))
+                                                                    .w(px(22.0))
+                                                                    .h(px(22.0))
+                                                                    .rounded(px(theme.radius_sm))
+                                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .tooltip(tip_fn(
+                                                                        "批量文本编辑",
+                                                                        None,
+                                                                        theme.is_dark,
+                                                                    ))
+                                                                    .child(icon_svg(
+                                                                        "icons/code.svg",
+                                                                        px(13.0),
+                                                                        theme.text_muted,
+                                                                    ))
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.toggle_kv_bulk(
+                                                                                is_header, cx,
+                                                                            );
+                                                                        }),
+                                                                    ),
+                                                            ),
+                                                    );
+                                                }
+                                                val_hdr
                                             })
-                                            .border_1()
-                                            .border_color(if d_focus {
-                                                theme.border_focus
+                                            .when(show_desc, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .h_full()
+                                                        .px(px(10.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(tr(
+                                                            &self.data.language,
+                                                            "备注",
+                                                            "Description",
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(2.0))
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!(
+                                                                            "btn-kv-paste-{is_header}"
+                                                                        )))
+                                                                        .w(px(22.0))
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(theme.radius_sm))
+                                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .tooltip(tip_fn(
+                                                                            "从剪贴板批量粘贴",
+                                                                            None,
+                                                                            theme.is_dark,
+                                                                        ))
+                                                                        .child(icon_svg(
+                                                                            "icons/clipboard.svg",
+                                                                            px(12.5),
+                                                                            theme.text_muted,
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.paste_kv_bulk_from_clipboard(
+                                                                                    is_header, cx,
+                                                                                );
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!(
+                                                                            "btn-kv-bulk-{is_header}"
+                                                                        )))
+                                                                        .w(px(22.0))
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(theme.radius_sm))
+                                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .tooltip(tip_fn(
+                                                                            "批量文本编辑",
+                                                                            None,
+                                                                            theme.is_dark,
+                                                                        ))
+                                                                        .child(icon_svg(
+                                                                            "icons/code.svg",
+                                                                            px(13.0),
+                                                                            theme.text_muted,
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.toggle_kv_bulk(
+                                                                                    is_header, cx,
+                                                                                );
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .children((0..row_count).map(|idx| {
+                                        let is_ghost = idx >= items.len();
+                                        let (key_str, val_str, desc_str, enabled) =
+                                            if let Some(item) = items.get(idx) {
+                                                (
+                                                    item.key.clone(),
+                                                    item.value.clone(),
+                                                    item.description.clone().unwrap_or_default(),
+                                                    item.enabled,
+                                                )
                                             } else {
-                                                gpui::transparent_black()
-                                            })
+                                                (String::new(), String::new(), String::new(), false)
+                                            };
+                                        let k_field = if is_header {
+                                            ActiveField::HeaderKey(idx)
+                                        } else {
+                                            ActiveField::ParamKey(idx)
+                                        };
+                                        let k_field_chk = k_field.clone();
+                                        let v_field = if is_header {
+                                            ActiveField::HeaderVal(idx)
+                                        } else {
+                                            ActiveField::ParamVal(idx)
+                                        };
+                                        let d_field = if is_header {
+                                            ActiveField::HeaderDesc(idx)
+                                        } else {
+                                            ActiveField::ParamDesc(idx)
+                                        };
+                                        let k_focus = self.active_field == k_field;
+                                        let v_focus = self.active_field == v_field;
+                                        let d_focus = self.active_field == d_field;
+                                        let is_last = idx + 1 == row_count;
+
+                                        let mut row = div()
+                                            .h(px(34.0))
                                             .flex()
                                             .items_center()
-                                            .cursor_text()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_secondary)
-                                            .whitespace_nowrap()
-                                            .truncate()
-                                            .child(self.render_with_caret_el(&desc_str, d_focus, cx))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.set_active_field(d_field.clone());
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                })
-                                .child(if is_ghost {
-                                    div().w(px(22.0)).flex_shrink_0().into_any_element()
-                        } else {
-                            div()
-                                .id(SharedString::from(format!("kv-del-{}-{}", is_header, idx)))
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(4.0))
-                                .flex_shrink_0()
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .child(icon_svg("icons/trash.svg", px(12.0), theme.text_muted))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(req) = this.active_request_mut() {
-                                            let list = if is_header {
-                                                &mut req.headers
-                                            } else {
-                                                &mut req.params
-                                            };
-                                            if idx < list.len() {
-                                                list.remove(idx);
-                                                this.active_field = ActiveField::None;
-                                                this.mark_active_dirty();
-                                            }
+                                            .hover(|s| s.bg(theme.bg_canvas))
+                                            .opacity(if !is_ghost && !enabled { 0.45 } else { 1.0 });
+                                        if !is_last {
+                                            row = row
+                                                .border_b_1()
+                                                .border_color(theme.border_hairline);
                                         }
-                                        cx.notify();
-                                    }),
-                                )
-                                .into_any_element()
-                        })
-                    }))))
+
+                                        row.child(
+                                            div()
+                                                .w(px(36.0))
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .border_r_1()
+                                                .border_color(theme.border_hairline)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "kv-chk-{}-{}",
+                                                            is_header, idx
+                                                        )))
+                                                        .w(px(15.0))
+                                                        .h(px(15.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(if !is_ghost && enabled {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.border_subtle
+                                                        })
+                                                        .bg(if !is_ghost && enabled {
+                                                            theme.accent
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .opacity(if is_ghost { 0.45 } else { 1.0 })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .when(!is_ghost && enabled, |d| {
+                                                            d.child(icon_svg(
+                                                                "icons/check.svg",
+                                                                px(10.0),
+                                                                theme.accent_fg,
+                                                            ))
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if is_ghost {
+                                                                    this.set_active_field(
+                                                                        k_field_chk.clone(),
+                                                                    );
+                                                                } else if let Some(req) =
+                                                                    this.active_request_mut()
+                                                                {
+                                                                    let list = if is_header {
+                                                                        &mut req.headers
+                                                                    } else {
+                                                                        &mut req.params
+                                                                    };
+                                                                    if let Some(r) =
+                                                                        list.get_mut(idx)
+                                                                    {
+                                                                        r.enabled = !r.enabled;
+                                                                        this.mark_active_dirty();
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "kv-k-{}-{}",
+                                                    is_header, idx
+                                                )))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .px(px(10.0))
+                                                .border_r_1()
+                                                .border_color(if k_focus {
+                                                    theme.border_focus
+                                                } else {
+                                                    theme.border_hairline
+                                                })
+                                                .bg(if k_focus {
+                                                    theme.accent_soft
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_primary)
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(self.render_with_caret_el(
+                                                    &key_str, k_focus, cx,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        window.focus(&this.focus_handle, cx);
+                                                        this.set_active_field(k_field.clone());
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child({
+                                            let mut val_cell = div()
+                                                .id(SharedString::from(format!(
+                                                    "kv-v-{}-{}",
+                                                    is_header, idx
+                                                )))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .px(px(10.0))
+                                                .bg(if v_focus {
+                                                    theme.accent_soft
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .cursor_text()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_primary)
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .child(self.render_with_caret_el(
+                                                            &val_str, v_focus, cx,
+                                                        )),
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        window.focus(&this.focus_handle, cx);
+                                                        this.set_active_field(v_field.clone());
+                                                        cx.notify();
+                                                    }),
+                                                );
+                                            if show_desc {
+                                                val_cell = val_cell
+                                                    .border_r_1()
+                                                    .border_color(if v_focus {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_hairline
+                                                    });
+                                            } else if !is_ghost {
+                                                val_cell = val_cell.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "kv-del-{}-{}",
+                                                            is_header, idx
+                                                        )))
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(4.0))
+                                                        .flex_shrink_0()
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .child(icon_svg(
+                                                            "icons/trash.svg",
+                                                            px(11.5),
+                                                            theme.text_muted,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(req) =
+                                                                    this.active_request_mut()
+                                                                {
+                                                                    let list = if is_header {
+                                                                        &mut req.headers
+                                                                    } else {
+                                                                        &mut req.params
+                                                                    };
+                                                                    if idx < list.len() {
+                                                                        list.remove(idx);
+                                                                        this.active_field =
+                                                                            ActiveField::None;
+                                                                        this.mark_active_dirty();
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                );
+                                            }
+                                            val_cell
+                                        })
+                                        .when(show_desc, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "kv-d-{}-{}",
+                                                        is_header, idx
+                                                    )))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .px(px(10.0))
+                                                    .bg(if d_focus {
+                                                        theme.accent_soft
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .cursor_text()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .child(self.render_with_caret_el(
+                                                                &desc_str, d_focus, cx,
+                                                            )),
+                                                    )
+                                                    .when(!is_ghost, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "kv-del-{}-{}",
+                                                                    is_header, idx
+                                                                )))
+                                                                .w(px(20.0))
+                                                                .h(px(20.0))
+                                                                .rounded(px(4.0))
+                                                                .flex_shrink_0()
+                                                                .hover(|s| s.bg(theme.bg_hover))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .child(icon_svg(
+                                                                    "icons/trash.svg",
+                                                                    px(11.5),
+                                                                    theme.text_muted,
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if let Some(req) =
+                                                                            this.active_request_mut()
+                                                                        {
+                                                                            let list = if is_header {
+                                                                                &mut req.headers
+                                                                            } else {
+                                                                                &mut req.params
+                                                                            };
+                                                                            if idx < list.len() {
+                                                                                list.remove(idx);
+                                                                                this.active_field =
+                                                                                    ActiveField::None;
+                                                                                this.mark_active_dirty();
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    }),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            window.focus(&this.focus_handle, cx);
+                                                            this.set_active_field(d_field.clone());
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                        })
+                                    }))
+                            })
+                    ))
                     .child(self.render_v_scrollbar("req-kv", &self.req_kv_scroll, theme, cx))
                     .into_any_element()
             })
@@ -8427,30 +10525,30 @@ impl WePostApp {
                         ),
                 )
             })
-            // Clean compact metadata strip (Service + Method, full width, zero loud pills)
+            // Harmonious structured metadata strip (Service + Method bordered monospace inputs)
             .child(
                 div()
                     .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(10.0))
                     .bg(theme.bg_canvas)
                     .border_b_1()
                     .border_color(theme.border_hairline)
                     .flex()
                     .flex_col()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .h(px(34.0))
-                            .px(px(16.0))
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
                             .flex()
                             .items_center()
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .w(px(54.0))
+                                    .w(px(56.0))
                                     .flex_shrink_0()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
                                     .child("Service"),
                             )
                             .child(
@@ -8458,17 +10556,23 @@ impl WePostApp {
                                     .id("plg-input-service")
                                     .flex_1()
                                     .min_w_0()
-                                    .px(px(6.0))
-                                    .py(px(2.5))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
                                     .rounded(px(theme.radius_sm))
-                                    .bg(if svc_focused {
-                                        theme.bg_surface
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if svc_focused {
+                                        theme.border_focus
                                     } else {
-                                        gpui::transparent_black()
+                                        theme.border_subtle
                                     })
+                                    .when(svc_focused, |d| d.shadow(shadow_focus_ring(theme)))
+                                    .flex()
+                                    .items_center()
                                     .overflow_x_scroll()
                                     .cursor_text()
-                                    .text_size(px(12.5))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0))
                                     .text_color(if service_name.is_empty() {
                                         theme.text_muted
                                     } else {
@@ -8494,17 +10598,16 @@ impl WePostApp {
                     )
                     .child(
                         div()
-                            .h(px(34.0))
-                            .px(px(16.0))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .w(px(54.0))
+                                    .w(px(56.0))
                                     .flex_shrink_0()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
                                     .child("Method"),
                             )
                             .child(
@@ -8512,23 +10615,29 @@ impl WePostApp {
                                     .id("plg-input-method")
                                     .flex_1()
                                     .min_w_0()
-                                    .px(px(6.0))
-                                    .py(px(2.5))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
                                     .rounded(px(theme.radius_sm))
-                                    .bg(if mth_focused {
-                                        theme.bg_surface
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if mth_focused {
+                                        theme.border_focus
                                     } else {
-                                        gpui::transparent_black()
+                                        theme.border_subtle
                                     })
+                                    .when(mth_focused, |d| d.shadow(shadow_focus_ring(theme)))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_x_scroll()
                                     .cursor_text()
-                                    .text_size(px(12.5))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0))
                                     .text_color(if method_name.is_empty() {
                                         theme.text_muted
                                     } else {
                                         theme.text_primary
                                     })
                                     .whitespace_nowrap()
-                                    .truncate()
                                     .child(if method_name.is_empty() && !mth_focused {
                                         div().child("queryById").into_any_element()
                                     } else {
@@ -8548,6 +10657,7 @@ impl WePostApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
+                                    .pl(px(4.0))
                                     .flex_shrink_0()
                                     .child(
                                         div()
@@ -8573,25 +10683,68 @@ impl WePostApp {
                                                         .and_then(|v| v.as_str())
                                                         .unwrap_or("")
                                                         .to_string();
-                                                    match serde_json::from_str::<serde_json::Value>(&cur) {
-                                                        Ok(v) => {
-                                                            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                                                                if let Some(req) = this.active_request_mut() {
-                                                                    req.plugin_payload
-                                                                        .get_or_insert_with(HashMap::new)
-                                                                        .insert(
-                                                                            "params".to_string(),
-                                                                            serde_json::Value::String(pretty),
-                                                                        );
-                                                                }
-                                                                this.mark_active_dirty();
-                                                                this.show_toast("已格式化参数 JSON", cx);
+                                                    match format_json_pretty(&cur) {
+                                                        Ok(pretty) => {
+                                                            if let Some(req) = this.active_request_mut() {
+                                                                req.plugin_payload
+                                                                    .get_or_insert_with(HashMap::new)
+                                                                    .insert(
+                                                                        "params".to_string(),
+                                                                        serde_json::Value::String(pretty),
+                                                                    );
                                                             }
+                                                            this.mark_active_dirty();
+                                                            this.show_toast("已格式化参数 JSON", cx);
                                                         }
                                                         Err(e) => {
                                                             this.show_toast(format!("JSON 语法错误: {e}"), cx);
                                                         }
                                                     }
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-wrap-plg-params")
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(if self.data.code_word_wrap {
+                                                theme.accent_soft
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .tooltip(tip_fn(
+                                                if self.data.code_word_wrap {
+                                                    "关闭自动换行（横向滚动）"
+                                                } else {
+                                                    "开启自动换行"
+                                                },
+                                                None,
+                                                theme.is_dark,
+                                            ))
+                                            .child(icon_svg(
+                                                "icons/wrap-text.svg",
+                                                px(13.0),
+                                                if self.data.code_word_wrap {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_muted
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.data.code_word_wrap =
+                                                        !this.data.code_word_wrap;
+                                                    this.persist();
+                                                    cx.notify();
                                                 }),
                                             ),
                                     )
@@ -8625,6 +10778,22 @@ impl WePostApp {
             // Full-bleed, borderless JSON editor matching the Response pane typography
             .child({
                 let probe_arc = Arc::clone(&self.body_code_left_x);
+                let word_wrap = self.data.code_word_wrap;
+                let max_line_px = param_lines
+                    .iter()
+                    .map(|(_, l)| estimate_code_line_px(l, code_fs))
+                    .fold(0.0_f32, f32::max);
+                let content_w = gutter_w + 10.0 + max_line_px + 56.0;
+                let scroll_vw: f32 = self.req_body_scroll.bounds().size.width.into();
+                let wrap_w = if word_wrap {
+                    Some(if scroll_vw > 120.0 {
+                        (scroll_vw - 28.0 - gutter_w - 10.0).max(120.0)
+                    } else {
+                        420.0
+                    })
+                } else {
+                    None
+                };
                 div()
                     .relative()
                     .flex_1()
@@ -8637,15 +10806,16 @@ impl WePostApp {
                         div()
                             .id("plg-input-params")
                             .track_scroll(&self.req_body_scroll)
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .on_scroll(cx.listener(|this, _, _, cx| this.touch_scrollbar("plg-params", cx)))
                             .flex_1()
                             .w_full()
                             .min_w_0()
                             .min_h_0()
                             .px(px(14.0))
                             .py(px(10.0))
-                            .overflow_y_scroll()
-                    .overflow_x_hidden()
+                            .pb(px(16.0))
+                            .when(word_wrap, |d| d.overflow_y_scroll().overflow_x_hidden())
+                            .when(!word_wrap, |d| d.overflow_scroll())
                     .cursor_text()
                     .font_family(FONT_MONO)
                     .text_size(px(code_fs))
@@ -8661,6 +10831,12 @@ impl WePostApp {
                             cx.notify();
                         }),
                     )
+                    .child(
+                        div()
+                            .when(!word_wrap, |d| d.w(px(content_w)).min_w_full())
+                            .when(word_wrap, |d| d.w_full())
+                            .flex()
+                            .flex_col()
                     .child(
                         div()
                             .flex()
@@ -8700,11 +10876,13 @@ impl WePostApp {
                             }
                         });
                         let line_click = line.clone();
-                        let line_move = line.clone();
+                        let hb_click = LineHitBox::new();
+                        let hb_move = hb_click.clone();
+                        let hb_render = hb_click.clone();
                         div()
                             .id(SharedString::from(format!("plg-pline-{li}")))
-                            .w_full()
-                            .min_w_0()
+                            .when(word_wrap, |d| d.w_full().min_w_0())
+                            .when(!word_wrap, |d| d.min_w_full().flex_shrink_0())
                             .flex()
                             .items_start()
                             .gap(px(10.0))
@@ -8714,14 +10892,8 @@ impl WePostApp {
                                     cx.stop_propagation();
                                     window.focus(&this.focus_handle, cx);
                                     this.active_field = ActiveField::PluginParams;
-                                    let click_x: f32 = ev.position.x.into();
-                                    let left_x = this
-                                        .body_code_left_x
-                                        .lock()
-                                        .map(|g| *g)
-                                        .unwrap_or(0.0);
-                                    let rel_x = (click_x - left_x).max(0.0);
-                                    let col = x_to_char_col_sized(&line_click, rel_x, code_fs)
+                                    let col = hb_click
+                                        .char_col_for_pos(ev.position, 0.0, code_fs)
                                         .min(line_len);
                                     if ev.click_count >= 2 {
                                         let (ws, we) = word_bounds_at(&line_click, col);
@@ -8747,14 +10919,8 @@ impl WePostApp {
                                     {
                                         return;
                                     }
-                                    let mx: f32 = ev.position.x.into();
-                                    let left_x = this
-                                        .body_code_left_x
-                                        .lock()
-                                        .map(|g| *g)
-                                        .unwrap_or(0.0);
-                                    let rel_x = (mx - left_x).max(0.0);
-                                    let col = x_to_char_col_sized(&line_move, rel_x, code_fs)
+                                    let col = hb_move
+                                        .char_col_for_pos(ev.position, 0.0, code_fs)
                                         .min(line_len);
                                     let pos = start_c + col;
                                     if this.body_sel_end != Some(pos) {
@@ -8775,15 +10941,28 @@ impl WePostApp {
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(render_highlighted_line_with_cursor(
-                                        &line, "json", theme, "", caret_col, sel_cols, true,
+                                    .when(word_wrap, |d| d.flex_1().min_w_0())
+                                    .when(!word_wrap, |d| d.flex_shrink_0().pr(px(24.0)))
+                                    .child(render_highlighted_line_with_wrap(
+                                        &line,
+                                        "json",
+                                        theme,
+                                        "",
+                                        caret_col,
+                                        sel_cols,
+                                        wrap_w,
+                                        code_fs,
+                                        Some(hb_render),
+                                        false,
                                     )),
                             )
                     }))
                     )
+                    )
                     .child(self.render_v_scrollbar("plg-params", &self.req_body_scroll, theme, cx))
+                    .when(!word_wrap, |d| {
+                        d.child(self.render_h_scrollbar("plg-params", &self.req_body_scroll, theme, cx))
+                    })
             })
     }
 
@@ -9565,95 +11744,6 @@ impl WePostApp {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .h(px(34.0))
-                            .px(px(12.0))
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child({
-                                let cur_label = BODY_MODES
-                                    .iter()
-                                    .find(|(id, _)| *id == cur_body_mode.as_str())
-                                    .map(|(_, l)| *l)
-                                    .unwrap_or("None");
-                                let open = self.popup_menu == PopupMenu::BodyMode;
-                                div()
-                                    .id("btn-body-mode-dropdown")
-                                    .h(px(24.0))
-                                    .px(px(9.0))
-                                    .rounded(px(5.0))
-                                    .bg(if open { theme.bg_active } else { theme.bg_subtle })
-                                    .border_1()
-                                    .border_color(if open {
-                                        theme.border_focus
-                                    } else {
-                                        theme.border_hairline
-                                    })
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_primary)
-                                    .child(cur_label)
-                                    .child(icon_svg(
-                                        "icons/chevron-down.svg",
-                                        px(11.0),
-                                        theme.text_muted,
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.popup_menu =
-                                                if this.popup_menu == PopupMenu::BodyMode {
-                                                    PopupMenu::None
-                                                } else {
-                                                    PopupMenu::BodyMode
-                                                };
-                                            cx.notify();
-                                        }),
-                                    )
-                            })
-                            .when(cur_body_mode == "json", |d| {
-                                d.child(
-                                    div()
-                                        .id("btn-format-json")
-                                        .h(px(22.0))
-                                        .px(px(8.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.bg_subtle)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_secondary)
-                                        .child(icon_svg(
-                                            "icons/sparkles.svg",
-                                            px(11.5),
-                                            theme.text_secondary,
-                                        ))
-                                        .child("格式化")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.format_request_json(cx);
-                                            }),
-                                        ),
-                                )
-                            }),
-                    )
                     .child(if cur_body_mode == "none" {
                         div()
                             .flex_1()
@@ -9706,64 +11796,250 @@ impl WePostApp {
                                         .child("提示：值以 `@/绝对/文件/路径` 开头即可作为 multipart 文件上传"),
                                 )
                             })
-                            .child(
+                            .child({
+                                let form_len = form_rows.len();
+                                let all_form_en = !req.form_params.is_empty()
+                                    && req.form_params.iter().all(|i| i.enabled);
                                 div()
-                                    .rounded(px(8.0))
+                                    .rounded(px(theme.radius_md))
                                     .border_1()
                                     .border_color(theme.border_hairline)
+                                    .bg(theme.bg_surface)
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    .children(form_rows.into_iter().map(|(idx, item, is_blank)| {
-                                        let kf = ActiveField::FormKey(idx);
-                                        let vf = ActiveField::FormVal(idx);
-                                        let k_foc = self.active_field == kf;
-                                        let v_foc = self.active_field == vf;
+                                    .child(
                                         div()
                                             .h(px(32.0))
-                                            .px(px(10.0))
+                                            .rounded_t(px(theme.radius_md - 1.0))
+                                            .bg(theme.bg_canvas)
                                             .border_b_1()
                                             .border_color(theme.border_hairline)
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.0))
-                                            .font_family(FONT_MONO)
                                             .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
+                                            .child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_r_1()
+                                                    .border_color(theme.border_hairline)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .id("form-chk-all")
+                                                            .w(px(15.0))
+                                                            .h(px(15.0))
+                                                            .rounded(px(4.0))
+                                                            .border_1()
+                                                            .border_color(if all_form_en {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.border_subtle
+                                                            })
+                                                            .bg(if all_form_en {
+                                                                theme.accent
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .opacity(if req.form_params.is_empty() {
+                                                                0.45
+                                                            } else {
+                                                                1.0
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .when(all_form_en, |d| {
+                                                                d.child(icon_svg(
+                                                                    "icons/check.svg",
+                                                                    px(10.0),
+                                                                    theme.accent_fg,
+                                                                ))
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if let Some(r) =
+                                                                        this.active_request_mut()
+                                                                        && !r.form_params.is_empty()
+                                                                    {
+                                                                        let next = !r
+                                                                            .form_params
+                                                                            .iter()
+                                                                            .all(|i| i.enabled);
+                                                                        for it in
+                                                                            r.form_params.iter_mut()
+                                                                        {
+                                                                            it.enabled = next;
+                                                                        }
+                                                                        this.mark_active_dirty();
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .px(px(10.0))
+                                                    .border_r_1()
+                                                    .border_color(theme.border_hairline)
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(tr(
+                                                        &self.data.language,
+                                                        "字段名",
+                                                        "Field",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .px(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(tr(&self.data.language, "值", "Value")),
+                                            ),
+                                    )
+                                    .children(form_rows.into_iter().enumerate().map(
+                                        |(row_i, (idx, item, is_blank))| {
+                                            let kf = ActiveField::FormKey(idx);
+                                            let kf_chk = kf.clone();
+                                            let vf = ActiveField::FormVal(idx);
+                                            let k_foc = self.active_field == kf;
+                                            let v_foc = self.active_field == vf;
+                                            let is_last = row_i + 1 == form_len;
+                                            let mut rdiv = div()
+                                                .h(px(34.0))
+                                                .flex()
+                                                .items_center()
+                                                .hover(|s| s.bg(theme.bg_canvas))
+                                                .opacity(if !is_blank && !item.enabled {
+                                                    0.45
+                                                } else {
+                                                    1.0
+                                                })
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(12.5));
+                                            if !is_last {
+                                                rdiv = rdiv
+                                                    .border_b_1()
+                                                    .border_color(theme.border_hairline);
+                                            }
+                                            rdiv.child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_r_1()
+                                                    .border_color(theme.border_hairline)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "fchk-{idx}"
+                                                            )))
+                                                            .w(px(15.0))
+                                                            .h(px(15.0))
+                                                            .rounded(px(4.0))
+                                                            .border_1()
+                                                            .border_color(
+                                                                if !is_blank && item.enabled {
+                                                                    theme.accent
+                                                                } else {
+                                                                    theme.border_subtle
+                                                                },
+                                                            )
+                                                            .bg(if !is_blank && item.enabled {
+                                                                theme.accent
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .opacity(if is_blank {
+                                                                0.45
+                                                            } else {
+                                                                1.0
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .when(!is_blank && item.enabled, |d| {
+                                                                d.child(icon_svg(
+                                                                    "icons/check.svg",
+                                                                    px(10.0),
+                                                                    theme.accent_fg,
+                                                                ))
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if is_blank {
+                                                                        this.set_active_field(
+                                                                            kf_chk.clone(),
+                                                                        );
+                                                                    } else if let Some(r) =
+                                                                        this.active_request_mut()
+                                                                        && let Some(it) =
+                                                                            r.form_params
+                                                                                .get_mut(idx)
+                                                                    {
+                                                                        it.enabled = !it.enabled;
+                                                                        this.mark_active_dirty();
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!("fk-{idx}")))
-                                                    .w(px(160.0))
-                                                    .h(px(24.0))
-                                                    .px(px(6.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(if k_foc {
-                                                        theme.bg_input
-                                                    } else {
-                                                        gpui::transparent_black()
-                                                    })
-                                                    .border_1()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .px(px(10.0))
+                                                    .border_r_1()
                                                     .border_color(if k_foc {
                                                         theme.border_focus
+                                                    } else {
+                                                        theme.border_hairline
+                                                    })
+                                                    .bg(if k_foc {
+                                                        theme.accent_soft
                                                     } else {
                                                         gpui::transparent_black()
                                                     })
                                                     .flex()
                                                     .items_center()
                                                     .cursor_text()
-                                                    .text_color(if item.key.is_empty() && !k_foc {
-                                                        theme.text_muted
-                                                    } else {
-                                                        theme.text_primary
-                                                    })
-                                                    .child(if item.key.is_empty() && !k_foc {
-                                                        div().child("字段名...").into_any_element()
-                                                    } else {
-                                                        self.render_with_caret_el(&item.key, k_foc, cx)
-                                                    })
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(self.render_with_caret_el(
+                                                        &item.key, k_foc, cx,
+                                                    ))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
+                                                        cx.listener(move |this, _, window, cx| {
                                                             cx.stop_propagation();
+                                                            window.focus(&this.focus_handle, cx);
                                                             this.set_active_field(kf.clone());
                                                             cx.notify();
                                                         }),
@@ -9774,84 +12050,83 @@ impl WePostApp {
                                                     .id(SharedString::from(format!("fv-{idx}")))
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .h(px(24.0))
-                                                    .px(px(6.0))
-                                                    .rounded(px(4.0))
+                                                    .h_full()
+                                                    .px(px(10.0))
                                                     .bg(if v_foc {
-                                                        theme.bg_input
-                                                    } else {
-                                                        gpui::transparent_black()
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if v_foc {
-                                                        theme.border_focus
+                                                        theme.accent_soft
                                                     } else {
                                                         gpui::transparent_black()
                                                     })
                                                     .flex()
                                                     .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
                                                     .cursor_text()
-                                                    .text_color(if item.value.is_empty() && !v_foc {
-                                                        theme.text_muted
-                                                    } else {
-                                                        theme.text_primary
-                                                    })
-                                                    .whitespace_nowrap()
-                                                    .truncate()
-                                                    .child(if item.value.is_empty() && !v_foc {
+                                                    .text_color(theme.text_primary)
+                                                    .child(
                                                         div()
-                                                            .child(if is_multipart {
-                                                                "值 或 @/path/to/file".to_string()
-                                                            } else {
-                                                                "Value".to_string()
-                                                            })
-                                                            .into_any_element()
-                                                    } else {
-                                                        self.render_with_caret_el(&item.value, v_foc, cx)
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .child(self.render_with_caret_el(
+                                                                &item.value,
+                                                                v_foc,
+                                                                cx,
+                                                            )),
+                                                    )
+                                                    .when(!is_blank, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "fdel-{idx}"
+                                                                )))
+                                                                .w(px(20.0))
+                                                                .h(px(20.0))
+                                                                .rounded(px(4.0))
+                                                                .flex_shrink_0()
+                                                                .hover(|s| s.bg(theme.bg_hover))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .child(icon_svg(
+                                                                    "icons/trash.svg",
+                                                                    px(11.5),
+                                                                    theme.text_muted,
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if let Some(r) =
+                                                                                this.active_request_mut()
+                                                                                && idx < r.form_params.len()
+                                                                            {
+                                                                                r.form_params
+                                                                                    .remove(idx);
+                                                                            }
+                                                                            this.mark_active_dirty();
+                                                                            cx.notify();
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
                                                     })
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
+                                                        cx.listener(move |this, _, window, cx| {
                                                             cx.stop_propagation();
+                                                            window.focus(&this.focus_handle, cx);
                                                             this.set_active_field(vf.clone());
                                                             cx.notify();
                                                         }),
                                                     ),
                                             )
-                                            .when(!is_blank, |d| {
-                                                d.child(
-                                                    div()
-                                                        .id(SharedString::from(format!("fdel-{idx}")))
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
-                                                        .rounded(px(4.0))
-                                                        .hover(|s| s.bg(theme.bg_hover))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .cursor_pointer()
-                                                        .child(icon_svg(
-                                                            "icons/trash.svg",
-                                                            px(11.0),
-                                                            theme.text_muted,
-                                                        ))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                if let Some(r) =
-                                                                    this.active_request_mut()
-                                                                    && idx < r.form_params.len() {
-                                                                        r.form_params.remove(idx);
-                                                                    }
-                                                                this.mark_active_dirty();
-                                                                cx.notify();
-                                                            }),
-                                                        ),
-                                                )
-                                            })
-                                    })),
-                            )
+                                        },
+                                    ))
+                            })
                             .into_any_element()
                     } else if req.method_str().eq_ignore_ascii_case("WS") {
                         let ws_focused = self.active_field == ActiveField::WsMessageInput;
@@ -10335,7 +12610,24 @@ impl WePostApp {
                                         }),
                                 )
                             })
-                            .child(
+                            .child({
+                                let word_wrap = self.data.code_word_wrap;
+                                let max_body_px = body_text
+                                    .split('\n')
+                                    .map(|l| estimate_code_line_px(l, code_fs))
+                                    .fold(0.0_f32, f32::max);
+                                let body_content_w = gutter_w + 10.0 + max_body_px + 56.0;
+                                let scroll_vw: f32 =
+                                    self.req_body_scroll.bounds().size.width.into();
+                                let wrap_w = if word_wrap {
+                                    Some(if scroll_vw > 120.0 {
+                                        (scroll_vw - 20.0 - gutter_w - 10.0).max(120.0)
+                                    } else {
+                                        420.0
+                                    })
+                                } else {
+                                    None
+                                };
                                 div()
                                     .relative()
                                     .flex_1()
@@ -10347,15 +12639,18 @@ impl WePostApp {
                                         div()
                                             .id("req-body-editor")
                                             .track_scroll(&self.req_body_scroll)
-                                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                            .on_scroll(cx.listener(|this, _, _, cx| this.touch_scrollbar("req-body", cx)))
                                             .flex_1()
                                             .min_w_0()
                                             .min_h_0()
                                             .px(px(10.0))
                                             .py(px(8.0))
+                                            .pb(px(16.0))
                                             .when(!theme.is_soft_style, |d| d.bg(theme.bg_surface))
-                                            .overflow_y_scroll()
-                                    .overflow_x_hidden()
+                                            .when(word_wrap, |d| {
+                                                d.overflow_y_scroll().overflow_x_hidden()
+                                            })
+                                            .when(!word_wrap, |d| d.overflow_scroll())
                                     .cursor_text()
                                     .font_family(FONT_MONO)
                                     .text_size(px(code_fs))
@@ -10374,6 +12669,14 @@ impl WePostApp {
                                             cx.notify();
                                         }),
                                     )
+                                    .child(
+                                        div()
+                                            .when(!word_wrap, |d| {
+                                                d.w(px(body_content_w)).min_w_full()
+                                            })
+                                            .when(word_wrap, |d| d.w_full())
+                                            .flex()
+                                            .flex_col()
                                     .child(
                                         // Invisible probe to measure exact code column left X
                                         div()
@@ -10431,10 +12734,19 @@ impl WePostApp {
                                             line_starts.push((acc, part.to_string()));
                                             acc += part.chars().count() + 1;
                                         }
+                                        let comment_starts = if lang == "xml" {
+                                            let refs: Vec<&str> =
+                                                line_starts.iter().map(|(_, s)| s.as_str()).collect();
+                                            compute_xml_comment_starts(&refs)
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let total_chars = body_text.chars().count();
                                         let cur_c = self.cursor_pos.min(total_chars);
                                         d.children(line_starts.into_iter().enumerate().map(
                                             |(i, (start_c, line))| {
+                                                let starts_in_comment =
+                                                    comment_starts.get(i).copied().unwrap_or(false);
                                                 let line_len = line.chars().count();
                                                 let end_c = start_c + line_len;
                                                 let caret_col = if body_focused
@@ -10446,7 +12758,9 @@ impl WePostApp {
                                                     None
                                                 };
                                                 let line_for_click = line.clone();
-                                                let line_for_move = line.clone();
+                                                let hb_click = LineHitBox::new();
+                                                let hb_move = hb_click.clone();
+                                                let hb_render = hb_click.clone();
                                                 let sel_cols = body_sel.and_then(|(s, e)| {
                                                     if e <= start_c || s > end_c {
                                                         None
@@ -10460,9 +12774,11 @@ impl WePostApp {
                                                         }
                                                     }
                                                 });
+                                                let word_wrap = self.data.code_word_wrap;
                                                 div()
                                                     .id(SharedString::from(format!("bline-{i}")))
-                                                    .w_full()
+                                                    .when(word_wrap, |d| d.w_full())
+                                                    .when(!word_wrap, |d| d.min_w_full().flex_shrink_0())
                                                     .flex()
                                                     .items_start()
                                                     .gap(px(10.0))
@@ -10477,21 +12793,13 @@ impl WePostApp {
                                                                 window.focus(&this.focus_handle, cx);
                                                                 this.active_field =
                                                                     ActiveField::Body;
-                                                                let click_x: f32 =
-                                                                    ev.position.x.into();
-                                                                let left_x = this
-                                                                    .body_code_left_x
-                                                                    .lock()
-                                                                    .map(|g| *g)
-                                                                    .unwrap_or(0.0);
-                                                                let rel_x =
-                                                                    (click_x - left_x).max(0.0);
-                                                                let col = x_to_char_col_sized(
-                                                                    &line_for_click,
-                                                                    rel_x,
-                                                                    code_fs,
-                                                                )
-                                                                .min(line_len);
+                                                                let col = hb_click
+                                                                    .char_col_for_pos(
+                                                                        ev.position,
+                                                                        0.0,
+                                                                        code_fs,
+                                                                    )
+                                                                    .min(line_len);
                                                                 if ev.click_count >= 2 {
                                                                     let (ws, we) = word_bounds_at(
                                                                         &line_for_click,
@@ -10525,18 +12833,13 @@ impl WePostApp {
                                                             {
                                                                 return;
                                                             }
-                                                            let mx: f32 = ev.position.x.into();
-                                                            let left_x = this
-                                                                .body_code_left_x
-                                                                .lock()
-                                                                .map(|g| *g)
-                                                                .unwrap_or(0.0);
-                                                            let rel_x = (mx - left_x).max(0.0);
-                                                            let col = x_to_char_col_sized(
-                                                                &line_for_move,
-                                                                rel_x,
-                                                                code_fs,
-                                                            );
+                                                            let col = hb_move
+                                                                .char_col_for_pos(
+                                                                    ev.position,
+                                                                    0.0,
+                                                                    code_fs,
+                                                                )
+                                                                .min(line_len);
                                                             let pos = start_c + col;
                                                             if this.body_sel_end != Some(pos) {
                                                                 this.body_sel_end = Some(pos);
@@ -10558,17 +12861,22 @@ impl WePostApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
+                                                            .when(word_wrap, |d| d.flex_1().min_w_0())
+                                                            .when(!word_wrap, |d| {
+                                                                d.flex_shrink_0().pr(px(24.0))
+                                                            })
                                                             .child(
-                                                                render_highlighted_line_with_cursor(
+                                                                render_highlighted_line_with_wrap(
                                                                     &line,
                                                                     lang,
                                                                     theme,
                                                                     "",
                                                                     caret_col,
                                                                     sel_cols,
-                                                                    true,
+                                                                    wrap_w,
+                                                                    code_fs,
+                                                                    Some(hb_render),
+                                                                    starts_in_comment,
                                                                 ),
                                                             ),
                                                     )
@@ -10576,8 +12884,12 @@ impl WePostApp {
                                         ))
                                     }),
                                     )
-                                    .child(self.render_v_scrollbar("req-body", &self.req_body_scroll, theme, cx)),
-                            )
+                                    )
+                                    .child(self.render_v_scrollbar("req-body", &self.req_body_scroll, theme, cx))
+                                    .when(!word_wrap, |d| {
+                                        d.child(self.render_h_scrollbar("req-body", &self.req_body_scroll, theme, cx))
+                                    })
+                            })
                             .when_some(json_err, |d, err_msg| {
                                 d.child(
                                     div()
@@ -10957,10 +13269,10 @@ impl WePostApp {
             (active_headers > 0).then(|| active_headers.to_string()),
             false,
         ));
-        tabs.push((ReqTab::Auth, tr(lang, "认证", "Auth"), None, has_auth));
         let has_example = req.saved_example.is_some() || !req.response_notes.is_empty();
         let secondary_defs = [
             ("scripts", ReqTab::Scripts, tr(lang, "脚本", "Scripts"), has_scripts),
+            ("auth", ReqTab::Auth, tr(lang, "认证", "Auth"), has_auth),
             ("docs", ReqTab::Docs, tr(lang, "文档", "Docs"), has_docs),
             ("example", ReqTab::Example, tr(lang, "响应示例", "Example"), has_example),
         ];
@@ -11169,33 +13481,217 @@ impl WePostApp {
                         .gap(px(6.0))
                         .flex_shrink_0()
                         .when_some(plugin_label, |d, plg_name| {
+                            let plg_open = self.popup_menu == PopupMenu::PluginPicker;
+                            let plg_pos_cell = self.plugin_picker_btn_pos.clone();
                             d.child(
                                 div()
                                     .id("btn-req-tab-plugin-tag")
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .rounded(px(theme.radius_sm))
+                                    .relative()
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(if plg_open {
+                                        theme.bg_active
+                                    } else {
+                                        theme.bg_subtle
+                                    })
+                                    .border_1()
+                                    .border_color(if plg_open {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_hairline
+                                    })
                                     .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_primary))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.5))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
+                                    .gap(px(5.5))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
                                     .whitespace_nowrap()
-                                    .child(icon_svg("icons/plug.svg", px(11.5), theme.text_muted))
+                                    .tooltip(tip_fn("切换协议插件", None, theme.is_dark))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                let bx: f32 = bounds.origin.x.into();
+                                                let by: f32 =
+                                                    (bounds.origin.y + bounds.size.height).into();
+                                                let bw: f32 = bounds.size.width.into();
+                                                plg_pos_cell.set((bx, by + 4.0, bw));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(icon_svg("icons/plug.svg", px(12.0), theme.accent))
                                     .child(plg_name)
+                                    .child(icon_svg(
+                                        "icons/chevron-down.svg",
+                                        px(11.0),
+                                        theme.text_muted,
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.plugins = list_plugins();
-                                            this.settings_tab = SettingsTab::Plugins;
-                                            this.settings_open = true;
+                                            this.popup_menu =
+                                                if this.popup_menu == PopupMenu::PluginPicker {
+                                                    PopupMenu::None
+                                                } else {
+                                                    PopupMenu::PluginPicker
+                                                };
                                             cx.notify();
                                         }),
                                     ),
                             )
+                        })
+                        .when(self.req_tab == ReqTab::Body && !is_plugin, |d| {
+                            let cur_label = BODY_MODES
+                                .iter()
+                                .find(|(id, _)| *id == cur_body_mode.as_str())
+                                .map(|(_, l)| *l)
+                                .unwrap_or("None");
+                            let open = self.popup_menu == PopupMenu::BodyMode;
+                            let btn_pos_cell = self.body_mode_btn_pos.clone();
+                            let can_format = matches!(
+                                cur_body_mode.as_str(),
+                                "json" | "xml" | "text"
+                            ) || matches!(
+                                req.method_str().to_ascii_uppercase().as_str(),
+                                "GQL" | "GRPC"
+                            );
+                            d.child(
+                                div()
+                                    .id("btn-body-mode-dropdown")
+                                    .relative()
+                                    .h(px(23.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(if open { theme.bg_active } else { theme.bg_subtle })
+                                    .border_1()
+                                    .border_color(if open {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_hairline
+                                    })
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                let bx: f32 = bounds.origin.x.into();
+                                                let by: f32 =
+                                                    (bounds.origin.y + bounds.size.height).into();
+                                                btn_pos_cell.set((bx, by + 4.0));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(cur_label)
+                                    .child(icon_svg(
+                                        "icons/chevron-down.svg",
+                                        px(10.5),
+                                        theme.text_muted,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu =
+                                                if this.popup_menu == PopupMenu::BodyMode {
+                                                    PopupMenu::None
+                                                } else {
+                                                    PopupMenu::BodyMode
+                                                };
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .when(can_format, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-wrap-req-body")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(5.0))
+                                        .flex_shrink_0()
+                                        .bg(if self.data.code_word_wrap {
+                                            theme.accent_soft
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(tip_fn(
+                                            if self.data.code_word_wrap {
+                                                "关闭自动换行（横向滚动）"
+                                            } else {
+                                                "开启自动换行"
+                                            },
+                                            None,
+                                            theme.is_dark,
+                                        ))
+                                        .child(icon_svg(
+                                            "icons/wrap-text.svg",
+                                            px(12.5),
+                                            if self.data.code_word_wrap {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.data.code_word_wrap =
+                                                    !this.data.code_word_wrap;
+                                                this.persist();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-format-body")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(5.0))
+                                        .flex_shrink_0()
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(tip_fn("格式化", None, theme.is_dark))
+                                        .child(icon_svg(
+                                            "icons/sparkles.svg",
+                                            px(13.0),
+                                            theme.text_muted,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.format_request_body(cx);
+                                            }),
+                                        ),
+                                )
+                            })
                         })
                         .child(
                             div()
@@ -11214,6 +13710,15 @@ impl WePostApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .tooltip(tip_fn(
+                            if is_req_max {
+                                tr(&self.data.language, "恢复双栏视图", "Restore Split View")
+                            } else {
+                                tr(&self.data.language, "最大化请求面板", "Maximize Request Pane")
+                            },
+                            None,
+                            theme.is_dark,
+                        ))
                         .child(icon_svg(
                             if is_req_max {
                                 "icons/minimize.svg"
@@ -11281,18 +13786,24 @@ impl WePostApp {
                 div()
                     .h(px(40.0))
                     .flex_shrink_0()
-                    .px(px(16.0))
+                    .px(px(11.0))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(theme.border_hairline)
                     .child(
                         div()
+                            .id("resp-tabs-scroll")
+                            .flex_1()
+                            .min_w_0()
                             .h_full()
+                            .overflow_x_scroll()
                             .flex()
                             .items_center()
-                            .gap(px(18.0))
+                            .gap(px(10.0))
                             .children(
                                 [
                                     (RespTab::Body, tr(&self.data.language, "响应体", "Body"), None),
@@ -11393,6 +13904,11 @@ impl WePostApp {
                                                 cx.stop_propagation();
                                                 this.tab_focus_group = TabFocusGroup::ResponseTabs;
                                                 this.active_field = ActiveField::None;
+                                                if this.resp_tab != tab {
+                                                    this.resp_sel_anchor = None;
+                                                    this.resp_sel_end = None;
+                                                    this.resp_selecting = false;
+                                                }
                                                 this.resp_tab = tab;
                                                 cx.notify();
                                             }),
@@ -11404,10 +13920,14 @@ impl WePostApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(4.0))
+                            .min_w_0()
                             .flex_shrink_0()
+                            .max_w(px(268.0))
+                            .overflow_hidden()
                             .child(match &state {
                                 ResponseState::Success(res) => {
+                                    let lang = &self.data.language;
                                     let is_ok_status = (200..300).contains(&res.status);
                                     let st_col = if is_ok_status {
                                         theme.status_ok
@@ -11418,34 +13938,57 @@ impl WePostApp {
                                     };
                                     let mut st_bg = st_col;
                                     st_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
+                                    let full_status = format!("{} {}", res.status, res.status_text);
+                                    let compact_status = if res.status_text.len() <= 3 {
+                                        full_status.clone()
+                                    } else {
+                                        res.status.to_string()
+                                    };
+                                    let timing_str = format!(
+                                        "{}ms · {}",
+                                        res.duration_ms,
+                                        format_bytes(res.size_bytes)
+                                    );
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
+                                        .gap(px(4.0))
+                                        .min_w_0()
+                                        .text_size(px(10.5))
                                         .child(
                                             div()
-                                                .px(px(7.0))
+                                                .id("resp-status-pill")
+                                                .max_w(px(82.0))
+                                                .px(px(6.0))
                                                 .py(px(2.0))
                                                 .rounded_full()
                                                 .bg(st_bg)
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(5.0))
+                                                .gap(px(4.0))
                                                 .font_family(FONT_MONO)
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(st_col)
-                                                .whitespace_nowrap()
+                                                .tooltip(tip_fn(
+                                                    full_status.clone(),
+                                                    Some(timing_str.clone()),
+                                                    theme.is_dark,
+                                                ))
                                                 .when(is_ok_status, |d| {
-                                                    d.child(render_pulse_dot("resp-ok-dot", st_col, 5.5))
+                                                    d.child(render_pulse_dot("resp-ok-dot", st_col, 5.0))
                                                 })
-                                                .child(format!("{} {}", res.status, res.status_text)),
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .child(compact_status),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .id("btn-resp-timing-jump")
-                                                .px(px(5.0))
+                                                .px(px(4.0))
                                                 .py(px(1.5))
                                                 .rounded(px(4.5))
                                                 .hover(|s| s.bg(theme.bg_hover))
@@ -11453,11 +13996,7 @@ impl WePostApp {
                                                 .font_family(FONT_MONO)
                                                 .text_color(theme.text_muted)
                                                 .whitespace_nowrap()
-                                                .child(format!(
-                                                    "{} ms · {}",
-                                                    res.duration_ms,
-                                                    format_bytes(res.size_bytes)
-                                                ))
+                                                .child(timing_str)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
@@ -11470,8 +14009,8 @@ impl WePostApp {
                                         .child(
                                             div()
                                                 .id("btn-resp-header-search")
-                                                .w(px(24.0))
-                                                .h(px(24.0))
+                                                .w(px(22.0))
+                                                .h(px(22.0))
                                                 .rounded(px(theme.radius_sm))
                                                 .bg(if self.resp_search_open || !self.resp_search.is_empty() {
                                                     theme.accent_soft
@@ -11483,10 +14022,14 @@ impl WePostApp {
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .tooltip(tip_fn("在响应中搜索", None, theme.is_dark))
+                                                .tooltip(tip_fn(
+                                                    tr(lang, "在响应中搜索", "Search in Response"),
+                                                    Some(format!("{MOD_KEY}F")),
+                                                    theme.is_dark,
+                                                ))
                                                 .child(icon_svg(
                                                     "icons/search.svg",
-                                                    px(12.5),
+                                                    px(12.0),
                                                     if self.resp_search_open || !self.resp_search.is_empty() {
                                                         theme.accent
                                                     } else {
@@ -11511,6 +14054,51 @@ impl WePostApp {
                                                     }),
                                                 ),
                                         )
+                                        .child(
+                                            div()
+                                                .id("btn-resp-header-wrap")
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(theme.radius_sm))
+                                                .bg(if self.data.code_word_wrap {
+                                                    theme.accent_soft
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .tooltip(tip_fn(
+                                                    if self.data.code_word_wrap {
+                                                        "关闭自动换行（横向滚动）"
+                                                    } else {
+                                                        "开启自动换行"
+                                                    },
+                                                    None,
+                                                    theme.is_dark,
+                                                ))
+                                                .child(icon_svg(
+                                                    "icons/wrap-text.svg",
+                                                    px(12.0),
+                                                    if self.data.code_word_wrap {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.code_word_wrap =
+                                                            !this.data.code_word_wrap;
+                                                        this.persist();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
                                         .child({
                                             let copy_body_hdr = if self.resp_raw_mode {
                                                 res.body.clone()
@@ -11519,18 +14107,22 @@ impl WePostApp {
                                             };
                                             div()
                                                 .id("btn-resp-header-copy")
-                                                .w(px(24.0))
-                                                .h(px(24.0))
+                                                .w(px(22.0))
+                                                .h(px(22.0))
                                                 .rounded(px(theme.radius_sm))
                                                 .hover(|s| s.bg(theme.bg_hover))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .tooltip(tip_fn("复制响应体", None, theme.is_dark))
+                                                .tooltip(tip_fn(
+                                                    tr(lang, "复制响应体", "Copy Response Body"),
+                                                    None,
+                                                    theme.is_dark,
+                                                ))
                                                 .child(icon_svg(
                                                     "icons/copy.svg",
-                                                    px(12.5),
+                                                    px(12.0),
                                                     theme.text_muted,
                                                 ))
                                                 .on_mouse_down(
@@ -11555,10 +14147,11 @@ impl WePostApp {
                             })
                             .child({
                                 let is_resp_max = self.split_focus == SplitFocus::ResponseOnly;
+                                let lang = &self.data.language;
                                 div()
                                     .id("btn-resp-pane-expand")
-                                    .w(px(24.0))
-                                    .h(px(24.0))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
                                     .rounded(px(5.0))
                                     .flex_shrink_0()
                                     .bg(if is_resp_max {
@@ -11571,6 +14164,15 @@ impl WePostApp {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
+                                    .tooltip(tip_fn(
+                                        if is_resp_max {
+                                            tr(lang, "恢复双栏视图", "Restore Split View")
+                                        } else {
+                                            tr(lang, "最大化响应面板", "Maximize Response Pane")
+                                        },
+                                        None,
+                                        theme.is_dark,
+                                    ))
                                     .child(icon_svg(
                                         if is_resp_max {
                                             "icons/minimize.svg"
@@ -11645,9 +14247,9 @@ impl WePostApp {
                                         .text_size(px(12.0))
                                         .text_color(theme.text_muted)
                                         .child(if lang == "en" {
-                                            format!("Press {MOD_KEY}↵ to send request and inspect response")
+                                            format!("Press {MOD_KEY}{ENTER_KEY} to send request and inspect response")
                                         } else {
-                                            format!("按下 {MOD_KEY}↵ 发送请求并查看响应")
+                                            format!("按下 {MOD_KEY}{ENTER_KEY} 发送请求并查看响应")
                                         }),
                                 ),
                         )
@@ -11660,7 +14262,7 @@ impl WePostApp {
                                 .text_color(theme.text_muted)
                                 .children(
                                     [
-                                        (format!("{MOD_KEY}↵"), tr(lang, "发送", "Send")),
+                                        (format!("{MOD_KEY}{ENTER_KEY}"), tr(lang, "发送", "Send")),
                                         (format!("{MOD_KEY}L"), tr(lang, "地址", "URL")),
                                         (format!("{MOD_KEY}K"), tr(lang, "命令", "Cmd")),
                                         (format!("{MOD_KEY}S"), tr(lang, "保存", "Save")),
@@ -11673,12 +14275,13 @@ impl WePostApp {
                                             .gap(px(5.0))
                                             .child(
                                                 div()
-                                                    .px(px(6.0))
+                                                    .px(px(6.5))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
                                                     .bg(theme.bg_surface)
                                                     .border_1()
-                                                    .border_color(theme.border_hairline)
+                                                    .border_b_2()
+                                                    .border_color(theme.border_subtle)
                                                     .font_family(FONT_MONO)
                                                     .text_size(px(10.5))
                                                     .text_color(theme.text_secondary)
@@ -11731,7 +14334,7 @@ impl WePostApp {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child("正在执行请求..."),
+                                    .child(tr(&self.data.language, "正在执行请求...", "Sending request...")),
                             ),
                     )
                     .into_any_element(),
@@ -11746,8 +14349,8 @@ impl WePostApp {
                     .into_any_element(),
                 ResponseState::Success(res) => {
                     let reveal_id = SharedString::from(format!(
-                        "resp-reveal-{:?}-{}-{}",
-                        self.resp_tab, res.duration_ms, res.size_bytes
+                        "resp-reveal-seq-{}",
+                        self.response_seq
                     ));
                     let inner = match self.resp_tab {
                     RespTab::Body => {
@@ -11790,6 +14393,9 @@ impl WePostApp {
                             .min_h_0()
                             .flex()
                             .flex_col()
+                            .when_some(res.ai_metrics.as_ref(), |d, ai| {
+                                d.child(self.render_ai_metrics_bar(theme, ai, cx))
+                            })
                             .when(self.resp_search_open || !self.resp_search.is_empty() || !res.leak_warnings.is_empty(), |d| {
                                 d.child(
                                     div()
@@ -12063,7 +14669,11 @@ impl WePostApp {
                                     }
                                 }
                                 let field_notes = Arc::new(merged_notes);
-                                if self.resp_tree_mode && lang == "json" {
+                                if let Some(ai) = res.ai_metrics.as_ref().filter(|_| {
+                                    !self.resp_raw_mode && self.ai_resp_view != AiRespViewMode::Raw
+                                }) {
+                                    self.render_ai_stream_body(theme, ai, cx)
+                                } else if self.resp_tree_mode && lang == "json" {
                                     let parsed_json_opt = res
                                         .cached_json
                                         .clone()
@@ -12400,6 +15010,48 @@ impl WePostApp {
                                                 .get(last_vis_row)
                                                 .map(|s| s.chars().count())
                                                 .unwrap_or(0);
+                                            let resp_comment_starts = if lang_copy == "xml" {
+                                                let refs: Vec<&str> = lines_for_vlist
+                                                    .iter()
+                                                    .map(String::as_str)
+                                                    .collect();
+                                                compute_xml_comment_starts(&refs)
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            let word_wrap = self.data.code_word_wrap;
+                                            let max_resp_px = visible_rows
+                                                .iter()
+                                                .filter_map(|&idx| {
+                                                    let l = lines_for_vlist.get(idx)?;
+                                                    let mut w = estimate_code_line_px(l, code_fs);
+                                                    if lang_copy == "json"
+                                                        && let Some(k) = extract_json_key(l)
+                                                        && let Some(note) = notes_for_vlist.get(k)
+                                                    {
+                                                        w += 16.0
+                                                            + estimate_code_line_px(
+                                                                &format!("// {note}"),
+                                                                code_fs,
+                                                            );
+                                                    }
+                                                    Some(w)
+                                                })
+                                                .fold(0.0_f32, f32::max);
+                                            let resp_content_w =
+                                                gutter_w + 18.0 + 10.0 + max_resp_px + 72.0;
+                                            let resp_vw: f32 =
+                                                self.resp_body_scroll.bounds().size.width.into();
+                                            let resp_wrap_w = if word_wrap {
+                                                Some(if resp_vw > 140.0 {
+                                                    (resp_vw - 16.0 - (gutter_w + 18.0) - 10.0)
+                                                        .max(120.0)
+                                                } else {
+                                                    420.0
+                                                })
+                                            } else {
+                                                None
+                                            };
                                             div()
                                                 .relative()
                                                 .flex_1()
@@ -12411,12 +15063,16 @@ impl WePostApp {
                                                     div()
                                                         .id("resp-body-wrap-scroll")
                                                         .track_scroll(&self.resp_body_scroll)
-                                                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                                        .on_scroll(cx.listener(|this, _, _, cx| this.touch_scrollbar("resp-body", cx)))
                                                         .flex_1()
                                                         .min_h_0()
                                                         .w_full()
+                                                        .pb(px(16.0))
                                                         .cursor_text()
-                                                        .overflow_y_scroll()
+                                                        .when(word_wrap, |d| {
+                                                            d.overflow_y_scroll().overflow_x_hidden()
+                                                        })
+                                                        .when(!word_wrap, |d| d.overflow_scroll())
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(move |this, _, window, cx| {
@@ -12439,6 +15095,14 @@ impl WePostApp {
                                                         )
                                                 .flex()
                                                 .flex_col()
+                                                .child(
+                                                    div()
+                                                        .when(!word_wrap, |d| {
+                                                            d.w(px(resp_content_w)).min_w_full()
+                                                        })
+                                                        .when(word_wrap, |d| d.w_full())
+                                                        .flex()
+                                                        .flex_col()
                                                 .children(visible_rows.into_iter().map(move |i| {
                                                     let fold_end = fold_ranges.get(&i).copied();
                                                     let is_folded = fold_end.is_some() && folded_set.contains(&i);
@@ -12487,13 +15151,17 @@ impl WePostApp {
                                                     let ent_move = view_entity.clone();
                                                     let ent_rclick = view_entity.clone();
                                                     let rclick_key = json_key.clone();
-                                                    let code_offset = 8.0 + 3.0 + gutter_w + 18.0 + 10.0;
+                                                    let hb_resp_down = LineHitBox::new();
+                                                    let hb_resp_move = hb_resp_down.clone();
+                                                    let hb_resp_render = hb_resp_down.clone();
+                                                    let _ = (&ox_down, &ox_move, &line_owned_mv);
                                                     div()
                                                         .id(SharedString::from(format!(
                                                             "rline-{i}"
                                                         )))
                                                         .min_h(px(code_lh))
-                                                        .w_full()
+                                                        .when(word_wrap, |d| d.w_full())
+                                                        .when(!word_wrap, |d| d.min_w_full())
                                                         .flex_shrink_0()
                                                         .px(px(3.0))
                                                         .rounded(px(3.0))
@@ -12513,14 +15181,13 @@ impl WePostApp {
                                                             MouseButton::Left,
                                                             move |ev, _, cx| {
                                                                 cx.stop_propagation();
-                                                                let mx: f32 = ev.position.x.into();
-                                                                let rel_x = mx
-                                                                    - (ox_down.get() + code_offset);
-                                                                let col = x_to_char_col_sized(
-                                                                    &line_owned,
-                                                                    rel_x,
-                                                                    code_fs,
-                                                                );
+                                                                let col = hb_resp_down
+                                                                    .char_col_for_pos(
+                                                                        ev.position,
+                                                                        0.0,
+                                                                        code_fs,
+                                                                    )
+                                                                    .min(line_len);
                                                                 let click_cnt = ev.click_count;
                                                                 let shift = ev.modifiers.shift;
                                                                 let line_for_dbl =
@@ -12587,14 +15254,13 @@ impl WePostApp {
                                                             },
                                                         )
                                                         .on_mouse_move(move |ev, _, cx| {
-                                                            let mx: f32 = ev.position.x.into();
-                                                            let rel_x = mx
-                                                                - (ox_move.get() + code_offset);
-                                                            let col = x_to_char_col_sized(
-                                                                &line_owned_mv,
-                                                                rel_x,
-                                                                code_fs,
-                                                            );
+                                                            let col = hb_resp_move
+                                                                .char_col_for_pos(
+                                                                    ev.position,
+                                                                    0.0,
+                                                                    code_fs,
+                                                                )
+                                                                .min(line_len);
                                                             ent_move.update(cx, |app, cx| {
                                                                 if app.resp_selecting
                                                                     && app.resp_sel_end
@@ -12670,20 +15336,29 @@ impl WePostApp {
                                                         )
                                                         .child(
                                                             div()
-                                                                .flex_1()
-                                                                .min_w_0()
+                                                                .when(word_wrap, |d| {
+                                                                    d.flex_1().min_w_0().flex_wrap()
+                                                                })
+                                                                .when(!word_wrap, |d| {
+                                                                    d.flex_shrink_0().pr(px(24.0))
+                                                                })
                                                                 .flex()
-                                                                .flex_wrap()
                                                                 .items_center()
                                                                 .child(
-                                                                    render_highlighted_line_with_cursor(
+                                                                    render_highlighted_line_with_wrap(
                                                                         line,
                                                                         lang_copy,
                                                                         &theme_copy,
                                                                         &needle_copy,
                                                                         cursor_col,
                                                                         sel_cols,
-                                                                        true,
+                                                                        resp_wrap_w,
+                                                                        code_fs,
+                                                                        Some(hb_resp_render),
+                                                                        resp_comment_starts
+                                                                            .get(i)
+                                                                            .copied()
+                                                                            .unwrap_or(false),
                                                                     ),
                                                                 )
                                                                 .when_some(
@@ -12716,11 +15391,9 @@ impl WePostApp {
                                                                 .when_some(note_text, |d, note| {
                                                                     d.child(
                                                                         div()
-                                                                            .ml(px(8.0))
-                                                                            .text_size(px(
-                                                                                (code_fs * 0.9)
-                                                                                    .max(10.0),
-                                                                            ))
+                                                                            .ml(px(12.0))
+                                                                            .font_family(FONT_MONO)
+                                                                            .text_size(px(code_fs))
                                                                             .text_color(
                                                                                 theme_copy
                                                                                     .text_muted,
@@ -12734,7 +15407,11 @@ impl WePostApp {
                                                         )
                                                 }))
                                                 )
+                                                )
                                                 .child(self.render_v_scrollbar("resp-body", &self.resp_body_scroll, theme, cx))
+                                                .when(!word_wrap, |d| {
+                                                    d.child(self.render_h_scrollbar("resp-body", &self.resp_body_scroll, theme, cx))
+                                                })
                                                 .into_any_element()
                                         } else {
                                             let last_row = line_count.saturating_sub(1);
@@ -13215,30 +15892,224 @@ impl WePostApp {
                                 )
                             })
                             .when(!sr.logs.is_empty(), |d| {
+                                let all_logs_text = sr.logs.join("\n");
+                                let last_log_row = sr.logs.len().saturating_sub(1);
+                                let last_log_col = sr
+                                    .logs
+                                    .last()
+                                    .map(|s| s.chars().count())
+                                    .unwrap_or(0);
+                                let sel_bounds = match (self.resp_sel_anchor, self.resp_sel_end) {
+                                    (Some(a), Some(b)) => Some(if a <= b { (a, b) } else { (b, a) }),
+                                    _ => None,
+                                };
+                                let caret_pos = self.resp_sel_end.or(self.resp_sel_anchor);
+                                let log_fs = 11.5_f32;
                                 d.child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(px(6.0))
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_secondary)
-                                                .child("脚本控制台输出"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_secondary)
+                                                        .child("脚本控制台输出"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-copy-script-logs")
+                                                        .h(px(22.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(theme.bg_subtle)
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_secondary)
+                                                        .child(icon_svg(
+                                                            "icons/copy.svg",
+                                                            px(11.5),
+                                                            theme.text_muted,
+                                                        ))
+                                                        .child("复制")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        all_logs_text.clone(),
+                                                                    ),
+                                                                );
+                                                                this.show_toast("已复制控制台输出", cx);
+                                                            }),
+                                                        ),
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .id("script-logs-box")
                                                 .p(px(10.0))
                                                 .rounded(px(8.0))
                                                 .bg(theme.bg_subtle)
+                                                .cursor_text()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(11.5))
-                                                .line_height(px(18.0))
+                                                .text_size(px(log_fs))
+                                                .line_height(px(19.0))
                                                 .text_color(theme.text_primary)
                                                 .flex()
                                                 .flex_col()
-                                                .children(sr.logs.into_iter().map(|l| div().child(l))),
+                                                .gap(px(2.0))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        window.focus(&this.focus_handle, cx);
+                                                        this.active_field = ActiveField::None;
+                                                        this.resp_sel_anchor =
+                                                            Some((last_log_row, last_log_col));
+                                                        this.resp_sel_end =
+                                                            Some((last_log_row, last_log_col));
+                                                        this.resp_selecting = false;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .children(sr.logs.into_iter().enumerate().map(
+                                                    |(li, line)| {
+                                                        let line_len = line.chars().count();
+                                                        let cursor_col = caret_pos
+                                                            .filter(|(r, _)| *r == li)
+                                                            .map(|(_, c)| c.min(line_len));
+                                                        let sel_cols = sel_bounds.and_then(|(s, e)| {
+                                                            if s == e || li < s.0 || li > e.0 {
+                                                                None
+                                                            } else if s.0 == e.0 {
+                                                                Some((
+                                                                    s.1.min(line_len),
+                                                                    e.1.min(line_len),
+                                                                ))
+                                                            } else if li == s.0 {
+                                                                Some((s.1.min(line_len), line_len))
+                                                            } else if li == e.0 {
+                                                                Some((0, e.1.min(line_len)))
+                                                            } else {
+                                                                Some((0, line_len))
+                                                            }
+                                                        });
+                                                        let hb_down = LineHitBox::new();
+                                                        let hb_move = hb_down.clone();
+                                                        let hb_render = hb_down.clone();
+                                                        let line_dbl = line.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "slog-line-{li}"
+                                                            )))
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .cursor_text()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this,
+                                                                          ev: &gpui::MouseDownEvent,
+                                                                          window,
+                                                                          cx| {
+                                                                        cx.stop_propagation();
+                                                                        window.focus(
+                                                                            &this.focus_handle,
+                                                                            cx,
+                                                                        );
+                                                                        this.active_field =
+                                                                            ActiveField::None;
+                                                                        let col = hb_down
+                                                                            .char_col_for_pos(
+                                                                                ev.position,
+                                                                                0.0,
+                                                                                log_fs,
+                                                                            )
+                                                                            .min(line_len);
+                                                                        if ev.click_count >= 3 {
+                                                                            this.resp_sel_anchor =
+                                                                                Some((li, 0));
+                                                                            this.resp_sel_end =
+                                                                                Some((li, line_len));
+                                                                            this.resp_selecting =
+                                                                                false;
+                                                                        } else if ev.click_count == 2
+                                                                        {
+                                                                            let (ws, we) =
+                                                                                word_bounds_at(
+                                                                                    &line_dbl,
+                                                                                    col,
+                                                                                );
+                                                                            this.resp_sel_anchor =
+                                                                                Some((li, ws));
+                                                                            this.resp_sel_end =
+                                                                                Some((li, we));
+                                                                            this.resp_selecting =
+                                                                                false;
+                                                                        } else {
+                                                                            this.resp_sel_anchor =
+                                                                                Some((li, col));
+                                                                            this.resp_sel_end =
+                                                                                Some((li, col));
+                                                                            this.resp_selecting =
+                                                                                true;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .on_mouse_move(cx.listener(
+                                                                move |this,
+                                                                      ev: &MouseMoveEvent,
+                                                                      _,
+                                                                      cx| {
+                                                                    if !this.resp_selecting
+                                                                        || ev.pressed_button
+                                                                            != Some(MouseButton::Left)
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    let col = hb_move
+                                                                        .char_col_for_pos(
+                                                                            ev.position,
+                                                                            0.0,
+                                                                            log_fs,
+                                                                        )
+                                                                        .min(line_len);
+                                                                    if this.resp_sel_end
+                                                                        != Some((li, col))
+                                                                    {
+                                                                        this.resp_sel_end =
+                                                                            Some((li, col));
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(render_highlighted_line_with_hit(
+                                                                &line,
+                                                                "text",
+                                                                theme,
+                                                                "",
+                                                                cursor_col,
+                                                                sel_cols,
+                                                                true,
+                                                                Some(hb_render),
+                                                            ))
+                                                    },
+                                                )),
                                         ),
                                 )
                             })
@@ -13365,6 +16236,608 @@ impl WePostApp {
             .into_any_element()
     }
 
+    fn render_ai_metrics_bar(
+        &self,
+        theme: &AppTheme,
+        ai: &model::AiStreamMetrics,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = &self.data.language;
+        let active_view = if self.resp_raw_mode {
+            AiRespViewMode::Raw
+        } else {
+            self.ai_resp_view
+        };
+
+        let model_label = ai
+            .model
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| ai.provider.clone());
+
+        let mut ttft_bg: gpui::Hsla = gpui::rgb(0x8b5cf6).into();
+        ttft_bg.a = if theme.is_dark { 0.18 } else { 0.11 };
+        let ttft_fg: gpui::Hsla = if theme.is_dark {
+            gpui::rgb(0xc4b5fd).into()
+        } else {
+            gpui::rgb(0x6d28d9).into()
+        };
+
+        let mut tps_bg = theme.status_ok;
+        tps_bg.a = if theme.is_dark { 0.16 } else { 0.10 };
+
+        let ttft_tooltip = {
+            let mut parts = vec![format!("HTTP 首包 (TTFB): {}", format_ms_compact(ai.ttfb_ms))];
+            if let Some(t) = ai.ttft_ms {
+                parts.push(format!("首 Token (TTFT): {}", format_ms_compact(t)));
+            }
+            if let Some(c) = ai.ttfc_ms
+                && ai.ttft_ms != Some(c)
+            {
+                parts.push(format!("首正文 (TTFC): {}", format_ms_compact(c)));
+            }
+            if ai.generation_ms > 0 {
+                parts.push(format!("生成耗时: {}", format_ms_compact(ai.generation_ms)));
+            }
+            parts.join(" · ")
+        };
+
+        let token_summary = match (ai.prompt_tokens, ai.completion_tokens, ai.total_tokens) {
+            (Some(p), Some(c), _) => Some(format!("↑{p} · ↓{c}")),
+            (None, Some(c), _) => Some(format!("↓{c} tok")),
+            (_, _, Some(t)) => Some(format!("{t} tok")),
+            _ => None,
+        };
+        let token_tooltip = {
+            let mut parts = Vec::new();
+            if let Some(p) = ai.prompt_tokens {
+                parts.push(format!("输入 Prompt: {p}"));
+            }
+            if let Some(c) = ai.completion_tokens {
+                parts.push(format!("输出 Completion: {c}"));
+            }
+            if let Some(r) = ai.reasoning_tokens {
+                parts.push(format!("思考 Reasoning: {r}"));
+            }
+            if let Some(ca) = ai.cached_tokens {
+                parts.push(format!("缓存命中 Cached: {ca}"));
+            }
+            if let Some(t) = ai.total_tokens {
+                parts.push(format!("总计 Total: {t}"));
+            }
+            parts.join(" · ")
+        };
+
+        let copy_text = if !ai.content_text.is_empty() {
+            ai.content_text.clone()
+        } else {
+            ai.reasoning_text.clone()
+        };
+        let has_copyable = !copy_text.is_empty();
+
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex_shrink_0()
+            .bg(theme.bg_subtle)
+            .border_b_1()
+            .border_color(theme.border_hairline)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    // Model / Live streaming badge
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(theme.accent_soft)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .when(ai.is_streaming, |d| {
+                                d.child(render_pulse_dot("ai-stream-dot", theme.accent, 5.5))
+                            })
+                            .when(!ai.is_streaming, |d| {
+                                d.child(icon_svg("icons/sparkles.svg", px(11.0), theme.accent))
+                            })
+                            .child(if ai.is_streaming {
+                                format!("{} · {}", tr(lang, "流式生成中", "Streaming"), model_label)
+                            } else {
+                                model_label
+                            }),
+                    )
+                    // TTFT badge
+                    .when_some(ai.ttft_ms, |d, ttft| {
+                        d.child(
+                            div()
+                                .id("ai-metric-ttft")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(ttft_bg)
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ttft_fg)
+                                .tooltip(tip_fn(ttft_tooltip.clone(), None, theme.is_dark))
+                                .child(format!(
+                                    "{} {}",
+                                    tr(lang, "首字 TTFT", "TTFT"),
+                                    format_ms_compact(ttft)
+                                )),
+                        )
+                    })
+                    // TPS badge
+                    .when_some(ai.tokens_per_sec, |d, tps| {
+                        let label = if ai.is_tps_estimated {
+                            format!("~{tps:.1} 帧/s")
+                        } else {
+                            format!("{tps:.1} tok/s")
+                        };
+                        d.child(
+                            div()
+                                .id("ai-metric-tps")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(tps_bg)
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.status_ok)
+                                .tooltip(tip_fn(
+                                    if ai.is_tps_estimated {
+                                        "实时估算速率（流结束后若返回 usage 将自动切换为精确 tok/s）"
+                                    } else {
+                                        "模型输出吞吐速度 (Completion Tokens / 生成耗时)"
+                                    },
+                                    None,
+                                    theme.is_dark,
+                                ))
+                                .child(label),
+                        )
+                    })
+                    // Token usage badge
+                    .when_some(token_summary, |d, tok_str| {
+                        d.child(
+                            div()
+                                .id("ai-metric-tokens")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(theme.bg_surface)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(theme.text_secondary)
+                                .tooltip(tip_fn(token_tooltip.clone(), None, theme.is_dark))
+                                .child(tok_str),
+                        )
+                    })
+                    // Finish reason badge
+                    .when_some(ai.finish_reason.clone(), |d, fr| {
+                        d.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(theme.bg_surface)
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(fr),
+                        )
+                    }),
+            )
+            // Right-side 3-mode view toggle + copy answer
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(theme.bg_window)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .children(
+                                [
+                                    (
+                                        AiRespViewMode::Rendered,
+                                        tr(lang, "AI 视图", "AI View").to_string(),
+                                    ),
+                                    (
+                                        AiRespViewMode::Events,
+                                        format!(
+                                            "{} ({})",
+                                            tr(lang, "事件帧", "Frames"),
+                                            ai.chunk_count
+                                        ),
+                                    ),
+                                    (
+                                        AiRespViewMode::Raw,
+                                        tr(lang, "原始响应", "Raw").to_string(),
+                                    ),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (mode, label))| {
+                                    let is_act = active_view == mode;
+                                    div()
+                                        .id(SharedString::from(format!("ai-view-seg-{idx}")))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.5))
+                                        .bg(if is_act {
+                                            theme.bg_surface
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            if !is_act {
+                                                s.bg(theme.bg_hover)
+                                            } else {
+                                                s
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .font_weight(if is_act {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_act {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(label)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.ai_resp_view = mode;
+                                                this.resp_raw_mode = mode == AiRespViewMode::Raw;
+                                                cx.notify();
+                                            }),
+                                        )
+                                }),
+                            ),
+                    )
+                    .when(has_copyable, |d| {
+                        d.child(
+                            div()
+                                .id("btn-ai-copy-content")
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(theme.bg_surface)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(10.5))
+                                .text_color(theme.text_secondary)
+                                .child(icon_svg("icons/copy.svg", px(11.0), theme.text_muted))
+                                .child(tr(lang, "复制正文", "Copy Text"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                        this.show_toast("已复制 AI 生成正文", cx);
+                                    }),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_ai_stream_body(
+        &self,
+        theme: &AppTheme,
+        ai: &model::AiStreamMetrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let lang = &self.data.language;
+        if self.ai_resp_view == AiRespViewMode::Events {
+            let events = ai.events.clone();
+            return div()
+                .id("resp-ai-events-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when(events.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .p(px(16.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("暂无流式事件帧（非流式 JSON 响应可直接查看 AI 视图或原始响应）"),
+                    )
+                })
+                .children(events.into_iter().map(|ev| {
+                    let (tag_label, tag_col): (&str, gpui::Hsla) = match ev.kind.as_str() {
+                        "reasoning" => ("思考", gpui::rgb(0x8b5cf6).into()),
+                        "content" => ("正文", theme.accent),
+                        "tool" => ("工具", theme.status_warn),
+                        "usage" => ("用量", theme.status_ok),
+                        "done" => ("结束", theme.text_muted),
+                        _ => ("事件", theme.text_secondary),
+                    };
+                    let mut tag_bg = tag_col;
+                    tag_bg.a = if theme.is_dark { 0.16 } else { 0.10 };
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(theme.bg_subtle)
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted)
+                                .child(format!("#{}", ev.seq)),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .flex_shrink_0()
+                                .text_color(theme.text_secondary)
+                                .child(format!("+{}", format_ms_compact(ev.elapsed_ms))),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(tag_bg)
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tag_col)
+                                .child(tag_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.text_primary)
+                                .child(ev.preview.replace('\n', "\\n")),
+                        )
+                }))
+                .into_any_element();
+        }
+
+        // Default: AiRespViewMode::Rendered (Collapsible Thinking + Live Markdown + Tool Calls)
+        let has_reasoning = !ai.reasoning_text.trim().is_empty();
+        let has_content = !ai.content_text.is_empty();
+        let is_thinking_live = ai.is_streaming && has_reasoning && !has_content;
+        let reasoning_chars = ai.reasoning_text.chars().count();
+        let collapsed = self.ai_thinking_collapsed;
+
+        div()
+            .id("resp-ai-rendered-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // 1. Collapsible Thinking / Reasoning Card
+            .when(has_reasoning, |d| {
+                let mut think_accent: gpui::Hsla = gpui::rgb(0x8b5cf6).into();
+                think_accent.a = if theme.is_dark { 0.75 } else { 0.65 };
+                let header_title = if is_thinking_live {
+                    tr(lang, "正在深度思考...", "Thinking...")
+                } else {
+                    tr(lang, "深度思考过程", "Thought Process")
+                };
+                let meta_suffix = if let Some(rtok) = ai.reasoning_tokens {
+                    format!("{reasoning_chars} 字 · {rtok} tok")
+                } else {
+                    format!("{reasoning_chars} 字")
+                };
+                d.child(
+                    div()
+                        .w_full()
+                        .rounded(px(8.0))
+                        .bg(theme.bg_subtle)
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("btn-toggle-ai-thinking")
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon_svg(
+                                            if collapsed {
+                                                "icons/chevron-right.svg"
+                                            } else {
+                                                "icons/chevron-down.svg"
+                                            },
+                                            px(12.0),
+                                            theme.text_muted,
+                                        ))
+                                        .when(is_thinking_live, |d2| {
+                                            d2.child(render_pulse_dot(
+                                                "ai-think-dot",
+                                                gpui::rgb(0x8b5cf6).into(),
+                                                5.5,
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_secondary)
+                                                .child(header_title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child(meta_suffix),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ai_thinking_collapsed = !this.ai_thinking_collapsed;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .when(!collapsed, |d2| {
+                            d2.child(
+                                div()
+                                    .mx(px(12.0))
+                                    .mb(px(10.0))
+                                    .pl(px(10.0))
+                                    .border_l_2()
+                                    .border_color(think_accent)
+                                    .text_size(px(12.0))
+                                    .line_height(px(20.0))
+                                    .text_color(theme.text_muted)
+                                    .child(ai.reasoning_text.clone()),
+                            )
+                        }),
+                )
+            })
+            // 2. Main Answer (Live Markdown Rendering)
+            .when(has_content, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(render_markdown(&ai.content_text, theme)),
+                )
+            })
+            // 3. Tool Calls (if any)
+            .when(!ai.tool_calls.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(ai.tool_calls.iter().enumerate().map(|(i, (name, args))| {
+                            let pretty_args = format_json_pretty(args).unwrap_or_else(|_| args.clone());
+                            div()
+                                .id(SharedString::from(format!("ai-tool-call-{i}")))
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon_svg("icons/terminal.svg", px(12.0), theme.status_warn))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(format!("Tool Call: {name}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_window)
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(pretty_args),
+                                )
+                        })),
+                )
+            })
+            // 4. Live streaming pulse footer
+            .when(ai.is_streaming, |d| {
+                d.child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(render_loading_dots("ai-gen-dots", theme.accent, 4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(if !has_content && !has_reasoning {
+                                    tr(lang, "等待模型输出首个 Token...", "Waiting for first token...")
+                                } else {
+                                    tr(lang, "模型正在流式输出...", "Streaming tokens...")
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_timeline_pane(
         &self,
         theme: &AppTheme,
@@ -13395,8 +16868,31 @@ impl WePostApp {
         }
         phases.push(("首包等待 (TTFB)", tl.ttfb_ms, cursor, gpui::rgb(0x10b981).into()));
         cursor += tl.ttfb_ms;
-        phases.push(("内容下载 (Download)", tl.download_ms, cursor, gpui::rgb(0x6366f1).into()));
-        cursor += tl.download_ms;
+        if let Some(ttft) = tl.ttft_ms {
+            let prefill_wait = ttft.saturating_sub(tl.ttfb_ms);
+            if prefill_wait > 0 {
+                phases.push((
+                    "模型首字等待 (TTFT - TTFB)",
+                    prefill_wait,
+                    cursor,
+                    gpui::rgb(0x8b5cf6).into(),
+                ));
+                cursor += prefill_wait;
+            }
+            let gen_ms = tl
+                .generation_ms
+                .unwrap_or_else(|| tl.download_ms.saturating_sub(prefill_wait));
+            phases.push((
+                "模型流式生成 (Generation)",
+                gen_ms,
+                cursor,
+                gpui::rgb(0x6366f1).into(),
+            ));
+            cursor += gen_ms;
+        } else {
+            phases.push(("内容下载 (Download)", tl.download_ms, cursor, gpui::rgb(0x6366f1).into()));
+            cursor += tl.download_ms;
+        }
 
         let scale_total = tl.total_ms.max(cursor).max(1) as f32;
         let m_col = method_color(theme, &tl.request_method);
@@ -14341,25 +17837,66 @@ impl WePostApp {
             .text_size(px(11.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
+                    .child({
+                        let mottos: &[(&str, &str)] = &[
+                            ("简洁是可靠的前提", "Simplicity is prerequisite for reliability"),
+                            ("先让它跑通，再让它优雅", "Make it work, make it right, make it fast"),
+                            ("少即是多 · 保持克制", "Less, but better"),
+                            ("好接口自己会说话", "Good APIs speak for themselves"),
+                            ("代码是写给人看的，顺便让机器执行", "Code is read far more often than written"),
+                            ("保持敏锐，干净交付", "Stay sharp, ship clean"),
+                            ("每一毫秒都值得打磨", "Every millisecond matters"),
+                            ("复杂留给自己，简单留给用户", "Absorb complexity, deliver clarity"),
+                            ("慢即是稳，稳即是快", "Slow is smooth, smooth is fast"),
+                            ("细节成就质感", "Craft lives in the details"),
+                        ];
+                        let day_idx = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| (d.as_secs() / 86400) as usize)
+                            .unwrap_or(0);
+                        let (zh_m, en_m) = mottos[(day_idx + self.motto_offset) % mottos.len()];
+                        let motto_txt = tr(&self.data.language, zh_m, en_m);
                         div()
+                            .id("btn-daily-motto")
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_secondary))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .flex_shrink_0()
+                            .cursor_pointer()
                             .text_color(theme.text_muted)
-                            .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
-                            .child(render_pulse_dot("engine-dot", theme.status_ok, 6.0))
-                            .child(format!("WePost · {}", theme.preset_name)),
-                    )
+                            .tooltip(tip_fn(
+                                tr(&self.data.language, "每日一言 · 点击切换", "Daily Motto · Click to switch"),
+                                None,
+                                theme.is_dark,
+                            ))
+                            .child(render_pulse_dot("engine-dot", theme.status_ok, 5.5))
+                            .child(motto_txt)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.motto_offset = this.motto_offset.wrapping_add(1);
+                                    cx.notify();
+                                }),
+                            )
+                    })
                     .when_some(self.status_toast.clone(), |d, msg| {
                         let toast_id = SharedString::from(format!("toast-{msg}"));
                         d.child(animate_toast(
                             toast_id,
                             div()
+                                .max_w(px(360.0))
                                 .px(px(8.0))
                                 .py(px(1.5))
                                 .rounded_full()
@@ -14367,6 +17904,7 @@ impl WePostApp {
                                 .text_color(theme.accent)
                                 .font_weight(FontWeight::MEDIUM)
                                 .whitespace_nowrap()
+                                .truncate()
                                 .child(msg),
                         ))
                     }),
@@ -14562,10 +18100,13 @@ impl WePostApp {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.settings_tab = SettingsTab::About;
-                                    this.settings_open = true;
+                                    this.update_modal_open = true;
                                     this.popup_menu = PopupMenu::None;
-                                    this.check_for_updates(cx);
+                                    if !this.update_downloading && !this.update_installing {
+                                        this.check_for_updates(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                 }),
                             ),
                     ),
@@ -14671,7 +18212,7 @@ impl WePostApp {
                     .right(if cfg!(target_os = "macos") {
                         px(108.0)
                     } else {
-                        px(136.0)
+                        px(244.0)
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(animate_popover(
@@ -14992,19 +18533,23 @@ impl WePostApp {
                 } else {
                     px(220.0)
                 };
-                let (has_scripts, has_docs, has_example) = self
+                let (has_auth, has_scripts, has_docs, has_example) = self
                     .active_request()
                     .map(|req| {
                         (
+                            req.auth
+                                .as_ref()
+                                .is_some_and(|a| a.auth_type != "none" && !a.auth_type.is_empty()),
                             req.pre_script.as_deref().is_some_and(|s| !s.trim().is_empty())
                                 || req.post_script.as_deref().is_some_and(|s| !s.trim().is_empty()),
                             req.docs.as_deref().is_some_and(|d| !d.trim().is_empty()),
                             req.saved_example.is_some() || !req.response_notes.is_empty(),
                         )
                     })
-                    .unwrap_or((false, false, false));
+                    .unwrap_or((false, false, false, false));
                 let items = [
                     ("scripts", ReqTab::Scripts, tr(lang, "脚本 (Pre / Post)", "Scripts"), has_scripts),
+                    ("auth", ReqTab::Auth, tr(lang, "认证", "Auth"), has_auth),
                     ("docs", ReqTab::Docs, tr(lang, "接口文档", "Docs"), has_docs),
                     ("example", ReqTab::Example, tr(lang, "响应示例", "Response Example"), has_example),
                 ];
@@ -15114,13 +18659,490 @@ impl WePostApp {
                     .into_any_element()
             }
 
+            PopupMenu::SidebarAdd => {
+                let (bx, by) = self.sidebar_add_btn_pos.get();
+                let menu_w = 232.0_f32;
+                let left = (bx - menu_w + 24.0).max(12.0);
+                div()
+                    .id("popup-sidebar-add")
+                    .occlude()
+                    .absolute()
+                    .top(px(by))
+                    .left(px(left))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(animate_popover(
+                        "anim-popup-sidebar-add",
+                        div()
+                            .w(px(menu_w))
+                            .p(px(5.0))
+                            .rounded(px(theme.radius_md))
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .shadow(shadow_popover(theme))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .id("sbadd-new-req")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(icon_svg("icons/plus.svg", px(13.0), theme.accent))
+                                            .child("新建接口请求"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{MOD_KEY}N")),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.create_new_request(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sbadd-new-col")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/folder.svg", px(13.0), theme.text_muted))
+                                    .child("新建集合")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.create_new_collection(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(theme.border_hairline))
+                            .child(
+                                div()
+                                    .id("sbadd-import-file")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/download.svg", px(13.0), theme.accent))
+                                    .child("从文件导入 (JSON / .bru)…")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.prompt_import_file_or_dir(
+                                                "选择 Postman / Apifox / Bruno / OpenAPI / Insomnia / WePost 文件",
+                                                true,
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sbadd-import-bruno-dir")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/folder-open.svg", px(13.0), theme.text_muted))
+                                    .child("导入 Bruno 目录 (.bru)…")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.prompt_import_file_or_dir(
+                                                "选择 Bruno 集合目录（包含 .bru 文件）",
+                                                false,
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sbadd-import-clip")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/clipboard.svg", px(13.0), theme.text_muted))
+                                    .child("从剪贴板智能导入 (cURL / JSON)")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.import_postman_or_openapi_from_clipboard(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(theme.border_hairline))
+                            .child(
+                                div()
+                                    .id("sbadd-export-pm")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/upload.svg", px(13.0), theme.text_muted))
+                                    .child("导出 Postman v2.1")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.export_workspace_format("postman", cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sbadd-export-oa")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/code.svg", px(13.0), theme.text_muted))
+                                    .child("导出 OpenAPI 3.0")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.export_workspace_format("openapi", cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sbadd-export-md")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/file-text.svg", px(13.0), theme.text_muted))
+                                    .child("导出 Markdown 接口文档")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.export_workspace_format("markdown", cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sbadd-export-wp")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(icon_svg("icons/save.svg", px(13.0), theme.text_muted))
+                                    .child("导出 WePost 原生备份")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.export_workspace_format("wepost", cx);
+                                        }),
+                                    ),
+                            ),
+                    ))
+                    .into_any_element()
+            }
+
+            PopupMenu::PluginPicker => {
+                let (bx, by, bw) = self.plugin_picker_btn_pos.get();
+                let cur_proto = self
+                    .active_request()
+                    .and_then(|r| r.plugin_protocol.clone())
+                    .unwrap_or_default();
+                let plugins = self.plugins.clone();
+                let menu_w = 244.0_f32;
+                let left = (bx + bw - menu_w).max(12.0);
+                div()
+                    .id("popup-plugin-picker")
+                    .occlude()
+                    .absolute()
+                    .top(px(by))
+                    .left(px(left))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(animate_popover(
+                        "anim-popup-plugin-picker",
+                        div()
+                            .w(px(menu_w))
+                            .p(px(5.0))
+                            .rounded(px(theme.radius_md))
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .shadow(shadow_popover(theme))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_muted)
+                                    .child("选择协议插件"),
+                            )
+                            .when(plugins.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(8.0))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child("暂未安装其他协议插件"),
+                                )
+                            })
+                            .children(plugins.into_iter().map(|plg| {
+                                let pid = plg.manifest.protocol_id.clone();
+                                let pname = plg.manifest.name.clone();
+                                let badge = plg
+                                    .manifest
+                                    .protocol_badge
+                                    .clone()
+                                    .unwrap_or_else(|| plg.manifest.protocol_label.clone());
+                                let sel = cur_proto == pid;
+                                div()
+                                    .id(SharedString::from(format!("pick-plg-{pid}")))
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .bg(if sel {
+                                        theme.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .min_w_0()
+                                            .child(icon_svg(
+                                                "icons/plug.svg",
+                                                px(12.5),
+                                                if sel { theme.accent } else { theme.text_muted },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(if sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if sel {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_primary
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(pname.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.bg_subtle)
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(badge.clone()),
+                                            )
+                                            .when(sel, |x| {
+                                                x.child(icon_svg(
+                                                    "icons/check.svg",
+                                                    px(12.0),
+                                                    theme.accent,
+                                                ))
+                                            }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(r) = this.active_request_mut() {
+                                                r.plugin_protocol = Some(pid.clone());
+                                                r.method = Some(badge.clone());
+                                            }
+                                            this.req_tab = ReqTab::Plugin;
+                                            this.popup_menu = PopupMenu::None;
+                                            this.mark_active_dirty();
+                                            this.show_toast(
+                                                format!("已切换协议插件：{pname}"),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                            }))
+                            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(theme.border_hairline))
+                            .child(
+                                div()
+                                    .id("pick-plg-http")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(icon_svg("icons/globe.svg", px(12.5), theme.text_muted))
+                                    .child("切换为标准 HTTP (POST)")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(r) = this.active_request_mut() {
+                                                r.plugin_protocol = None;
+                                                r.method = Some("POST".to_string());
+                                            }
+                                            this.req_tab = ReqTab::Body;
+                                            this.popup_menu = PopupMenu::None;
+                                            this.mark_active_dirty();
+                                            this.show_toast("已切换为标准 HTTP 请求", cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pick-plg-manage")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(icon_svg(
+                                        "icons/settings.svg",
+                                        px(12.5),
+                                        theme.text_muted,
+                                    ))
+                                    .child("管理 / 安装插件…")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.popup_menu = PopupMenu::None;
+                                            this.plugins = list_plugins();
+                                            this.settings_tab = SettingsTab::Plugins;
+                                            this.settings_open = true;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    ))
+                    .into_any_element()
+            }
+
             PopupMenu::BodyMode => {
-                let sb_w = self.data.sidebar_width.clamp(180.0, 480.0);
-                let left_offset = if self.sidebar_open {
-                    px(sb_w + 12.0)
-                } else {
-                    px(12.0)
-                };
+                let (bx, by) = self.body_mode_btn_pos.get();
                 let cur_mode = self
                     .active_request()
                     .map(|r| r.body_type_str().to_string())
@@ -15129,8 +19151,8 @@ impl WePostApp {
                     .id("popup-body-mode")
                     .occlude()
                     .absolute()
-                    .top(px(208.0))
-                    .left(left_offset)
+                    .top(px(by))
+                    .left(px((bx - 68.0).max(12.0)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(animate_popover(
                         "anim-popup-body-mode",
@@ -15569,6 +19591,7 @@ impl WePostApp {
                                         div()
                                             .h(px(28.0))
                                             .px(px(10.0))
+                                            .rounded_t(px(7.0))
                                             .bg(theme.bg_subtle)
                                             .border_b_1()
                                             .border_color(theme.border_hairline)
@@ -15816,10 +19839,1735 @@ impl WePostApp {
             ))
     }
 
-    fn render_settings_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn builtin_watermark_plugins() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+        vec![
+            (
+                "builtin-minimal-corner",
+                "极简双行角标",
+                "Minimal Corner Tag",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="190" viewBox="0 0 320 190"><g transform="rotate({{angle}} 160 95)"><line x1="64" y1="62" x2="256" y2="62" stroke="black" stroke-width="0.9" stroke-opacity="0.45"/><text x="160" y="90" text-anchor="middle" font-family="SF Pro Display, PingFang SC, sans-serif" font-size="18" font-weight="600" letter-spacing="2.2" fill="black">{{lines_svg}}</text><text x="160" y="122" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" letter-spacing="2.8" fill="black" fill-opacity="0.72">{{env}} · {{date}}</text><line x1="92" y1="136" x2="228" y2="136" stroke="black" stroke-width="0.7" stroke-opacity="0.35"/></g></svg>"#,
+            ),
+            (
+                "builtin-confidential-seal",
+                "机密双圈印鉴",
+                "Confidential Seal",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200"><g transform="rotate({{angle}} 160 100)"><rect x="44" y="48" width="232" height="104" rx="10" fill="none" stroke="black" stroke-width="1.8"/><rect x="50" y="54" width="220" height="92" rx="7" fill="none" stroke="black" stroke-width="0.8" stroke-dasharray="4 3"/><text x="160" y="92" text-anchor="middle" font-family="SF Pro Display, PingFang SC, sans-serif" font-size="18" font-weight="700" letter-spacing="2.4" fill="black">{{lines_svg}}</text><text x="160" y="126" text-anchor="middle" font-family="Didot, Georgia, serif" font-size="11" letter-spacing="3.5" fill="black" fill-opacity="0.78">{{subtitle}} · {{date}}</text></g></svg>"#,
+            ),
+            (
+                "builtin-cyber-grid",
+                "极客网格水印",
+                "Cyber Tech Grid",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="330" height="195" viewBox="0 0 330 195"><g transform="rotate({{angle}} 165 98)"><path d="M52 54 L66 54 M52 54 L52 68 M278 54 L264 54 M278 54 L278 68 M52 142 L66 142 M52 142 L52 128 M278 142 L264 142 M278 142 L278 128" stroke="black" stroke-width="1.4" fill="none"/><text x="165" y="92" text-anchor="middle" font-family="SF Mono, Menlo, Consolas, monospace" font-size="16.5" font-weight="600" letter-spacing="2.6" fill="black">{{lines_svg}}</text><text x="165" y="124" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10" letter-spacing="2.0" fill="black" fill-opacity="0.72">[{{workspace}} // {{env}} // {{date}}]</text></g></svg>"#,
+            ),
+            (
+                "builtin-editorial-crest",
+                "高定装饰框线",
+                "Editorial Crest",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="340" height="200" viewBox="0 0 340 200"><g transform="rotate({{angle}} 170 100)"><polygon points="170,40 176,46 170,52 164,46" fill="black" fill-opacity="0.65"/><text x="170" y="92" text-anchor="middle" font-family="Georgia, Songti SC, serif" font-size="19" font-style="italic" font-weight="500" letter-spacing="2.5" fill="black">{{lines_svg}}</text><text x="170" y="124" text-anchor="middle" font-family="Didot, Bodoni 72, Georgia, serif" font-size="11.5" letter-spacing="4.2" fill="black" fill-opacity="0.80">{{subtitle}}</text><line x1="110" y1="142" x2="230" y2="142" stroke="black" stroke-width="0.9" stroke-opacity="0.5"/></g></svg>"#,
+            ),
+        ]
+    }
+
+    fn sanitize_custom_watermark_svg(raw: &str) -> Result<String, &'static str> {
+        sanitize_custom_watermark_svg(raw)
+    }
+
+    fn build_watermark_svg(
+        &self,
+        main_raw: &str,
+        sub_raw: &str,
+        wm_style: &str,
+        sub_font: &str,
+        show_divider: bool,
+        angle: i32,
+        size_preset: &str,
+        wm_mode: &str,
+        custom_svg_raw: &str,
+    ) -> (SharedString, Vec<u8>, f32, f32) {
+        let env_name = self
+            .active_env()
+            .map(|e| e.name.as_str())
+            .unwrap_or("No Env");
+        let ws_name = self
+            .active_workspace()
+            .map(|w| w.name.as_str())
+            .unwrap_or("Workspace");
+        let (today_str, time_str) = {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64 + 8 * 3600)
+                .unwrap_or(0);
+            let days = secs.div_euclid(86400);
+            let day_secs = secs.rem_euclid(86400);
+            let hh = day_secs / 3600;
+            let mm = (day_secs % 3600) / 60;
+            let z = days + 719468;
+            let era = if z >= 0 { z } else { z - 146096 } / 146097;
+            let doe = (z - era * 146097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let day = doy - (153 * mp + 2) / 5 + 1;
+            let month = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = if month <= 2 { y + 1 } else { y };
+            (
+                format!("{year:04}-{month:02}-{day:02}"),
+                format!("{hh:02}:{mm:02}"),
+            )
+        };
+        let resolve = |raw: &str| -> String {
+            raw.trim()
+                .replace("{{env}}", env_name)
+                .replace("{{date}}", &today_str)
+                .replace("{{time}}", &time_str)
+                .replace("{{workspace}}", ws_name)
+                .replace("{{version}}", env!("CARGO_PKG_VERSION"))
+        };
+        let escape_xml = |s: &str| -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+
+        let main_txt = resolve(main_raw);
+        let sub_txt = resolve(sub_raw);
+        let main_lines: Vec<String> = main_txt
+            .split('\n')
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let has_sub = !sub_txt.is_empty();
+        let sub_esc = escape_xml(&sub_txt);
+        let angle = angle.clamp(-45, 45);
+
+        // Custom SVG / AI Style Plugin Mode
+        if wm_mode == "custom_svg"
+            && let Ok(safe_tpl) = Self::sanitize_custom_watermark_svg(custom_svg_raw)
+        {
+            let lines_svg = if main_lines.len() <= 1 {
+                escape_xml(main_lines.first().map(String::as_str).unwrap_or("WePost"))
+            } else {
+                main_lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let dy = if i == 0 { "0" } else { "1.28em" };
+                        format!(r#"<tspan x="50%" dy="{dy}">{}</tspan>"#, escape_xml(l))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            };
+            let single_main = escape_xml(&main_lines.join(" · "));
+            let rendered = safe_tpl
+                .replace("{{lines_svg}}", &lines_svg)
+                .replace("{{text}}", if single_main.is_empty() { "WePost" } else { &single_main })
+                .replace("{{subtitle}}", if sub_esc.is_empty() { env_name } else { &sub_esc })
+                .replace("{{env}}", &escape_xml(env_name))
+                .replace("{{date}}", &today_str)
+                .replace("{{time}}", &time_str)
+                .replace("{{workspace}}", &escape_xml(ws_name))
+                .replace("{{version}}", env!("CARGO_PKG_VERSION"))
+                .replace("{{angle}}", &angle.to_string());
+
+            let parse_attr_f32 = |attr: &str, default_val: f32| -> f32 {
+                let pat = format!("{attr}=\"");
+                rendered
+                    .find(&pat)
+                    .and_then(|pos| {
+                        let rest = &rendered[pos + pat.len()..];
+                        let end = rest.find('"')?;
+                        rest[..end].trim_end_matches("px").parse::<f32>().ok()
+                    })
+                    .map(|v| v.clamp(120.0, 640.0))
+                    .unwrap_or(default_val)
+            };
+            let tile_w = parse_attr_f32("width", 320.0);
+            let tile_h = parse_attr_f32("height", 195.0);
+            let key = SharedString::from(format!(
+                "wm-custom://{angle}/{tile_w:.0}x{tile_h:.0}/{}",
+                rendered.len() ^ (rendered.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)))
+            ));
+            return (key, rendered.into_bytes(), tile_w, tile_h);
+        }
+
+        let font_px: f32 = match size_preset {
+            "sm" => 21.0,
+            "lg" => 35.0,
+            _ => 27.0,
+        };
+        let line_step = font_px * 1.28;
+        let sub_px: f32 = match sub_font {
+            // Cursive / script fonts have small x-height, so boost significantly for crisp legibility
+            "editorial" => (font_px * 0.78).clamp(16.0, 28.0),
+            "editorial_italic" | "didone" => (font_px * 0.64).clamp(14.0, 23.0),
+            _ => (font_px * 0.52).clamp(12.0, 19.0),
+        };
+
+        let (font_family, font_weight, font_style, letter_spacing, is_stamp) = match wm_style {
+            "kaiti" => (
+                "Kaiti SC, KaiTi, STKaiti, FangSong, BiauKai, Georgia, serif",
+                "500",
+                "normal",
+                "3.0",
+                false,
+            ),
+            "handwriting" => (
+                "Xingkai SC, STXingkai, HanziPen SC, KaiTi, Segoe Script, Brush Script MT, cursive",
+                "500",
+                "normal",
+                "2.6",
+                false,
+            ),
+            "weibei" => (
+                "Weibei SC, STZhongsong, SimSun, Songti SC, STSong, Georgia, serif",
+                "600",
+                "normal",
+                "3.2",
+                false,
+            ),
+            "yuanti" => (
+                "Yuanti SC, YouYuan, Microsoft YaHei UI, Hiragino Maru Gothic ProN, PingFang SC, sans-serif",
+                "600",
+                "normal",
+                "2.2",
+                false,
+            ),
+            "minimal" => (
+                "SF Pro Display, Segoe UI, Microsoft YaHei UI, PingFang SC, Helvetica Neue, sans-serif",
+                "600",
+                "normal",
+                "1.6",
+                false,
+            ),
+            "serif" => (
+                "Didot, Bodoni 72, Songti SC, STZhongsong, SimSun, Georgia, serif",
+                "500",
+                "normal",
+                "2.4",
+                false,
+            ),
+            "mono" => (
+                "SF Mono, Cascadia Mono, Consolas, Menlo, monospace",
+                "600",
+                "normal",
+                "2.8",
+                false,
+            ),
+            "stamp" => (
+                "Weibei SC, STZhongsong, SimSun, Songti SC, Segoe UI, serif",
+                "700",
+                "normal",
+                "2.2",
+                true,
+            ),
+            _ => (
+                // "editorial" — bold italic display serif inspired by luxury editorial watermarks
+                "Georgia, Baskerville, Didot, Songti SC, STZhongsong, SimSun, Times New Roman, serif",
+                "700",
+                "italic",
+                "1.4",
+                false,
+            ),
+        };
+
+        let (sub_family, sub_weight, sub_style_attr, sub_spacing, uppercase_sub, sub_opacity) = match sub_font {
+            "editorial_italic" => (
+                "Georgia, Baskerville, Didot, Songti SC, STZhongsong, Times New Roman, serif",
+                "600",
+                "italic",
+                "1.8",
+                false,
+                "0.88",
+            ),
+            "didone" => (
+                "Didot, Bodoni 72, Georgia, Cambria, Times New Roman, serif",
+                "600",
+                "normal",
+                "3.2",
+                false,
+                "0.88",
+            ),
+            "editorial" => (
+                "Snell Roundhand, Segoe Script, Lucida Handwriting, Brush Script MT, Georgia, serif",
+                "600",
+                "italic",
+                "1.2",
+                false,
+                "0.92",
+            ),
+            "geometric" => (
+                "Futura, Century Gothic, Segoe UI, Avenir Next, Helvetica Neue, sans-serif",
+                "600",
+                "normal",
+                "4.0",
+                true,
+                "0.86",
+            ),
+            "tech_mono" => (
+                "SF Mono, Cascadia Mono, Consolas, Menlo, monospace",
+                "600",
+                "normal",
+                "2.8",
+                true,
+                "0.86",
+            ),
+            _ => (
+                // "tracked_sans" — refined wide-tracked uppercase sans right beneath the divider hairline
+                "SF Pro Text, Segoe UI, Microsoft YaHei UI, Helvetica Neue, PingFang SC, sans-serif",
+                "600",
+                "normal",
+                "3.8",
+                true,
+                "0.86",
+            ),
+        };
+        let sub_display = if uppercase_sub {
+            sub_txt.to_uppercase()
+        } else {
+            sub_txt.clone()
+        };
+        let sub_esc = escape_xml(&sub_display);
+
+        let raw_main_w = main_lines
+            .iter()
+            .map(|l| {
+                l.chars().fold(0.0_f32, |acc, c| {
+                    acc + if c.is_ascii() { font_px * 0.56 } else { font_px * 1.02 }
+                })
+            })
+            .fold(0.0_f32, f32::max);
+        let raw_sub_w = if has_sub {
+            sub_display.chars().fold(0.0_f32, |acc, c| {
+                acc + if c.is_ascii() {
+                    if sub_font == "editorial" {
+                        sub_px * 0.48
+                    } else {
+                        sub_px * 0.68
+                    }
+                } else {
+                    sub_px * 1.05
+                }
+            })
+        } else {
+            0.0
+        };
+        let est_main_w = raw_main_w + 28.0;
+        let est_sub_w = if has_sub { raw_sub_w + 32.0 } else { 0.0 };
+        let line_count = main_lines.len().max(1);
+        let main_block_h = font_px + (line_count.saturating_sub(1) as f32) * line_step;
+        let content_w = est_main_w.max(est_sub_w).clamp(150.0, 480.0);
+        let divider_gap = if show_divider && (has_sub || !main_lines.is_empty()) {
+            11.0
+        } else {
+            5.0
+        };
+        let content_h = if has_sub {
+            main_block_h + divider_gap + sub_px + 12.0
+        } else {
+            main_block_h + if show_divider { 16.0 } else { 10.0 }
+        };
+        let tile_w = (content_w + 100.0).max(310.0);
+        let tile_h = (content_w * 0.54 + content_h + 54.0).max(200.0);
+        let cx_t = tile_w * 0.5;
+        let cy_t = tile_h * 0.5;
+
+        let total_block_h = if has_sub {
+            main_block_h + divider_gap + sub_px
+        } else {
+            main_block_h
+        };
+        let first_line_y = cy_t - total_block_h * 0.5 + font_px * 0.5;
+        let last_main_bottom =
+            first_line_y + (line_count.saturating_sub(1) as f32) * line_step + font_px * 0.56;
+        let divider_y = last_main_bottom + 5.0;
+        let sub_y = divider_y + divider_gap * 0.65 + sub_px * 0.55;
+
+        let stamp_rect = if is_stamp {
+            let rw = content_w + 26.0;
+            let rh = content_h + 22.0;
+            let rx = cx_t - rw * 0.5;
+            let ry = cy_t - rh * 0.5;
+            format!(
+                r#"<rect x="{rx:.1}" y="{ry:.1}" width="{rw:.1}" height="{rh:.1}" rx="6" fill="none" stroke="black" stroke-width="1.6"/><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="4" fill="none" stroke="black" stroke-width="0.7" stroke-dasharray="3 2"/>"#,
+                rx + 3.5,
+                ry + 3.5,
+                rw - 7.0,
+                rh - 7.0
+            )
+        } else {
+            String::new()
+        };
+
+        let divider_el = if show_divider && !is_stamp {
+            let visual_w = if has_sub && raw_sub_w > 0.0 {
+                (raw_main_w * 0.68 + raw_sub_w * 0.32).min(raw_main_w.max(raw_sub_w))
+            } else {
+                raw_main_w
+            };
+            let line_half = (visual_w * 0.38).clamp(28.0, 92.0);
+            let lx1 = cx_t - line_half;
+            let lx2 = cx_t + line_half;
+            format!(
+                r#"<line x1="{lx1:.1}" y1="{divider_y:.1}" x2="{lx2:.1}" y2="{divider_y:.1}" stroke="black" stroke-width="1.0" stroke-opacity="0.50"/>"#
+            )
+        } else {
+            String::new()
+        };
+
+        let main_tspans = main_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let ly = first_line_y + (idx as f32) * line_step;
+                format!(
+                    r#"<tspan x="{cx_t:.1}" y="{ly:.1}">{}</tspan>"#,
+                    escape_xml(line)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+
+        let sub_el = if has_sub {
+            format!(
+                r#"<text x="{cx_t:.1}" y="{sub_y:.1}" text-anchor="middle" dominant-baseline="central" font-family="{sub_family}" font-size="{sub_px:.1}" font-weight="{sub_weight}" font-style="{sub_style_attr}" letter-spacing="{sub_spacing}" fill="black" fill-opacity="{sub_opacity}">{sub_esc}</text>"#
+            )
+        } else {
+            String::new()
+        };
+
+        let svg_markup = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{tile_w:.0}" height="{tile_h:.0}" viewBox="0 0 {tile_w:.0} {tile_h:.0}"><g transform="rotate({angle} {cx_t:.1} {cy_t:.1})">{stamp_rect}<text x="{cx_t:.1}" y="{first_line_y:.1}" text-anchor="middle" dominant-baseline="central" font-family="{font_family}" font-size="{font_px:.1}" font-weight="{font_weight}" font-style="{font_style}" letter-spacing="{letter_spacing}" fill="black">{main_tspans}</text>{divider_el}{sub_el}</g></svg>"#
+        );
+        let key = SharedString::from(format!(
+            "wm://{wm_style}/{sub_font}/{show_divider}/{angle}/{font_px:.1}/{main_txt}|{sub_txt}"
+        ));
+        (key, svg_markup.into_bytes(), tile_w, tile_h)
+    }
+
+    fn is_watermark_active(&self) -> bool {
+        if self.data.watermark_mode == "custom_svg" {
+            !self.data.watermark_custom_svg.trim().is_empty()
+        } else {
+            !self.data.watermark_text.trim().is_empty()
+                || !self.data.watermark_subtitle.trim().is_empty()
+        }
+    }
+
+    fn render_watermark_overlay(&self, theme: &AppTheme) -> gpui::AnyElement {
+        let (svg_key, svg_bytes, tile_w, tile_h) = self.build_watermark_svg(
+            &self.data.watermark_text,
+            &self.data.watermark_subtitle,
+            &self.data.watermark_style,
+            &self.data.watermark_sub_font,
+            self.data.watermark_divider,
+            self.data.watermark_angle,
+            &self.data.watermark_size,
+            &self.data.watermark_mode,
+            &self.data.watermark_custom_svg,
+        );
+        let (base_x, base_y, scale): (f32, f32, f32) = match self.data.watermark_density.as_str() {
+            "sparse" => (420.0, 265.0, 1.32),
+            "dense" => (265.0, 180.0, 0.96),
+            _ => (340.0, 220.0, 1.12),
+        };
+        let step_x = (tile_w * scale).max(base_x);
+        let step_y = (tile_h * scale).max(base_y);
+        let mut wm_col = theme.text_primary;
+        wm_col.a = match self.data.watermark_opacity.as_str() {
+            "low" => if theme.is_dark { 0.036 } else { 0.045 },
+            "high" => if theme.is_dark { 0.105 } else { 0.125 },
+            _ => if theme.is_dark { 0.062 } else { 0.078 },
+        };
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let bw: f32 = bounds.size.width.into();
+                let bh: f32 = bounds.size.height.into();
+                let cols = ((bw / step_x).ceil() as usize).clamp(1, 28) + 1;
+                let rows = ((bh / step_y).ceil() as usize).clamp(1, 28) + 1;
+                for r in 0..rows {
+                    let row_shift = if r % 2 == 1 { step_x * 0.5 } else { 0.0 };
+                    for c in 0..cols {
+                        let ox = (c as f32) * step_x + row_shift - tile_w * 0.25;
+                        let oy = (r as f32) * step_y - tile_h * 0.15;
+                        let tile_bounds = gpui::Bounds::new(
+                            gpui::Point::new(bounds.origin.x + px(ox), bounds.origin.y + px(oy)),
+                            gpui::Size::new(px(tile_w), px(tile_h)),
+                        );
+                        let _ = window.paint_svg(
+                            tile_bounds,
+                            svg_key.clone(),
+                            Some(&svg_bytes),
+                            gpui::TransformationMatrix::unit(),
+                            wm_col,
+                            cx,
+                        );
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    fn wm_dropdown_options(
+        &self,
+        dd_key: &str,
+    ) -> (Vec<(&'static str, &'static str)>, String) {
         let lang = &self.data.language;
-        let nav_items: [(SettingsTab, &'static str, &'static str); 5] = [
+        match dd_key {
+            "style" => (
+                vec![
+                    ("kaiti", tr(lang, "楷书书法 Kaiti", "Calligraphy Kaiti")),
+                    ("handwriting", tr(lang, "行楷手写 Calligraphy", "Handwriting Script")),
+                    ("weibei", tr(lang, "魏碑金石 Weibei", "Weibei Stone Serif")),
+                    ("editorial", tr(lang, "杂志雅宋 Editorial", "Editorial Italic")),
+                    ("yuanti", tr(lang, "现代圆体 Rounded", "Rounded Sans")),
+                    ("minimal", tr(lang, "极简无衬线 Minimal", "Minimal Sans")),
+                    ("serif", tr(lang, "雅致衬线 Serif", "Classic Serif")),
+                    ("mono", tr(lang, "极客等宽 Mono", "Geek Mono")),
+                    ("stamp", tr(lang, "双线印章 Stamp", "Double Stamp")),
+                ],
+                self.wm_draft_style.clone(),
+            ),
+            "sub_font" => (
+                vec![
+                    ("tracked_sans", tr(lang, "宽距无衬线 Tracked", "Tracked Uppercase")),
+                    ("editorial_italic", tr(lang, "杂志斜体衬线 Italic", "Editorial Serif Italic")),
+                    ("didone", tr(lang, "奢华衬线 Didot", "Didot")),
+                    ("editorial", tr(lang, "艺术花体 Script", "Script")),
+                    ("geometric", tr(lang, "现代几何 Futura", "Futura")),
+                    ("tech_mono", tr(lang, "工程等宽 Mono", "Mono")),
+                ],
+                self.wm_draft_sub_font.clone(),
+            ),
+            "angle" => (
+                vec![("-30", "-30°"), ("-24", "-24°"), ("-15", "-15°"), ("0", "0°")],
+                self.wm_draft_angle.to_string(),
+            ),
+            "size" => (
+                vec![
+                    ("sm", tr(lang, "小", "S")),
+                    ("md", tr(lang, "中", "M")),
+                    ("lg", tr(lang, "大", "L")),
+                ],
+                self.wm_draft_size.clone(),
+            ),
+            "opacity" => (
+                vec![
+                    ("low", tr(lang, "极淡", "Low")),
+                    ("medium", tr(lang, "适中", "Med")),
+                    ("high", tr(lang, "清晰", "High")),
+                ],
+                self.wm_draft_opacity.clone(),
+            ),
+            "density" => (
+                vec![
+                    ("sparse", tr(lang, "稀疏", "Sparse")),
+                    ("medium", tr(lang, "适中", "Med")),
+                    ("dense", tr(lang, "紧凑", "Dense")),
+                ],
+                self.wm_draft_density.clone(),
+            ),
+            _ => (Vec::new(), String::new()),
+        }
+    }
+
+    fn apply_wm_dropdown_choice(&mut self, dd_key: &str, val_key: &str) {
+        match dd_key {
+            "style" => self.wm_draft_style = val_key.to_string(),
+            "sub_font" => self.wm_draft_sub_font = val_key.to_string(),
+            "angle" => {
+                if let Ok(a) = val_key.parse::<i32>() {
+                    self.wm_draft_angle = a;
+                }
+            }
+            "size" => self.wm_draft_size = val_key.to_string(),
+            "opacity" => self.wm_draft_opacity = val_key.to_string(),
+            "density" => self.wm_draft_density = val_key.to_string(),
+            _ => {}
+        }
+    }
+
+    fn render_wm_dropdown(
+        &self,
+        theme: &AppTheme,
+        dd_key: &'static str,
+        label: &'static str,
+        current_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let is_open = self.wm_open_dropdown == Some(dd_key);
+        let anchor_cell = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32, 220.0_f32)));
+        let anchor_measure = std::rc::Rc::clone(&anchor_cell);
+        let anchor_click = std::rc::Rc::clone(&anchor_cell);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("wm-dd-{dd_key}")))
+                    .relative()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(theme.radius_sm))
+                    .bg(theme.bg_input)
+                    .border_1()
+                    .border_color(if is_open {
+                        theme.border_focus
+                    } else {
+                        theme.border_subtle
+                    })
+                    .when(is_open, |d| d.shadow(shadow_focus_ring(theme)))
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                let bx: f32 = bounds.origin.x.into();
+                                let by: f32 = (bounds.origin.y + bounds.size.height).into();
+                                let bw: f32 = bounds.size.width.into();
+                                anchor_measure.set((bx, by, bw));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(current_label),
+                    )
+                    .child(icon_svg(
+                        "icons/chevron-down.svg",
+                        px(12.0),
+                        theme.text_muted,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.wm_open_dropdown == Some(dd_key) {
+                                this.wm_open_dropdown = None;
+                            } else {
+                                this.lang_dropdown_open = false;
+                                this.settings_dd_anchor.set(anchor_click.get());
+                                this.wm_open_dropdown = Some(dd_key);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_watermark_settings_tab(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let lang = &self.data.language;
+        let is_custom = self.wm_draft_mode == "custom_svg";
+        let has_changes = self.wm_draft_text != self.data.watermark_text
+            || self.wm_draft_subtitle != self.data.watermark_subtitle
+            || self.wm_draft_style != self.data.watermark_style
+            || self.wm_draft_sub_font != self.data.watermark_sub_font
+            || self.wm_draft_divider != self.data.watermark_divider
+            || self.wm_draft_angle != self.data.watermark_angle
+            || self.wm_draft_opacity != self.data.watermark_opacity
+            || self.wm_draft_density != self.data.watermark_density
+            || self.wm_draft_size != self.data.watermark_size
+            || self.wm_draft_mode != self.data.watermark_mode
+            || self.wm_draft_custom_svg != self.data.watermark_custom_svg
+            || self.wm_draft_over_modals != self.data.watermark_over_modals;
+
+        let is_empty_draft = if is_custom {
+            self.wm_draft_custom_svg.trim().is_empty()
+        } else {
+            self.wm_draft_text.trim().is_empty() && self.wm_draft_subtitle.trim().is_empty()
+        };
+
+        let preview_main = if self.wm_draft_text.trim().is_empty()
+            && self.wm_draft_subtitle.trim().is_empty()
+        {
+            "Production"
+        } else {
+            self.wm_draft_text.as_str()
+        };
+        let preview_sub = if self.wm_draft_text.trim().is_empty()
+            && self.wm_draft_subtitle.trim().is_empty()
+        {
+            "HANDLE WITH CARE · {{env}}"
+        } else {
+            self.wm_draft_subtitle.as_str()
+        };
+        let preview_custom_svg = if is_custom && self.wm_draft_custom_svg.trim().is_empty() {
+            Self::builtin_watermark_plugins()[0].3
+        } else {
+            self.wm_draft_custom_svg.as_str()
+        };
+        let custom_svg_err = if is_custom && !self.wm_draft_custom_svg.trim().is_empty() {
+            Self::sanitize_custom_watermark_svg(&self.wm_draft_custom_svg).err()
+        } else {
+            None
+        };
+
+        let (prev_key, prev_bytes, prev_w, prev_h) = self.build_watermark_svg(
+            preview_main,
+            preview_sub,
+            &self.wm_draft_style,
+            &self.wm_draft_sub_font,
+            self.wm_draft_divider,
+            self.wm_draft_angle,
+            &self.wm_draft_size,
+            &self.wm_draft_mode,
+            preview_custom_svg,
+        );
+        let mut prev_col = theme.text_primary;
+        prev_col.a = match self.wm_draft_opacity.as_str() {
+            "low" => 0.16,
+            "high" => 0.36,
+            _ => 0.25,
+        };
+        let main_foc = self.active_field == ActiveField::WatermarkText;
+        let sub_foc = self.active_field == ActiveField::WatermarkSubtitle;
+        let svg_foc = self.active_field == ActiveField::WatermarkCustomSvg;
+        let pname_foc = self.active_field == ActiveField::WatermarkPluginName;
+
+        let cur_dd_label = |key: &str| -> &'static str {
+            let (opts, cur) = self.wm_dropdown_options(key);
+            opts.iter()
+                .find(|(k, _)| *k == cur)
+                .map(|(_, l)| *l)
+                .or_else(|| opts.first().map(|(_, l)| *l))
+                .unwrap_or("")
+        };
+        let style_cur_lbl = cur_dd_label("style");
+        let subf_cur_lbl = cur_dd_label("sub_font");
+        let angle_cur_lbl = cur_dd_label("angle");
+        let size_cur_lbl = cur_dd_label("size");
+        let opacity_cur_lbl = cur_dd_label("opacity");
+        let density_cur_lbl = cur_dd_label("density");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // 1. Gallery Preview Card — spacious, crisp centered editorial specimen
+            .child(
+                div()
+                    .relative()
+                    .h(px(158.0))
+                    .w_full()
+                    .rounded(px(theme.radius_md + 1.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(if has_changes {
+                        theme.accent
+                    } else {
+                        theme.border_hairline
+                    })
+                    .shadow(shadow_sm(theme))
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                let bw: f32 = bounds.size.width.into();
+                                let bh: f32 = bounds.size.height.into();
+                                let scale = (bh * 0.86 / prev_h.max(1.0)).min(0.88).max(0.55);
+                                let tw = prev_w * scale;
+                                let th = prev_h * scale;
+                                let positions = [
+                                    ((bw - tw) * 0.5, (bh - th) * 0.5),
+                                    ((bw - tw) * 0.5 - tw * 0.92, (bh - th) * 0.5 - th * 0.30),
+                                    ((bw - tw) * 0.5 + tw * 0.92, (bh - th) * 0.5 + th * 0.30),
+                                ];
+                                for (ox, oy) in positions {
+                                    let tile_bounds = gpui::Bounds::new(
+                                        gpui::Point::new(
+                                            bounds.origin.x + px(ox),
+                                            bounds.origin.y + px(oy),
+                                        ),
+                                        gpui::Size::new(px(tw), px(th)),
+                                    );
+                                    let _ = window.paint_svg(
+                                        tile_bounds,
+                                        prev_key.clone(),
+                                        Some(&prev_bytes),
+                                        gpui::TransformationMatrix::unit(),
+                                        prev_col,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(10.0))
+                            .right(px(10.0))
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(if has_changes {
+                                theme.accent_soft
+                            } else {
+                                theme.bg_subtle
+                            })
+                            .border_1()
+                            .border_color(if has_changes {
+                                theme.accent
+                            } else {
+                                theme.border_hairline
+                            })
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if has_changes {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if is_empty_draft {
+                                tr(
+                                    lang,
+                                    "效果示例（编辑后点击「应用水印」生效）",
+                                    "Sample Preview (Click Apply Watermark to activate)",
+                                )
+                            } else if has_changes {
+                                tr(lang, "实时预览 · 待应用", "Live Preview · Pending Apply")
+                            } else {
+                                tr(lang, "当前已生效", "Active")
+                            }),
+                    ),
+            )
+            // 2. Mode Switcher bar
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .children(
+                                [
+                                    ("preset", tr(lang, "标准预设", "Preset Studio")),
+                                    (
+                                        "custom_svg",
+                                        tr(lang, "自定义样式插件 (SVG)", "Custom Style Plugin (SVG)"),
+                                    ),
+                                ]
+                                .into_iter()
+                                .map(|(mode_id, lbl)| {
+                                    let sel = self.wm_draft_mode == mode_id
+                                        || (self.wm_draft_mode.is_empty() && mode_id == "preset");
+                                    div()
+                                        .id(SharedString::from(format!("wmd-mode-{mode_id}")))
+                                        .h(px(26.0))
+                                        .px(px(12.0))
+                                        .rounded(px(6.0))
+                                        .bg(if sel {
+                                            theme.bg_surface
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .when(sel, |d| d.shadow(shadow_sm(theme)))
+                                        .when(!sel, |d| d.hover(|s| s.bg(theme.bg_hover)))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .font_weight(if sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if sel {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(lbl)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.wm_draft_mode = mode_id.to_string();
+                                                this.wm_open_dropdown = None;
+                                                if mode_id == "custom_svg"
+                                                    && this.wm_draft_custom_svg.trim().is_empty()
+                                                {
+                                                    this.wm_draft_custom_svg =
+                                                        Self::builtin_watermark_plugins()[0]
+                                                            .3
+                                                            .to_string();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                }),
+                            ),
+                    ),
+            )
+            // 3. Card 1: Text Content (Multiline Primary + Subtitle)
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(theme.radius_md + 1.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .flex()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(tr(
+                                        lang,
+                                        "主文案（支持回车换行）",
+                                        "Primary Text (Multiline)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("input-wm-main")
+                                    .min_h(px(52.0))
+                                    .max_h(px(84.0))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if main_foc {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .when(main_foc, |d| d.shadow(shadow_focus_ring(theme)))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_start()
+                                    .cursor_text()
+                                    .text_size(px(12.5))
+                                    .text_color(if self.wm_draft_text.is_empty() && !main_foc {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .overflow_y_scroll()
+                                    .child(if self.wm_draft_text.is_empty() && !main_foc {
+                                        div()
+                                            .child("Production / {{workspace}}")
+                                            .into_any_element()
+                                    } else {
+                                        self.render_with_caret_el(
+                                            &self.wm_draft_text,
+                                            main_foc,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.wm_open_dropdown = None;
+                                            window.focus(&this.focus_handle, cx);
+                                            this.set_active_field(ActiveField::WatermarkText);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(tr(
+                                        lang,
+                                        "副文案（英文艺术字 / 变量）",
+                                        "Subtitle (Artistic / Vars)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("input-wm-sub")
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .bg(theme.bg_input)
+                                    .border_1()
+                                    .border_color(if sub_foc {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .when(sub_foc, |d| d.shadow(shadow_focus_ring(theme)))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .text_size(px(12.5))
+                                    .text_color(if self.wm_draft_subtitle.is_empty() && !sub_foc {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .overflow_x_scroll()
+                                    .whitespace_nowrap()
+                                    .child(if self.wm_draft_subtitle.is_empty() && !sub_foc {
+                                        div()
+                                            .child("HANDLE WITH CARE · {{env}}")
+                                            .into_any_element()
+                                    } else {
+                                        self.render_with_caret_el(
+                                            &self.wm_draft_subtitle,
+                                            sub_foc,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.wm_open_dropdown = None;
+                                            window.focus(&this.focus_handle, cx);
+                                            this.set_active_field(ActiveField::WatermarkSubtitle);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child("{{env}} {{date}} {{time}} {{workspace}} {{version}}"),
+                            ),
+                    ),
+            )
+            // 4. Custom SVG Plugin Studio (when in custom_svg mode)
+            .when(is_custom, |d| {
+                d.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(theme.radius_md))
+                        .bg(theme.bg_subtle)
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child(tr(lang, "内置 AI 风格模板", "Built-in Style Plugins")),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-copy-wm-ai-prompt")
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.accent_soft)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.accent)
+                                        .child(tr(lang, "复制 AI 样式提示词", "Copy AI Style Prompt"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let prompt = r#"请为 WePost 桌面客户端设计一个自定义安全水印 SVG 插件模板：
+要求：
+1. 返回单个 <svg xmlns="http://www.w3.org/2000/svg" width="320" height="190" viewBox="0 0 320 190">...</svg> 代码片段；
+2. 禁止 <script>、事件属性、外链 href 和 <foreignObject>；
+3. 可使用内置动态变量：{{lines_svg}}（支持多行）、{{text}}、{{subtitle}}、{{env}}、{{date}}、{{time}}、{{workspace}}、{{version}}、{{angle}}；
+4. 使用 fill="black" / stroke="black"（渲染引擎会自动按明暗主题与透明度着色）；
+5. 风格要求：[在这里描述你想要的艺术/科技/印章/极简风格]。"#;
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    prompt.to_string(),
+                                                ));
+                                                this.show_toast("已复制 AI 水印插件提示词，可直接发给 AI 生成样式", cx);
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(Self::builtin_watermark_plugins().into_iter().map(
+                                    |(pid, zh_name, en_name, tpl)| {
+                                        let sel = self.wm_draft_custom_svg.trim() == tpl.trim();
+                                        div()
+                                            .id(SharedString::from(format!("wmp-{pid}")))
+                                            .h(px(23.0))
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(if sel {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.bg_surface
+                                            })
+                                            .border_1()
+                                            .border_color(if sel {
+                                                theme.accent
+                                            } else {
+                                                theme.border_hairline
+                                            })
+                                            .when(!sel, |d| d.hover(|s| s.bg(theme.bg_hover)))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(if sel {
+                                                theme.accent
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .child(tr(lang, zh_name, en_name))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.wm_draft_custom_svg = tpl.to_string();
+                                                    this.wm_draft_active_plugin_id =
+                                                        Some(pid.to_string());
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    },
+                                ))
+                                .children(self.data.watermark_plugins.iter().map(|p| {
+                                    let pid = p.id.clone();
+                                    let pid_del = p.id.clone();
+                                    let tpl = p.svg_template.clone();
+                                    let sel = self.wm_draft_active_plugin_id.as_deref()
+                                        == Some(p.id.as_str());
+                                    div()
+                                        .id(SharedString::from(format!("wmp-usr-{}", p.id)))
+                                        .h(px(23.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(if sel {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.bg_surface
+                                        })
+                                        .border_1()
+                                        .border_color(if sel {
+                                            theme.accent
+                                        } else {
+                                            theme.border_hairline
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(if sel {
+                                            theme.accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(p.name.clone())
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("wmp-del-{}", p.id)))
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .hover(|s| s.text_color(theme.status_err))
+                                                .child("×")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data
+                                                            .watermark_plugins
+                                                            .retain(|x| x.id != pid_del);
+                                                        this.persist();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.wm_draft_custom_svg = tpl.clone();
+                                                this.wm_draft_active_plugin_id = Some(pid.clone());
+                                                cx.notify();
+                                            }),
+                                        )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(tr(
+                                    lang,
+                                    "自定义 SVG 样式代码（可让 AI 编写并粘贴，类似博客园自定义样式插件）",
+                                    "Custom SVG Style Template (AI-writable plugin snippet)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("input-wm-custom-svg")
+                                .h(px(96.0))
+                                .p(px(8.0))
+                                .rounded(px(theme.radius_sm))
+                                .bg(theme.bg_input)
+                                .border_1()
+                                .border_color(if custom_svg_err.is_some() {
+                                    theme.status_err
+                                } else if svg_foc {
+                                    theme.border_focus
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .when(svg_foc, |d| d.shadow(shadow_focus_ring(theme)))
+                                .overflow_y_scroll()
+                                .cursor_text()
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .child(self.render_with_caret_el(
+                                    &self.wm_draft_custom_svg,
+                                    svg_foc,
+                                    cx,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus_handle, cx);
+                                        this.set_active_field(ActiveField::WatermarkCustomSvg);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .when_some(custom_svg_err, |d, err_msg| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.status_err)
+                                    .child(format!("SVG Error: {err_msg}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("input-wm-plugin-name")
+                                        .flex_1()
+                                        .h(px(26.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_input)
+                                        .border_1()
+                                        .border_color(if pname_foc {
+                                            theme.border_focus
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .cursor_text()
+                                        .text_size(px(11.5))
+                                        .text_color(
+                                            if self.wm_draft_plugin_name.is_empty() && !pname_foc {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text_primary
+                                            },
+                                        )
+                                        .child(
+                                            if self.wm_draft_plugin_name.is_empty() && !pname_foc {
+                                                div()
+                                                    .child(tr(
+                                                        lang,
+                                                        "输入自定义插件名称...",
+                                                        "Custom style plugin name...",
+                                                    ))
+                                                    .into_any_element()
+                                            } else {
+                                                self.render_with_caret_el(
+                                                    &self.wm_draft_plugin_name,
+                                                    pname_foc,
+                                                    cx,
+                                                )
+                                            },
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                window.focus(&this.focus_handle, cx);
+                                                this.set_active_field(
+                                                    ActiveField::WatermarkPluginName,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-wm-save-plugin")
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_primary)
+                                        .child(tr(lang, "保存为插件", "Save as Plugin"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Err(e) = Self::sanitize_custom_watermark_svg(
+                                                    &this.wm_draft_custom_svg,
+                                                ) {
+                                                    this.show_toast(e, cx);
+                                                    return;
+                                                }
+                                                let name = if this.wm_draft_plugin_name.trim().is_empty() {
+                                                    format!(
+                                                        "Custom Style #{}",
+                                                        this.data.watermark_plugins.len() + 1
+                                                    )
+                                                } else {
+                                                    this.wm_draft_plugin_name.trim().to_string()
+                                                };
+                                                let pid = new_id();
+                                                this.data.watermark_plugins.push(
+                                                    WatermarkPluginPreset {
+                                                        id: pid.clone(),
+                                                        name,
+                                                        description: "Custom SVG Watermark Plugin"
+                                                            .to_string(),
+                                                        svg_template: this
+                                                            .wm_draft_custom_svg
+                                                            .clone(),
+                                                    },
+                                                );
+                                                this.wm_draft_active_plugin_id = Some(pid);
+                                                this.wm_draft_plugin_name.clear();
+                                                this.persist();
+                                                this.show_toast("已保存自定义水印样式插件", cx);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            // 5. Typography & Layout Dropdown Card (sleek 2-column macOS/Linear Dropdown Grid!)
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(theme.radius_md + 1.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(!is_custom, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(12.0))
+                                .child(self.render_wm_dropdown(
+                                    theme,
+                                    "style",
+                                    tr(lang, "主字风格", "Main Style"),
+                                    style_cur_lbl,
+                                    cx,
+                                ))
+                                .child(self.render_wm_dropdown(
+                                    theme,
+                                    "sub_font",
+                                    tr(lang, "副字英文艺术体", "Subtitle Font"),
+                                    subf_cur_lbl,
+                                    cx,
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(12.0))
+                            .child(self.render_wm_dropdown(
+                                theme,
+                                "angle",
+                                tr(lang, "角度", "Angle"),
+                                angle_cur_lbl,
+                                cx,
+                            ))
+                            .child(self.render_wm_dropdown(
+                                theme,
+                                "size",
+                                tr(lang, "字号", "Size"),
+                                size_cur_lbl,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(12.0))
+                            .child(self.render_wm_dropdown(
+                                theme,
+                                "opacity",
+                                tr(lang, "浓度", "Opacity"),
+                                opacity_cur_lbl,
+                                cx,
+                            ))
+                            .child(self.render_wm_dropdown(
+                                theme,
+                                "density",
+                                tr(lang, "密度", "Density"),
+                                density_cur_lbl,
+                                cx,
+                            )),
+                    ),
+            )
+            // 6. Display Switches Card (Divider hairline + Modal overlay)
+            .child(
+                div()
+                    .rounded(px(theme.radius_md + 1.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .when(!is_custom, |d| {
+                        d.child(
+                            div()
+                                .id("toggle-wm-divider")
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(
+                                                    lang,
+                                                    "主副标题间分隔线",
+                                                    "Divider Hairline",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "在主文案与副文案之间绘制精致细线，提升高级杂志感",
+                                                    "Draws a subtle hairline rule between primary text and subtitle",
+                                                )),
+                                        ),
+                                )
+                                .child(render_spring_switch(
+                                    "sw-wm-divider",
+                                    self.wm_draft_divider,
+                                    theme.accent,
+                                    theme.border_subtle,
+                                    theme.accent_fg,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.wm_draft_divider = !this.wm_draft_divider;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("toggle-wm-over-modals")
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child(tr(lang, "弹窗也叠加水印", "Overlay on Modals")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(tr(
+                                                lang,
+                                                "默认仅覆盖工作区画布，保持设置与弹窗清晰易读",
+                                                "Covers workspace canvas only by default so modals remain crisp",
+                                            )),
+                                    ),
+                            )
+                            .child(render_spring_switch(
+                                "sw-wm-over-modals",
+                                self.wm_draft_over_modals,
+                                theme.accent,
+                                theme.border_subtle,
+                                theme.accent_fg,
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.wm_draft_over_modals = !this.wm_draft_over_modals;
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            // 7. Explicit Apply / Discard / Disable action bar
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("btn-wm-disable")
+                            .h(px(32.0))
+                            .px(px(13.0))
+                            .rounded(px(theme.radius_sm))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.status_err)
+                            .child(tr(lang, "关闭水印", "Disable Watermark"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.wm_draft_text.clear();
+                                    this.wm_draft_subtitle.clear();
+                                    this.wm_draft_custom_svg.clear();
+                                    this.wm_draft_mode = "preset".to_string();
+                                    this.wm_open_dropdown = None;
+                                    this.data.watermark_text.clear();
+                                    this.data.watermark_subtitle.clear();
+                                    this.data.watermark_custom_svg.clear();
+                                    this.data.watermark_mode = "preset".to_string();
+                                    this.active_field = ActiveField::None;
+                                    this.persist();
+                                    this.show_toast("已关闭水印", cx);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(has_changes, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-wm-reset")
+                                        .h(px(32.0))
+                                        .px(px(13.0))
+                                        .rounded(px(theme.radius_sm))
+                                        .bg(theme.bg_surface)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(tr(lang, "取消更改", "Discard"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.sync_wm_draft_from_data();
+                                                this.show_toast("已取消水印草稿更改", cx);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-wm-apply")
+                                    .h(px(32.0))
+                                    .px(px(18.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
+                                    .shadow(shadow_accent(theme))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_fg)
+                                    .child(tr(lang, "应用水印", "Apply Watermark"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.wm_draft_mode == "custom_svg"
+                                                && let Err(e) = Self::sanitize_custom_watermark_svg(
+                                                    &this.wm_draft_custom_svg,
+                                                )
+                                            {
+                                                this.show_toast(e, cx);
+                                                return;
+                                            }
+                                            this.data.watermark_text = this.wm_draft_text.clone();
+                                            this.data.watermark_subtitle =
+                                                this.wm_draft_subtitle.clone();
+                                            this.data.watermark_style = this.wm_draft_style.clone();
+                                            this.data.watermark_sub_font =
+                                                this.wm_draft_sub_font.clone();
+                                            this.data.watermark_divider = this.wm_draft_divider;
+                                            this.data.watermark_angle = this.wm_draft_angle;
+                                            this.data.watermark_opacity =
+                                                this.wm_draft_opacity.clone();
+                                            this.data.watermark_density =
+                                                this.wm_draft_density.clone();
+                                            this.data.watermark_size = this.wm_draft_size.clone();
+                                            this.data.watermark_mode = this.wm_draft_mode.clone();
+                                            this.data.watermark_custom_svg =
+                                                this.wm_draft_custom_svg.clone();
+                                            this.data.watermark_over_modals =
+                                                this.wm_draft_over_modals;
+                                            this.data.watermark_active_plugin_id =
+                                                this.wm_draft_active_plugin_id.clone();
+                                            this.wm_open_dropdown = None;
+                                            this.active_field = ActiveField::None;
+                                            this.persist();
+                                            this.show_toast("水印设置已应用", cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_modal(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = &self.data.language;
+        let nav_items: [(SettingsTab, &'static str, &'static str); 6] = [
             (SettingsTab::General, tr(lang, "外观", "Appearance"), "icons/sun.svg"),
+            (SettingsTab::Watermark, tr(lang, "水印", "Watermark"), "icons/shield.svg"),
             (SettingsTab::Network, tr(lang, "网络", "Network"), "icons/globe.svg"),
             (SettingsTab::Plugins, tr(lang, "插件", "Plugins"), "icons/plug.svg"),
             (SettingsTab::Migration, tr(lang, "数据迁移", "Data & Export"), "icons/download.svg"),
@@ -15830,283 +21578,322 @@ impl WePostApp {
             SettingsTab::General => div()
                 .flex()
                 .flex_col()
-                .gap(px(18.0))
+                .gap(px(16.0))
+                // Card 1: Theme Mode + Language Dropdown + Reduce Motion
                 .child(
                     div()
+                        .rounded(px(theme.radius_md + 1.0))
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.border_hairline)
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
+                        // Row 1: Theme Mode
                         .child(
                             div()
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .child(tr(lang, "明暗模式", "Theme Mode")),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(lang, "明暗模式", "Theme Mode")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "切换浅色 / 深色原生 GPU 主题",
+                                                    "Switch Light / Dark native GPU theme",
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child(tr(
-                                            lang,
-                                            "切换浅色 / 深色原生 GPU 主题",
-                                            "Switch Light / Dark native GPU theme",
-                                        )),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .p(px(2.5))
+                                        .rounded(px(8.0))
+                                        .bg(theme.bg_subtle)
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .children(
+                                            [
+                                                ("system", tr(lang, "跟随系统", "System")),
+                                                ("light", tr(lang, "浅色", "Light")),
+                                                ("dark", tr(lang, "深色", "Dark")),
+                                            ]
+                                            .into_iter()
+                                            .map(|(mode_id, label)| {
+                                                let sel = self.data.theme_mode == mode_id
+                                                    || (self.data.theme_mode.is_empty()
+                                                        && mode_id == "system");
+                                                let m_str = mode_id.to_string();
+                                                div()
+                                                    .id(SharedString::from(format!("tmode-{mode_id}")))
+                                                    .h(px(24.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(if sel {
+                                                        theme.bg_surface
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .when(sel, |d| d.shadow(shadow_sm(theme)))
+                                                    .when(!sel, |d| d.hover(|s| s.bg(theme.bg_hover)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if sel {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(label)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.data.theme_mode = m_str.clone();
+                                                            if m_str == "dark" {
+                                                                this.data.dark_mode = true;
+                                                            } else if m_str == "light" {
+                                                                this.data.dark_mode = false;
+                                                            }
+                                                            this.persist();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            }),
+                                        ),
                                 ),
                         )
-                        .child(
+                        // Row 2: Language Dropdown (True Floating Popover)
+                        .child({
+                            let lang_anchor = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32, 180.0_f32)));
+                            let lang_anchor_measure = std::rc::Rc::clone(&lang_anchor);
+                            let lang_anchor_click = std::rc::Rc::clone(&lang_anchor);
                             div()
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
                                 .flex()
                                 .items_center()
-                                .gap(px(2.0))
-                                .p(px(2.5))
-                                .rounded(px(8.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_hairline)
-                                .children(
-                                    [
-                                        ("system", tr(lang, "跟随系统", "System")),
-                                        ("light", tr(lang, "浅色", "Light")),
-                                        ("dark", tr(lang, "深色", "Dark")),
-                                    ]
-                                    .into_iter()
-                                    .map(|(mode_id, label)| {
-                                        let sel = self.data.theme_mode == mode_id
-                                            || (self.data.theme_mode.is_empty()
-                                                && mode_id == "system");
-                                        let m_str = mode_id.to_string();
-                                        div()
-                                            .id(SharedString::from(format!("tmode-{mode_id}")))
-                                            .h(px(24.0))
-                                            .px(px(9.0))
-                                            .rounded(px(6.0))
-                                            .bg(if sel {
-                                                theme.bg_surface
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .hover(|s| s.bg(theme.bg_hover))
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .font_weight(if sel {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if sel {
-                                                theme.text_primary
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(label)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.data.theme_mode = m_str.clone();
-                                                    if m_str == "dark" {
-                                                        this.data.dark_mode = true;
-                                                    } else if m_str == "light" {
-                                                        this.data.dark_mode = false;
-                                                    }
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(lang, "界面语言", "Language")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "选择界面显示语言（支持中/英/日/俄/韩等）",
+                                                    "Choose display language (ZH / EN / JA / RU / KO)",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-lang-dropdown")
+                                        .relative()
+                                        .h(px(30.0))
+                                        .min_w(px(164.0))
+                                        .px(px(10.0))
+                                        .rounded(px(theme.radius_sm))
+                                        .bg(theme.bg_input)
+                                        .border_1()
+                                        .border_color(if self.lang_dropdown_open {
+                                            theme.border_focus
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .when(self.lang_dropdown_open, |d| {
+                                            d.shadow(shadow_focus_ring(theme))
+                                        })
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .cursor_pointer()
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    let bx: f32 = bounds.origin.x.into();
+                                                    let by: f32 =
+                                                        (bounds.origin.y + bounds.size.height).into();
+                                                    let bw: f32 = bounds.size.width.into();
+                                                    lang_anchor_measure.set((bx, by, bw));
+                                                },
+                                                |_, _, _, _| {},
                                             )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(icon_svg(
+                                                    "icons/globe.svg",
+                                                    px(12.5),
+                                                    theme.accent,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_primary)
+                                                        .child(locale_display_name(lang)),
+                                                ),
+                                        )
+                                        .child(icon_svg(
+                                            "icons/chevron-down.svg",
+                                            px(12.0),
+                                            theme.text_muted,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.lang_dropdown_open {
+                                                    this.lang_dropdown_open = false;
+                                                } else {
+                                                    this.wm_open_dropdown = None;
+                                                    this.settings_dd_anchor.set(lang_anchor_click.get());
+                                                    this.lang_dropdown_open = true;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                        })
+                        // Row 3: Reduce Motion
+                        .child(
+                            div()
+                                .id("btn-toggle-reduce-motion")
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(lang, "减少界面动效", "Reduce Motion")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "关闭弹簧与过渡动画，适合低功耗或偏好即时响应的用户",
+                                                    "Disable spring & transition animations for instant UI response",
+                                                )),
+                                        ),
+                                )
+                                .child(render_spring_switch(
+                                    "sw-reduce-motion",
+                                    self.data.reduce_motion,
+                                    theme.accent,
+                                    theme.border_subtle,
+                                    theme.accent_fg,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.data.reduce_motion = !this.data.reduce_motion;
+                                        set_reduce_motion(this.data.reduce_motion);
+                                        this.persist();
+                                        cx.notify();
                                     }),
                                 ),
                         ),
                 )
+                // Card 2: Theme Presets
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .child(tr(&self.data.language, "界面语言", "Language")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child("简体中文 / English (i18n)"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .p(px(2.5))
-                                .rounded(px(8.0))
-                                .bg(theme.bg_subtle)
-                                .children([("zh", "中文"), ("en", "English")].into_iter().map(
-                                    |(lid, lbl)| {
-                                        let sel = self.data.language == lid;
-                                        let l_s = lid.to_string();
-                                        div()
-                                            .id(SharedString::from(format!("lang-{lid}")))
-                                            .h(px(24.0))
-                                            .px(px(9.0))
-                                            .rounded(px(6.0))
-                                            .bg(if sel {
-                                                theme.bg_surface
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .text_color(if sel {
-                                                theme.text_primary
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(lbl)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.data.language = l_s.clone();
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .child(tr(
-                                            lang,
-                                            "参数 / 请求头显示「备注」列",
-                                            "Show Description Column",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child(tr(
-                                            lang,
-                                            "默认隐藏以保持表格简洁，开启后可为每条参数和请求头填写说明",
-                                            "Hidden by default; enable to add notes for each param/header",
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .p(px(2.5))
-                                .rounded(px(8.0))
-                                .bg(theme.bg_subtle)
-                                .children(
-                                    [(false, tr(lang, "隐藏", "Hide")), (true, tr(lang, "显示", "Show"))]
-                                        .into_iter()
-                                        .map(
-                                    |(val, lbl)| {
-                                        let sel = self.data.show_kv_description == val;
-                                        div()
-                                            .id(SharedString::from(format!("kv-desc-{val}")))
-                                            .h(px(24.0))
-                                            .px(px(9.0))
-                                            .rounded(px(6.0))
-                                            .bg(if sel {
-                                                theme.bg_surface
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .text_color(if sel {
-                                                theme.text_primary
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(lbl)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.data.show_kv_description = val;
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    div()
+                        .p(px(14.0))
+                        .rounded(px(theme.radius_md + 1.0))
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.border_hairline)
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .child(tr(lang, "界面风格与配色预设", "UI Style & Theme Preset")),
                         )
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
+                                .flex_wrap()
                                 .gap(px(8.0))
-                                .children(THEME_PRESETS.iter().map(|(id, title, desc)| {
+                                .children(THEME_PRESETS.iter().map(|(id, _, _)| {
+                                    let (loc_title, loc_desc) = theme_preset_label(lang, id);
+                                    let is_default_ag = *id == "antigravity";
                                     let sel = self.data.theme_preset == *id
                                         || ((self.data.theme_preset.is_empty()
                                             || self.data.theme_preset == "studio")
-                                            && *id == "linear");
+                                            && *id == "antigravity");
                                     let preview = theme_for(theme.is_dark, id);
                                     let preset_id = (*id).to_string();
-                                    let style_tag = if preview.is_soft_style {
-                                        tr(lang, "温润浮层", "Soft Canvas")
-                                    } else {
-                                        tr(lang, "极简锐利", "Crisp Edge")
-                                    };
                                     div()
                                         .id(SharedString::from(format!("preset-{id}")))
-                                        .p(px(11.0))
+                                        .w(px(278.0))
+                                        .p(px(10.0))
                                         .rounded(px(theme.radius_md))
                                         .bg(if sel {
                                             theme.accent_soft
                                         } else {
-                                            theme.bg_window
+                                            theme.bg_canvas
                                         })
                                         .border_1()
                                         .border_color(if sel {
@@ -16114,104 +21901,130 @@ impl WePostApp {
                                         } else {
                                             theme.border_hairline
                                         })
-                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .when(!sel, |d| d.hover(|s| s.bg(theme.bg_hover)))
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(8.0))
                                         .cursor_pointer()
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(11.0))
+                                                .gap(px(10.0))
+                                                .min_w_0()
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(3.5))
-                                                        .p(px(5.0))
+                                                        .w(px(38.0))
+                                                        .h(px(26.0))
                                                         .rounded(px(preview.radius_sm))
                                                         .bg(preview.bg_sidebar)
                                                         .border_1()
                                                         .border_color(preview.border_subtle)
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .flex_shrink_0()
                                                         .child(
                                                             div()
-                                                                .w(px(12.0))
-                                                                .h(px(12.0))
-                                                                .rounded_full()
-                                                                .bg(preview.accent),
+                                                                .w(px(11.0))
+                                                                .h_full()
+                                                                .bg(preview.bg_sidebar)
+                                                                .border_r_1()
+                                                                .border_color(preview.border_hairline),
                                                         )
                                                         .child(
                                                             div()
-                                                                .w(px(12.0))
-                                                                .h(px(12.0))
-                                                                .rounded_full()
+                                                                .flex_1()
+                                                                .h_full()
                                                                 .bg(preview.bg_surface)
-                                                                .border_1()
-                                                                .border_color(preview.border_subtle),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w(px(12.0))
-                                                                .h(px(12.0))
-                                                                .rounded_full()
-                                                                .bg(preview.bg_canvas)
-                                                                .border_1()
-                                                                .border_color(preview.border_subtle),
+                                                                .p(px(3.5))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .h(px(4.0))
+                                                                        .w(px(16.0))
+                                                                        .rounded_full()
+                                                                        .bg(preview.accent),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .h(px(3.0))
+                                                                        .w(px(12.0))
+                                                                        .rounded_full()
+                                                                        .bg(preview.border_subtle),
+                                                                ),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .flex_col()
-                                                        .gap(px(2.0))
+                                                        .gap(px(1.5))
+                                                        .min_w_0()
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .items_center()
-                                                                .gap(px(6.0))
+                                                                .gap(px(5.0))
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(12.5))
+                                                                        .text_size(px(12.0))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
                                                                         .text_color(
                                                                             theme.text_primary,
                                                                         )
-                                                                        .child(*title),
+                                                                        .whitespace_nowrap()
+                                                                        .truncate()
+                                                                        .child(loc_title),
                                                                 )
-                                                                .child(
-                                                                    div()
-                                                                        .px(px(5.5))
-                                                                        .py(px(1.0))
-                                                                        .rounded(px(4.0))
-                                                                        .bg(theme.bg_subtle)
-                                                                        .text_size(px(10.0))
-                                                                        .text_color(
-                                                                            theme.text_muted,
-                                                                        )
-                                                                        .child(style_tag),
-                                                                ),
+                                                                .when(is_default_ag, |d| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .px(px(4.5))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(theme.accent_soft)
+                                                                            .text_size(px(9.0))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme.accent,
+                                                                            )
+                                                                            .flex_shrink_0()
+                                                                            .child(tr(
+                                                                                lang,
+                                                                                "默认推荐",
+                                                                                "Default",
+                                                                            )),
+                                                                    )
+                                                                }),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.0))
+                                                                .text_size(px(10.5))
                                                                 .text_color(theme.text_muted)
-                                                                .child(*desc),
+                                                                .whitespace_nowrap()
+                                                                .truncate()
+                                                                .child(loc_desc),
                                                         ),
                                                 ),
                                         )
                                         .when(sel, |d| {
                                             d.child(icon_svg(
                                                 "icons/check.svg",
-                                                px(14.5),
+                                                px(13.5),
                                                 theme.accent,
                                             ))
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.data.theme_preset = preset_id.clone();
                                                 this.persist();
                                                 cx.notify();
@@ -16220,140 +22033,109 @@ impl WePostApp {
                                 })),
                         ),
                 )
+                // Card 3: Workspace & Table Layout
                 .child(
                     div()
+                        .rounded(px(theme.radius_md + 1.0))
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.border_hairline)
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_primary)
-                                .child(tr(lang, "请求区常驻标签页", "Pinned Request Tabs")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child(tr(
-                                    lang,
-                                    "未勾选的次要标签会自动收纳到「更多 ▾」菜单中，保持界面清爽",
-                                    "Unpinned tabs stay neatly inside the 'More ▾' menu",
-                                )),
-                        )
-                        .child(
-                            div()
+                                .id("kv-desc-toggle")
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .children(
-                                    [
-                                        ("scripts", tr(lang, "脚本", "Scripts")),
-                                        ("docs", tr(lang, "文档", "Docs")),
-                                        ("example", tr(lang, "响应示例", "Example")),
-                                    ]
-                                    .into_iter()
-                                    .map(|(key, label)| {
-                                        let pinned =
-                                            self.data.pinned_req_tabs.iter().any(|k| k == key);
-                                        let key_s = key.to_string();
-                                        div()
-                                            .id(SharedString::from(format!("pin-reqtab-{key}")))
-                                            .h(px(30.0))
-                                            .px(px(12.0))
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(if pinned {
-                                                theme.accent_soft
-                                            } else {
-                                                theme.bg_window
-                                            })
-                                            .border_1()
-                                            .border_color(if pinned {
-                                                theme.accent
-                                            } else {
-                                                theme.border_hairline
-                                            })
-                                            .hover(|s| s.bg(theme.bg_hover))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .cursor_pointer()
-                                            .text_size(px(12.0))
-                                            .font_weight(if pinned {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if pinned {
-                                                theme.accent
-                                            } else {
-                                                theme.text_secondary
-                                            })
-                                            .when(pinned, |d| {
-                                                d.child(icon_svg(
-                                                    "icons/check.svg",
-                                                    px(12.0),
-                                                    theme.accent,
-                                                ))
-                                            })
-                                            .child(label)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Some(pos) = this
-                                                        .data
-                                                        .pinned_req_tabs
-                                                        .iter()
-                                                        .position(|k| k == &key_s)
-                                                    {
-                                                        this.data.pinned_req_tabs.remove(pos);
-                                                    } else {
-                                                        this.data
-                                                            .pinned_req_tabs
-                                                            .push(key_s.clone());
-                                                    }
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    }),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .justify_between()
+                                .cursor_pointer()
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .child(tr(lang, "显示顶部工作区切换器", "Show Workspace Switcher")),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(
+                                                    lang,
+                                                    "参数 / 请求头显示「备注」列",
+                                                    "Show Description Column",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "默认隐藏以保持表格简洁，开启后可为每条参数和请求头填写说明",
+                                                    "Hidden by default; enable to add notes for each param/header",
+                                                )),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child(tr(
-                                            lang,
-                                            "只使用单一工作区时可关闭，让顶栏更简洁",
-                                            "Hide the workspace dropdown when working in a single workspace",
-                                        )),
+                                .child(render_spring_switch(
+                                    "sw-kv-desc",
+                                    self.data.show_kv_description,
+                                    theme.accent,
+                                    theme.border_subtle,
+                                    theme.accent_fg,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.data.show_kv_description =
+                                            !this.data.show_kv_description;
+                                        this.persist();
+                                        cx.notify();
+                                    }),
                                 ),
                         )
                         .child(
                             div()
                                 .id("toggle-show-ws-switcher")
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .items_center()
+                                .justify_between()
                                 .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(
+                                                    lang,
+                                                    "显示顶部工作区切换器",
+                                                    "Show Workspace Switcher",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "只使用单一工作区时可关闭，让顶栏更简洁",
+                                                    "Hide the workspace dropdown when working in a single workspace",
+                                                )),
+                                        ),
+                                )
                                 .child(render_spring_switch(
                                     "sw-show-ws",
                                     self.data.show_workspace_switcher,
@@ -16371,117 +22153,137 @@ impl WePostApp {
                                         cx.notify();
                                     }),
                                 ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
+                        )
                         .child(
                             div()
+                                .px(px(14.0))
+                                .py(px(12.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .child(tr(lang, "界面安全水印", "Workspace Watermark")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child(tr(
-                                            lang,
-                                            "输入水印文字后会在工作区平铺显示低透明度水印，留空关闭",
-                                            "Tile a subtle low-opacity watermark across the workspace (empty to disable)",
-                                        )),
-                                ),
-                        )
-                        .child({
-                            let wm_focused = self.active_field == ActiveField::WatermarkText;
-                            div()
-                                .id("input-watermark-text")
-                                .w(px(220.0))
-                                .h(px(30.0))
-                                .px(px(9.0))
-                                .rounded(px(theme.radius_sm))
-                                .bg(theme.bg_input)
-                                .border_1()
-                                .border_color(if wm_focused {
-                                    theme.border_focus
-                                } else {
-                                    theme.border_subtle
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .cursor_text()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.0))
-                                        .text_color(if self.data.watermark_text.is_empty() && !wm_focused {
-                                            theme.text_muted
-                                        } else {
-                                            theme.text_primary
-                                        })
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(if self.data.watermark_text.is_empty() && !wm_focused {
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
                                             div()
-                                                .child(tr(lang, "留空关闭水印...", "Empty to disable..."))
-                                                .into_any_element()
-                                        } else {
-                                            self.render_with_caret_el(
-                                                &self.data.watermark_text,
-                                                wm_focused,
-                                                cx,
-                                            )
-                                        }),
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(
+                                                    lang,
+                                                    "请求区常驻标签页",
+                                                    "Pinned Request Tabs",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "勾选的标签常驻在请求栏，未勾选的自动收纳到「更多 ▾」（默认常驻：脚本）",
+                                                    "Pinned tabs appear directly in the request bar; others stay inside 'More ▾' (Default: Scripts)",
+                                                )),
+                                        ),
                                 )
-                                .when(!self.data.watermark_text.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .id("btn-clear-watermark")
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(theme.bg_hover))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .child(icon_svg("icons/x.svg", px(10.5), theme.text_muted))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.data.watermark_text.clear();
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_active_field(ActiveField::WatermarkText);
-                                        cx.notify();
-                                    }),
-                                )
-                        }),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .children(
+                                            [
+                                                ("scripts", tr(lang, "脚本", "Scripts")),
+                                                ("auth", tr(lang, "认证", "Auth")),
+                                                ("docs", tr(lang, "文档", "Docs")),
+                                                ("example", tr(lang, "响应示例", "Example")),
+                                            ]
+                                            .into_iter()
+                                            .map(|(key, label)| {
+                                                let pinned = self
+                                                    .data
+                                                    .pinned_req_tabs
+                                                    .iter()
+                                                    .any(|k| k == key);
+                                                let key_s = key.to_string();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "pin-reqtab-{key}"
+                                                    )))
+                                                    .h(px(28.0))
+                                                    .px(px(11.0))
+                                                    .rounded(px(theme.radius_sm))
+                                                    .bg(if pinned {
+                                                        theme.accent_soft
+                                                    } else {
+                                                        theme.bg_canvas
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if pinned {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.border_hairline
+                                                    })
+                                                    .when(!pinned, |d| {
+                                                        d.hover(|s| s.bg(theme.bg_hover))
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if pinned {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if pinned {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .when(pinned, |d| {
+                                                        d.child(icon_svg(
+                                                            "icons/check.svg",
+                                                            px(11.5),
+                                                            theme.accent,
+                                                        ))
+                                                    })
+                                                    .child(label)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.data.has_custom_pinned_tabs = true;
+                                                            if let Some(pos) = this
+                                                                .data
+                                                                .pinned_req_tabs
+                                                                .iter()
+                                                                .position(|k| k == &key_s)
+                                                            {
+                                                                this.data
+                                                                    .pinned_req_tabs
+                                                                    .remove(pos);
+                                                            } else {
+                                                                this.data
+                                                                    .pinned_req_tabs
+                                                                    .push(key_s.clone());
+                                                            }
+                                                            this.persist();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            }),
+                                        ),
+                                ),
+                        ),
                 )
                 .into_any_element(),
 
+            SettingsTab::Watermark => self.render_watermark_settings_tab(theme, cx),
             SettingsTab::Network => {
                 let pcfg = &self.data.proxy_config;
                 let is_manual = self.data.proxy_mode == "manual";
@@ -17375,58 +23177,198 @@ impl WePostApp {
                                 ),
                         ),
                 )
-                .child(
+                .child({
+                    let mcp_port = if self.data.mcp_port == 0 {
+                        4524
+                    } else {
+                        self.data.mcp_port
+                    };
+                    let mcp_on = self.data.mcp_enabled;
                     div()
-                        .p(px(12.0))
-                        .rounded(px(9.0))
-                        .bg(theme.bg_window)
+                        .p(px(14.0))
+                        .rounded(px(theme.radius_md + 1.0))
+                        .bg(theme.bg_surface)
                         .border_1()
-                        .border_color(theme.border_hairline)
+                        .border_color(if mcp_on {
+                            theme.accent
+                        } else {
+                            theme.border_hairline
+                        })
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(format!(
-                                            "内置 MCP Server (127.0.0.1:{})",
-                                            self.data.mcp_port
-                                        )),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.5))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(if mcp_on {
+                                                            theme.status_ok
+                                                        } else {
+                                                            theme.text_muted
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_primary)
+                                                        .child(format!(
+                                                            "内置 MCP Server (127.0.0.1:{mcp_port})"
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(theme.accent_soft)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .child("12 个 AI 工具 · 免 Key"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child("连接 Antigravity / Cursor / Claude / Cline，外部 AI 改动秒级实时同步到 WePost 界面"),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("允许 Antigravity / Claude / Cursor 直接调用 WePost 接口"),
+                                        .id("toggle-mcp-server")
+                                        .cursor_pointer()
+                                        .child(render_spring_switch(
+                                            "sw-mcp-server",
+                                            mcp_on,
+                                            theme.accent,
+                                            theme.border_subtle,
+                                            theme.accent_fg,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_mcp_server(cx);
+                                            }),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
-                                .id("toggle-mcp-server")
-                                .cursor_pointer()
-                                .child(render_spring_switch(
-                                    "sw-mcp-server",
-                                    self.data.mcp_enabled,
-                                    theme.accent,
-                                    theme.border_subtle,
-                                    theme.accent_fg,
-                                ))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_mcp_server(cx);
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(
+                                    [
+                                        "get_last_response 排障",
+                                        "update_field_notes 批量字段注释",
+                                        "set_request_scripts Rhai 签名/断言",
+                                        "upsert_request 文档一键建接口",
+                                        "save_watermark_plugin AI 水印插件",
+                                        "execute_request 实测接口",
+                                    ]
+                                    .into_iter()
+                                    .map(|cap| {
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .bg(theme.bg_canvas)
+                                            .border_1()
+                                            .border_color(theme.border_hairline)
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(cap)
                                     }),
                                 ),
-                        ),
-                )
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("btn-copy-mcp-config")
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .rounded(px(theme.radius_sm))
+                                        .bg(theme.accent)
+                                        .hover(|s| s.bg(theme.accent_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.accent_fg)
+                                        .child(icon_svg("icons/copy.svg", px(12.0), theme.accent_fg))
+                                        .child("复制 MCP 配置 JSON")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let cfg = format!(
+                                                    "{{\n  \"mcpServers\": {{\n    \"wepost\": {{\n      \"url\": \"http://127.0.0.1:{mcp_port}\"\n    }}\n  }}\n}}"
+                                                );
+                                                cx.write_to_clipboard(ClipboardItem::new_string(cfg));
+                                                this.show_toast(
+                                                    "已复制 MCP 配置（可直接粘贴到 Antigravity / Cursor / Cline）",
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-copy-mcp-prompt")
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .rounded(px(theme.radius_sm))
+                                        .bg(theme.bg_canvas)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_primary)
+                                        .child(icon_svg("icons/sparkles.svg", px(12.0), theme.accent))
+                                        .child("复制示例 AI 指令")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    "请通过 wepost MCP 读取我当前打开的接口和最近一次响应（get_active_context + get_last_response），帮我批量补全所有 JSON 字段的中文注释（update_field_notes），并编写完整的 Rhai 断言脚本（set_request_scripts）。".to_string(),
+                                                ));
+                                                this.show_toast("已复制示例 AI 指令，去你的 AI 助手粘贴即可", cx);
+                                            }),
+                                        ),
+                                ),
+                        )
+                })
                 .when(self.plugins.is_empty(), |d| {
                     d.child(
                         div()
@@ -17721,434 +23663,905 @@ impl WePostApp {
                 }))
                 .into_any_element(),
 
-            SettingsTab::Migration => div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .child("从原 Vela / WePost v0.1 一键导入"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme.text_muted)
-                        .child("自动读取本机工作区、接口集合、环境变量及已安装插件（不改动原数据）"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .id("settings-import-vela")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.accent)
-                                .hover(|s| s.opacity(0.9))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .cursor_pointer()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.accent_fg)
-                                .child(icon_svg("icons/download.svg", px(13.0), theme.accent_fg))
-                                .child("一键导入原 Vela 数据")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.import_legacy_data(cx);
-                                    }),
-                                ),
-                        )
-                        .when_some(self.status_toast.clone(), |d, msg| {
-                            d.child(
+            SettingsTab::Migration => {
+                let latest_backup = list_backups().into_iter().next();
+                let trash_count = self.data.trash.len();
+                let cookie_count = self.data.cookies.len();
+                let format_badges = [
+                    "Postman v2.1",
+                    "Apifox",
+                    "Bruno (.bru / JSON)",
+                    "OpenAPI 3.x",
+                    "Swagger 2.0",
+                    "Insomnia v4",
+                    "cURL",
+                    "WePost",
+                ];
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    // Card 1: Unified Drag & Drop + File/Clipboard Import (Postman / Apifox / Bruno pattern)
+                    .child(
+                        div()
+                            .rounded(px(theme.radius_md + 1.0))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            // Unified Dropzone
+                            .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.status_ok)
-                                    .child(msg),
-                            )
-                        }),
-                )
-                .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(theme.border_hairline))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .child("Postman v2.1 / OpenAPI 3.0 & Git 目录协作"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("btn-import-pm-oa")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("从剪贴板导入 Postman / OpenAPI")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.import_postman_or_openapi_from_clipboard(cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-export-git-dir")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("导出 Git 友好型目录")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.export_git_folder(cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-import-git-dir")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("导入 Git 目录")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let Some(ws_id) =
-                                            this.active_workspace().map(|w| w.id.clone())
-                                        else {
-                                            return;
-                                        };
-                                        let dir =
-                                            storage::app_data_dir().join("git-export").join(&ws_id);
-                                        match import_workspace_git_dir(&dir) {
-                                            Ok(nodes) => {
-                                                let cnt = nodes
-                                                    .iter()
-                                                    .filter(|n| n.is_request())
-                                                    .count();
-                                                if let Some(ws) = this.active_workspace_mut() {
-                                                    ws.nodes.extend(nodes);
-                                                }
-                                                this.persist();
-                                                this.show_toast(
-                                                    format!("已从 Git 目录导入 {cnt} 个接口"),
-                                                    cx,
-                                                );
-                                            }
-                                            Err(e) => this.show_toast(e, cx),
-                                        }
-                                    }),
-                                ),
-                        )
-                        .when(!self.data.trash.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id("btn-restore-trash")
-                                    .h(px(30.0))
-                                    .px(px(12.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.accent_soft)
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.accent)
-                                    .child(format!("还原回收站 ({})", self.data.trash.len()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let items: Vec<TreeNode> =
-                                                std::mem::take(&mut this.data.trash);
-                                            let n = items.len();
-                                            if let Some(ws) = this.active_workspace_mut() {
-                                                ws.nodes.extend(items);
-                                            }
-                                            this.persist();
-                                            this.show_toast(
-                                                format!("已从回收站还原 {n} 项"),
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                            )
-                        })
-                        .when_some(list_backups().into_iter().next(), |d, (bname, bpath)| {
-                            d.child(
-                                div()
-                                    .id("btn-restore-latest-backup")
-                                    .h(px(30.0))
-                                    .px(px(12.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.bg_subtle)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .child(format!("恢复最新快照 ({bname})"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            match restore_backup(&bpath) {
-                                                Ok(restored) => {
-                                                    this.data = restored;
-                                                    this.show_toast("已从自动备份快照恢复", cx);
-                                                }
-                                                Err(e) => this.show_toast(e, cx),
-                                            }
-                                        }),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("btn-export-postman")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("导出 Postman v2.1")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.export_workspace_format("postman", cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-export-openapi")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("导出 OpenAPI 3.0")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.export_workspace_format("openapi", cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-export-md")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("导出 Markdown 文档")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.export_workspace_format("markdown", cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-doctor-check")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child("环境自检 (Doctor)")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let report = security::run_doctor_check(
-                                            &storage::app_data_dir(),
-                                            this.plugins.len(),
-                                        );
-                                        this.show_toast(report, cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-secret-scan")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.accent_soft)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.accent)
-                                .child("敏感信息安全体检")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(ws) = this.active_workspace() {
-                                            let hits = security::scan_workspace_secrets(ws);
-                                            if hits.is_empty() {
-                                                this.show_toast(
-                                                    "安全体检通过：未发现硬编码 Token / 密码 / API Key",
-                                                    cx,
-                                                );
-                                            } else {
-                                                let first = &hits[0];
-                                                this.show_toast(
-                                                    format!(
-                                                        "⚠️ 发现 {} 处敏感信息（如「{}」的 {}），建议改用 {{{{变量}}}}",
-                                                        hits.len(),
-                                                        first.req_name,
-                                                        first.kind
+                                    .p(px(14.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .child(
+                                        div()
+                                            .id("migration-dropzone")
+                                            .w_full()
+                                            .px(px(16.0))
+                                            .py(px(18.0))
+                                            .rounded(px(theme.radius_md))
+                                            .bg(theme.bg_canvas)
+                                            .border_1()
+                                            .border_dashed()
+                                            .border_color(theme.border_subtle)
+                                            .hover(|s| {
+                                                s.border_color(theme.accent).bg(theme.bg_hover)
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .on_drop(cx.listener(
+                                                |this, paths: &ExternalPaths, _, cx| {
+                                                    let mut total_reqs = 0usize;
+                                                    let mut last_kind = "";
+                                                    let mut last_err: Option<String> = None;
+                                                    for p in paths.paths() {
+                                                        match import_from_path(p) {
+                                                            Ok((nodes, kind)) => {
+                                                                total_reqs += nodes
+                                                                    .iter()
+                                                                    .filter(|n| n.is_request())
+                                                                    .count();
+                                                                last_kind = kind;
+                                                                this.insert_imported_nodes(
+                                                                    nodes, kind, cx,
+                                                                );
+                                                            }
+                                                            Err(e) => last_err = Some(e),
+                                                        }
+                                                    }
+                                                    if total_reqs > 0 && paths.paths().len() > 1 {
+                                                        this.show_toast(
+                                                            format!(
+                                                                "已从 {last_kind} 等文件批量导入 {total_reqs} 个接口"
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    } else if total_reqs == 0
+                                                        && let Some(e) = last_err
+                                                    {
+                                                        this.show_toast(e, cx);
+                                                    }
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .h(px(36.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(theme.accent_soft)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon_svg(
+                                                        "icons/download.svg",
+                                                        px(17.0),
+                                                        theme.accent,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.text_primary)
+                                                            .child(tr(
+                                                                lang,
+                                                                "拖入文件 / 目录到此，或点击导入",
+                                                                "Drop files or folders here, or choose to import",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child(tr(
+                                                                lang,
+                                                                "自动识别格式，无需手动区分来源，导入当前工作区且不覆盖已有接口",
+                                                                "Auto-detects format safely without overwriting existing requests",
+                                                            )),
                                                     ),
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-open-trash")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_primary)
-                                .child(format!("回收站 ({})", self.data.trash.len()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.trash_modal_open = true;
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-clear-cookies")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_secondary)
-                                .child(format!("清空 Cookie Jar ({})", self.data.cookies.len()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.data.cookies.clear();
-                                        this.persist();
-                                        this.show_toast("已清空全局 Cookie Jar", cx);
-                                    }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .id("btn-mig-choose-file")
+                                                            .h(px(30.0))
+                                                            .px(px(14.0))
+                                                            .rounded(px(theme.radius_sm))
+                                                            .bg(theme.accent)
+                                                            .hover(|s| s.bg(theme.accent_hover))
+                                                            .shadow(shadow_accent(theme))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.accent_fg)
+                                                            .child(icon_svg(
+                                                                "icons/folder-open.svg",
+                                                                px(13.0),
+                                                                theme.accent_fg,
+                                                            ))
+                                                            .child(tr(
+                                                                lang,
+                                                                "选择文件或目录…",
+                                                                "Choose File / Folder…",
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.prompt_import_file_or_dir(
+                                                                        "选择 Postman / Apifox / Bruno / OpenAPI / Insomnia / WePost 文件或目录",
+                                                                        true,
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-mig-paste-clip")
+                                                            .h(px(30.0))
+                                                            .px(px(12.0))
+                                                            .rounded(px(theme.radius_sm))
+                                                            .bg(theme.bg_surface)
+                                                            .border_1()
+                                                            .border_color(theme.border_subtle)
+                                                            .hover(|s| s.bg(theme.bg_hover))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_size(px(12.0))
+                                                            .text_color(theme.text_primary)
+                                                            .child(icon_svg(
+                                                                "icons/clipboard.svg",
+                                                                px(12.5),
+                                                                theme.text_secondary,
+                                                            ))
+                                                            .child(tr(
+                                                                lang,
+                                                                "从剪贴板导入",
+                                                                "Import from Clipboard",
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.import_postman_or_openapi_from_clipboard(cx);
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pt(px(2.0))
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .justify_center()
+                                                    .gap(px(5.0))
+                                                    .children(format_badges.into_iter().map(
+                                                        |fmt_tag| {
+                                                            div()
+                                                                .px(px(7.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(theme.bg_subtle)
+                                                                .text_size(px(10.0))
+                                                                .text_color(theme.text_muted)
+                                                                .child(fmt_tag)
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            // Secondary Row 1: Git Directory Import
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(11.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("导入 Git 协作目录"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("从团队 Git 仓库导出的 WePost 目录同步集合"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-import-git-dir")
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(theme.bg_canvas)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("选择目录…")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.prompt_import_git_dir(cx);
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            // Secondary Row 2: Legacy Vela / WePost v0.1 Migration
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(11.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("从原 Vela / WePost v0.1 迁移"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("自动读取本机旧版工作区、环境变量与插件（不改动原数据）"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-import-vela")
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(theme.bg_canvas)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("一键迁移")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.import_legacy_data(cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Card 2: Export Workspace (Full-Width macOS Settings Rows + Native Save As Dialog)
+                    .child(
+                        div()
+                            .rounded(px(theme.radius_md + 1.0))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(tr(lang, "导出当前工作区", "Export Workspace")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("也可在左侧集合/文件夹上右键单独导出"),
+                                    ),
+                            )
+                            .children(
+                                [
+                                    (
+                                        "btn-export-postman",
+                                        "postman",
+                                        "Postman Collection v2.1",
+                                        "通用标准格式，兼容 Postman / Apifox / Hoppscotch",
+                                        "icons/upload.svg",
+                                        "导出 .json",
+                                    ),
+                                    (
+                                        "btn-export-openapi",
+                                        "openapi",
+                                        "OpenAPI 3.0 规范",
+                                        "标准 Swagger / OpenAPI 文档，便于联调与代码生成",
+                                        "icons/code.svg",
+                                        "导出 .json",
+                                    ),
+                                    (
+                                        "btn-export-md",
+                                        "markdown",
+                                        "Markdown 接口文档",
+                                        "清晰易读的 API 文档，支持飞书 / Notion / GitHub",
+                                        "icons/file-text.svg",
+                                        "导出 .md",
+                                    ),
+                                    (
+                                        "btn-export-wepost",
+                                        "wepost",
+                                        "WePost 原生完整备份",
+                                        "无损保留 JRPC / gRPC / 脚本 / 响应字段备注",
+                                        "icons/save.svg",
+                                        "导出 .json",
+                                    ),
+                                ]
+                                .into_iter()
+                                .map(|(id, fmt, title, desc, icon, btn_lbl)| {
+                                    div()
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(28.0))
+                                                        .h(px(28.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(7.0))
+                                                        .bg(theme.bg_subtle)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(icon_svg(icon, px(13.0), theme.accent)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.5))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.text_primary)
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(theme.text_muted)
+                                                                .child(desc),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(id)
+                                                .h(px(28.0))
+                                                .px(px(11.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(theme.radius_sm))
+                                                .bg(theme.bg_canvas)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_primary)
+                                                .child(btn_lbl)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.export_workspace_format(fmt, cx);
+                                                    }),
+                                                ),
+                                        )
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.bg_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon_svg(
+                                                        "icons/folder.svg",
+                                                        px(13.0),
+                                                        theme.text_secondary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.5))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.text_primary)
+                                                            .child("Git 友好型目录"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.text_muted)
+                                                            .child("按接口拆分独立 JSON 文件，适合团队 Git Diff 协作"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-export-git-dir")
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(theme.bg_canvas)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("导出目录")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.export_git_folder(cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Card 3: Backups, Trash & Diagnostics (Full-Width macOS Settings Rows)
+                    .child(
+                        div()
+                            .rounded(px(theme.radius_md + 1.0))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .when_some(latest_backup, |d, (bname, bpath)| {
+                                d.child(
+                                    div()
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.5))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_primary)
+                                                        .child("自动快照备份"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child(format!("最新快照：{bname}")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-restore-latest-backup")
+                                                .h(px(28.0))
+                                                .px(px(11.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(theme.radius_sm))
+                                                .bg(theme.bg_canvas)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_primary)
+                                                .child("恢复快照")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        match restore_backup(&bpath) {
+                                                            Ok(restored) => {
+                                                                this.data = restored;
+                                                                this.show_toast("已从自动备份快照恢复", cx);
+                                                            }
+                                                            Err(e) => this.show_toast(e, cx),
+                                                        }
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("回收站管理"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!("当前保留 {trash_count} 项已删除的集合或接口")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .when(trash_count > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("btn-restore-trash")
+                                                        .h(px(28.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(theme.radius_sm))
+                                                        .bg(theme.accent_soft)
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .child("一键还原")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let items: Vec<TreeNode> =
+                                                                    std::mem::take(&mut this.data.trash);
+                                                                let n = items.len();
+                                                                if let Some(ws) = this.active_workspace_mut() {
+                                                                    ws.nodes.extend(items);
+                                                                }
+                                                                this.persist();
+                                                                this.show_toast(
+                                                                    format!("已从回收站还原 {n} 项"),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("btn-open-trash")
+                                                    .h(px(28.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(theme.radius_sm))
+                                                    .bg(theme.bg_canvas)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child("打开回收站")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.trash_modal_open = true;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("敏感信息安全体检"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child("扫描当前工作区是否硬编码了 Token、密码或 API Key"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-secret-scan")
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(theme.accent_soft)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent)
+                                            .child(icon_svg("icons/shield.svg", px(12.0), theme.accent))
+                                            .child("开始体检")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(ws) = this.active_workspace() {
+                                                        let hits = security::scan_workspace_secrets(ws);
+                                                        if hits.is_empty() {
+                                                            this.show_toast(
+                                                                "安全体检通过：未发现硬编码 Token / 密码 / API Key",
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            let first = &hits[0];
+                                                            this.show_toast(
+                                                                format!(
+                                                                    "⚠️ 发现 {} 处敏感信息（如「{}」的 {}），建议改用 {{{{变量}}}}",
+                                                                    hits.len(),
+                                                                    first.req_name,
+                                                                    first.kind
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("环境自检 & Cookie Jar"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!("检查本地存储与插件健康状态 · 当前存储 {cookie_count} 条 Cookie")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("btn-doctor-check")
+                                                    .h(px(28.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(theme.radius_sm))
+                                                    .bg(theme.bg_canvas)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child("环境自检")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let report = security::run_doctor_check(
+                                                                &storage::app_data_dir(),
+                                                                this.plugins.len(),
+                                                            );
+                                                            this.show_toast(report, cx);
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-clear-cookies")
+                                                    .h(px(28.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(theme.radius_sm))
+                                                    .bg(theme.bg_canvas)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("清空 Cookie")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.data.cookies.clear();
+                                                            this.persist();
+                                                            this.show_toast("已清空全局 Cookie Jar", cx);
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
 
             SettingsTab::About => div()
                 .flex()
@@ -18211,23 +24624,29 @@ impl WePostApp {
                         .child(
                             div()
                                 .id("btn-check-updates")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(7.0))
+                                .h(px(32.0))
+                                .px(px(14.0))
+                                .rounded(px(theme.radius_sm))
                                 .bg(theme.accent)
                                 .hover(|s| s.bg(theme.accent_hover))
+                                .shadow(shadow_accent(theme))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.accent_fg)
-                                .child("检查更新")
+                                .child(tr(lang, "检查更新", "Check for Updates"))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.check_for_updates(cx);
+                                        this.update_modal_open = true;
+                                        if !this.update_downloading && !this.update_installing {
+                                            this.check_for_updates(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     }),
                                 ),
                         )
@@ -18246,14 +24665,14 @@ impl WePostApp {
                                     "下载中...".to_string()
                                 }
                             } else {
-                                format!("立即更新 ({})", info.tag)
+                                format!("{} ({})", tr(lang, "一键更新并重启", "Update & Relaunch"), info.tag)
                             };
                             d.child(
                                 div()
                                     .id("btn-install-update")
-                                    .h(px(30.0))
-                                    .px(px(12.0))
-                                    .rounded(px(7.0))
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(px(theme.radius_sm))
                                     .bg(theme.status_ok)
                                     .hover(|s| s.opacity(0.9))
                                     .flex()
@@ -18268,60 +24687,8 @@ impl WePostApp {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.update_modal_open = true;
                                             this.download_and_install_update(cx);
-                                        }),
-                                    ),
-                            )
-                        })
-                        .when_some(self.update_url.clone(), |d, url| {
-                            let url_open = url.clone();
-                            d.child(
-                                div()
-                                    .id("btn-open-release-url")
-                                    .h(px(30.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.accent_soft)
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.accent)
-                                    .child("在浏览器打开")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |_, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.open_url(&url_open);
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-copy-release-url")
-                                    .h(px(30.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.bg_subtle)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_primary)
-                                    .child("复制链接")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                url.clone(),
-                                            ));
-                                            this.show_toast("已复制 GitHub Releases 链接", cx);
                                         }),
                                     ),
                             )
@@ -18426,6 +24793,39 @@ impl WePostApp {
                 .into_any_element(),
         };
 
+        let (page_title, page_subtitle) = match self.settings_tab {
+            SettingsTab::General => (
+                tr(lang, "外观", "Appearance"),
+                tr(lang, "自定义明暗模式、多语言界面与配色预设", "Customize theme mode, display language, and visual presets"),
+            ),
+            SettingsTab::Watermark => (
+                tr(lang, "水印", "Watermark"),
+                tr(lang, "编辑安全水印文案、杂志级艺术字体或自定义 AI SVG 插件", "Configure editorial watermarks, typography, or custom AI SVG plugins"),
+            ),
+            SettingsTab::Network => (
+                tr(lang, "网络", "Network"),
+                tr(lang, "配置代理服务器、请求超时与 TLS 证书安全校验", "Configure HTTP/SOCKS5 proxies, timeouts, and TLS verification"),
+            ),
+            SettingsTab::Plugins => (
+                tr(lang, "插件", "Plugins"),
+                tr(lang, "管理本地私有协议插件（JRPC 等）与内置 MCP 服务", "Manage protocol plugins (JRPC) and built-in MCP server"),
+            ),
+            SettingsTab::Migration => (
+                tr(lang, "数据迁移", "Data & Export"),
+                tr(lang, "导入导出 Postman / OpenAPI / Git 目录与快照备份恢复", "Import/export collections, Git sync, and backup snapshots"),
+            ),
+            SettingsTab::About => (
+                tr(lang, "关于", "About"),
+                tr(lang, "查看 WePost 版本信息并检查软件更新", "View WePost version details and check for software updates"),
+            ),
+        };
+
+        let (ax, ay, aw) = self.settings_dd_anchor.get();
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let modal_inner_r = theme.radius_lg + 1.0;
+
         div()
             .id("settings-backdrop")
             .occlude()
@@ -18438,111 +24838,112 @@ impl WePostApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    cx.notify();
+                    if this.wm_open_dropdown.is_some() || this.lang_dropdown_open {
+                        this.wm_open_dropdown = None;
+                        this.lang_dropdown_open = false;
+                        cx.notify();
+                    } else {
+                        this.close_settings();
+                        cx.notify();
+                    }
                 }),
             )
             .child(animate_modal_card(
                 "anim-settings-card",
                 div()
                     .id("settings-card")
-                    .w(px(740.0))
-                    .h(px(560.0))
-                    .rounded(px(theme.radius_lg))
-                    .bg(theme.bg_elevated)
+                    .w(px(840.0))
+                    .max_w(gpui::relative(0.94))
+                    .h(px(620.0))
+                    .max_h(gpui::relative(0.90))
+                    .rounded(px(theme.radius_lg + 2.0))
+                    .bg(theme.bg_canvas)
                     .border_1()
                     .border_color(theme.border_subtle)
                     .shadow(shadow_modal(theme))
                     .flex()
-                    .flex_col()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .h(px(48.0))
-                            .px(px(18.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon_svg(
-                                        "icons/settings.svg",
-                                        px(15.0),
-                                        theme.accent,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(tr(lang, "偏好设置", "Preferences")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-close-settings")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .child(icon_svg("icons/x.svg", px(14.0), theme.text_muted))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.settings_open = false;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.wm_open_dropdown.is_some() || this.lang_dropdown_open {
+                                this.wm_open_dropdown = None;
+                                this.lang_dropdown_open = false;
+                                cx.notify();
+                            }
+                        }),
                     )
+                    // Left Sidebar Navigation (macOS System Settings × Linear aesthetic)
                     .child(
                         div()
-                            .flex_1()
-                            .min_h_0()
+                            .w(px(196.0))
+                            .flex_shrink_0()
+                            .rounded_l(px(modal_inner_r))
+                            .bg(theme.bg_sidebar)
+                            .border_r_1()
+                            .border_color(theme.border_hairline)
+                            .p(px(12.0))
                             .flex()
+                            .flex_col()
+                            .justify_between()
                             .child(
-                                // Left Settings Nav
                                 div()
-                                    .w(px(168.0))
-                                    .flex_shrink_0()
-                                    .bg(theme.bg_sidebar)
-                                    .border_r_1()
-                                    .border_color(theme.border_hairline)
-                                    .p(px(10.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
-                                    .children(nav_items.into_iter().map(|(tab, label, icon)| {
-                                        let active = self.settings_tab == tab;
+                                    .gap(px(4.0))
+                                    .child(
                                         div()
-                                            .id(SharedString::from(format!("stab-{tab:?}")))
-                                            .h(px(32.0))
                                             .px(px(10.0))
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(if active {
-                                                theme.bg_active
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .pt(px(4.0))
+                                            .pb(px(10.0))
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
+                                            .child(icon_svg(
+                                                "icons/settings.svg",
+                                                px(15.0),
+                                                theme.accent,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(tr(lang, "偏好设置", "Preferences")),
+                                            ),
+                                    )
+                                    .children(nav_items.into_iter().map(|(tab, label, icon)| {
+                                        let active = self.settings_tab == tab;
+                                        let show_fluent_pill = active
+                                            && (self.data.theme_preset == "fluent"
+                                                || cfg!(target_os = "windows"));
+                                        div()
+                                            .id(SharedString::from(format!("stab-{tab:?}")))
+                                            .relative()
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .rounded(px(theme.radius_sm + 1.0))
+                                            .bg(if active {
+                                                theme.bg_surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme.border_hairline
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(active, |d| d.shadow(shadow_sm(theme)))
+                                            .when(!active, |d| d.hover(|s| s.bg(theme.bg_hover)))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(9.0))
                                             .cursor_pointer()
                                             .text_size(px(12.5))
                                             .font_weight(if active {
-                                                FontWeight::MEDIUM
+                                                FontWeight::SEMIBOLD
                                             } else {
                                                 FontWeight::NORMAL
                                             })
@@ -18551,11 +24952,23 @@ impl WePostApp {
                                             } else {
                                                 theme.text_secondary
                                             })
+                                            .when(show_fluent_pill, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(0.0))
+                                                        .top(px(8.0))
+                                                        .bottom(px(8.0))
+                                                        .w(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(theme.accent),
+                                                )
+                                            })
                                             .child(icon_svg(
                                                 icon,
-                                                px(13.5),
+                                                px(14.0),
                                                 if active {
-                                                    theme.text_primary
+                                                    theme.accent
                                                 } else {
                                                     theme.text_muted
                                                 },
@@ -18564,7 +24977,10 @@ impl WePostApp {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.settings_tab = tab;
+                                                    this.wm_open_dropdown = None;
+                                                    this.lang_dropdown_open = false;
                                                     if tab == SettingsTab::Plugins {
                                                         this.plugins = list_plugins();
                                                     }
@@ -18575,13 +24991,720 @@ impl WePostApp {
                             )
                             .child(
                                 div()
+                                    .id("btn-sidebar-check-update")
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(theme.radius_sm + 1.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
+                                            .child(format!("WePost v{}", env!("CARGO_PKG_VERSION"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.accent)
+                                            .child(tr(lang, "检查更新", "Update")),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.update_modal_open = true;
+                                            if !this.update_downloading && !this.update_installing {
+                                                this.check_for_updates(cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                            ),
+                    )
+                    // Right Content Column with crisp Page Header
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px(px(22.0))
+                                    .py(px(14.0))
+                                    .flex_shrink_0()
+                                    .rounded_tr(px(modal_inner_r))
+                                    .bg(theme.bg_surface)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(page_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(page_subtitle),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-close-settings")
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded(px(theme.radius_sm))
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .child(icon_svg("icons/x.svg", px(14.0), theme.text_muted))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_settings();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .id("settings-right-scroll")
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .p(px(18.0))
+                                    .px(px(22.0))
+                                    .py(px(18.0))
                                     .overflow_y_scroll()
                                     .child(right_content),
+                            ),
+                    ),
+            ))
+            // Floating Popover: Language Dropdown (occluded overlay, zero layout shift)
+            .when(self.lang_dropdown_open && aw > 1.0, |d| {
+                let cur_norm = normalize_lang_code(lang);
+                let pop_w = 228.0_f32.max(aw);
+                let est_h = (SUPPORTED_LOCALES.len() as f32 * 36.0 + 12.0).min(320.0);
+                let left = (ax + aw - pop_w)
+                    .max(16.0)
+                    .min((vp_w - pop_w - 16.0).max(16.0));
+                let top = if ay + 4.0 + est_h > vp_h - 16.0 {
+                    (ay - 30.0 - est_h - 4.0).max(16.0)
+                } else {
+                    ay + 4.0
+                };
+                d.child(
+                    div()
+                        .id("settings-lang-floating-dd")
+                        .occlude()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(animate_popover(
+                            "anim-settings-lang-dd",
+                            div()
+                                .id("settings-lang-dd-scroll")
+                                .w(px(pop_w))
+                                .max_h(px(320.0))
+                                .p(px(5.0))
+                                .rounded(px(theme.radius_md))
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .shadow(shadow_popover(theme))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .overflow_y_scroll()
+                                .children(SUPPORTED_LOCALES.iter().map(|(code, native_name, en_hint)| {
+                            let sel = cur_norm == *code;
+                            let code_s = (*code).to_string();
+                            div()
+                                .id(SharedString::from(format!("lang-opt-{code}")))
+                                .h(px(34.0))
+                                .px(px(10.0))
+                                .rounded(px(theme.radius_sm))
+                                .bg(if sel {
+                                    theme.accent_soft
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(if sel {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if sel {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(*native_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(*en_hint),
+                                        ),
+                                )
+                                .when(sel, |x| {
+                                    x.child(icon_svg("icons/check.svg", px(12.0), theme.accent))
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.data.language = code_s.clone();
+                                        this.lang_dropdown_open = false;
+                                        this.refresh_native_menus(cx);
+                                        this.persist();
+                                        this.show_toast("已切换界面语言", cx);
+                                        cx.notify();
+                                    }),
+                                )
+                        })),
+                        )),
+                )
+            })
+            // Floating Popover: Watermark Dropdowns (occluded overlay, zero layout shift)
+            .when_some(self.wm_open_dropdown.filter(|_| aw > 1.0), |d, dd_key| {
+                let (options, current_val) = self.wm_dropdown_options(dd_key);
+                let pop_w = aw.max(180.0);
+                let est_h = (options.len() as f32 * 30.0 + 10.0).min(260.0);
+                let left = ax.max(16.0).min((vp_w - pop_w - 16.0).max(16.0));
+                let top = if ay + 4.0 + est_h > vp_h - 16.0 {
+                    (ay - 32.0 - est_h - 4.0).max(16.0)
+                } else {
+                    ay + 4.0
+                };
+                d.child(
+                    div()
+                        .id("settings-wm-floating-dd")
+                        .occlude()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(animate_popover(
+                            SharedString::from(format!("anim-settings-wm-dd-{dd_key}")),
+                            div()
+                                .id(SharedString::from(format!("settings-wm-dd-scroll-{dd_key}")))
+                                .w(px(pop_w))
+                                .max_h(px(260.0))
+                                .p(px(4.0))
+                                .rounded(px(theme.radius_md))
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .shadow(shadow_popover(theme))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .overflow_y_scroll()
+                                .children(options.into_iter().map(|(val_key, opt_lbl)| {
+                            let sel = current_val == val_key;
+                            div()
+                                .id(SharedString::from(format!("wm-dd-{dd_key}-{val_key}")))
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(5.0))
+                                .bg(if sel {
+                                    theme.accent_soft
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(if sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if sel {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(opt_lbl)
+                                .when(sel, |x| {
+                                    x.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.apply_wm_dropdown_choice(dd_key, val_key);
+                                        this.wm_open_dropdown = None;
+                                        cx.notify();
+                                    }),
+                                )
+                        })),
+                        )),
+                )
+            })
+    }
+
+    fn render_update_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = &self.data.language;
+        let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let is_busy = self.update_downloading || self.update_installing;
+        let (dl_val, tot_val) = self
+            .update_progress
+            .as_ref()
+            .map(|(dl, tot)| {
+                (
+                    dl.load(std::sync::atomic::Ordering::Relaxed),
+                    tot.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((0, 0));
+        let ratio = if self.update_installing {
+            1.0_f32
+        } else if tot_val > 0 {
+            (dl_val as f32 / tot_val as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pct = (ratio * 100.0).round() as u32;
+
+        div()
+            .id("update-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.update_downloading && !this.update_installing {
+                        this.update_modal_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(animate_modal_card(
+                "anim-update-modal",
+                div()
+                    .id("update-modal-card")
+                    .w(px(540.0))
+                    .max_w(gpui::relative(0.92))
+                    .max_h(gpui::relative(0.84))
+                    .rounded(px(theme.radius_lg + 2.0))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_modal(theme))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .py(px(15.0))
+                            .rounded_t(px(theme.radius_lg + 1.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .h(px(34.0))
+                                            .rounded(px(9.0))
+                                            .bg(theme.accent_soft)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon_svg(
+                                                "icons/download.svg",
+                                                px(16.0),
+                                                theme.accent,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(tr(lang, "软件更新", "Software Update")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(match &self.update_available {
+                                                        Some(info) => format!(
+                                                            "{current_ver}  →  {}  {}",
+                                                            info.tag, info.published_at
+                                                        ),
+                                                        None => format!("WePost {current_ver}"),
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .when(!is_busy, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-close-update-modal")
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .child(icon_svg("icons/x.svg", px(14.0), theme.text_muted))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.update_modal_open = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Body: Release Notes + Status + Progress
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .when_some(self.update_available.clone(), |d, info| {
+                                let notes = if info.body.trim().is_empty() {
+                                    "本次发布包含性能优化与体验改进。".to_string()
+                                } else {
+                                    info.body.clone()
+                                };
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_primary)
+                                                        .child(format!(
+                                                            "{} · {}",
+                                                            tr(lang, "版本说明", "Release Notes"),
+                                                            info.name
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(theme.accent_soft)
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent)
+                                                        .child(info.tag.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("update-notes-scroll")
+                                                .max_h(px(240.0))
+                                                .p(px(12.0))
+                                                .rounded(px(theme.radius_md))
+                                                .bg(theme.bg_canvas)
+                                                .border_1()
+                                                .border_color(theme.border_hairline)
+                                                .overflow_y_scroll()
+                                                .child(render_markdown(&notes, theme)),
+                                        ),
+                                )
+                            })
+                            .when(is_busy, |d| {
+                                let progress_label = if self.update_installing {
+                                    "下载完成，正在自动替换并重启 WePost...".to_string()
+                                } else if tot_val > 0 {
+                                    format!(
+                                        "{pct}% · {} / {}",
+                                        format_bytes(dl_val as usize),
+                                        format_bytes(tot_val as usize)
+                                    )
+                                } else {
+                                    format!("已下载 {}", format_bytes(dl_val as usize))
+                                };
+                                let fname = self
+                                    .update_available
+                                    .as_ref()
+                                    .and_then(|i| i.asset_name.clone())
+                                    .unwrap_or_else(|| "WePost 更新包".to_string());
+                                d.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .rounded(px(theme.radius_md))
+                                        .bg(theme.bg_subtle)
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_primary)
+                                                        .child(if self.update_installing {
+                                                            "正在安装更新".to_string()
+                                                        } else {
+                                                            format!("正在下载 {fname}")
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent)
+                                                        .child(progress_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(7.0))
+                                                .w_full()
+                                                .rounded_full()
+                                                .bg(theme.bg_active)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .rounded_full()
+                                                        .bg(theme.accent)
+                                                        .w(gpui::relative(ratio.max(0.03))),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(!is_busy && self.update_available.is_none(), |d| {
+                                let status_msg = self
+                                    .update_status
+                                    .clone()
+                                    .unwrap_or_else(|| format!("当前 {current_ver} 已是最新版本"));
+                                d.child(
+                                    div()
+                                        .p(px(14.0))
+                                        .rounded(px(theme.radius_md))
+                                        .bg(theme.bg_canvas)
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(icon_svg(
+                                            "icons/check.svg",
+                                            px(15.0),
+                                            theme.status_ok,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_primary)
+                                                .child(status_msg),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Footer Actions
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .py(px(12.0))
+                            .rounded_b(px(theme.radius_lg + 1.0))
+                            .bg(theme.bg_surface)
+                            .border_t_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("btn-upd-recheck")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .bg(theme.bg_subtle)
+                                    .when(!is_busy, |d| d.hover(|s| s.bg(theme.bg_hover)))
+                                    .opacity(if is_busy { 0.5 } else { 1.0 })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(tr(lang, "重新检查", "Recheck"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if !this.update_downloading && !this.update_installing {
+                                                this.check_for_updates(cx);
+                                            }
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(!is_busy, |d| {
+                                        d.child(
+                                            div()
+                                                .id("btn-upd-later")
+                                                .h(px(30.0))
+                                                .px(px(12.0))
+                                                .rounded(px(theme.radius_sm))
+                                                .bg(theme.bg_subtle)
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(tr(lang, "关闭", "Close"))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.update_modal_open = false;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(self.update_available.clone(), |d, info| {
+                                        d.child(
+                                            div()
+                                                .id("btn-upd-install-now")
+                                                .h(px(30.0))
+                                                .px(px(16.0))
+                                                .rounded(px(theme.radius_sm))
+                                                .bg(theme.accent)
+                                                .when(!is_busy, |x| {
+                                                    x.hover(|s| s.bg(theme.accent_hover))
+                                                })
+                                                .shadow(shadow_accent(theme))
+                                                .opacity(if is_busy { 0.7 } else { 1.0 })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent_fg)
+                                                .child(if self.update_installing {
+                                                    "正在自动重启...".to_string()
+                                                } else if self.update_downloading {
+                                                    format!("下载中 {pct}%")
+                                                } else {
+                                                    format!(
+                                                        "{} ({})",
+                                                        tr(
+                                                            lang,
+                                                            "一键更新并重启",
+                                                            "Update & Relaunch"
+                                                        ),
+                                                        info.tag
+                                                    )
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if !this.update_downloading
+                                                            && !this.update_installing
+                                                        {
+                                                            this.download_and_install_update(cx);
+                                                        }
+                                                    }),
+                                                ),
+                                        )
+                                    }),
                             ),
                     ),
             ))
@@ -18639,8 +25762,8 @@ impl WePostApp {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
-        let menu_w = 176.0_f32;
-        let menu_h = if is_req { 168.0_f32 } else { 112.0_f32 };
+        let menu_w = 204.0_f32;
+        let menu_h = if is_req { 286.0_f32 } else { 296.0_f32 };
         let rx: f32 = raw_x.into();
         let ry: f32 = raw_y.into();
         let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
@@ -18654,6 +25777,11 @@ impl WePostApp {
         let id3 = node.id.clone();
         let id4 = node.id.clone();
         let id5 = node.id.clone();
+        let id_refresh = node.id.clone();
+        let id_exp_pm = node.id.clone();
+        let id_exp_oa = node.id.clone();
+        let id_exp_md = node.id.clone();
+        let id_exp_wp = node.id.clone();
 
         div()
             .id("ctx-menu-wrap")
@@ -18665,7 +25793,7 @@ impl WePostApp {
             .child(animate_popover(
                 "anim-ctx-menu",
                 div()
-                    .w(px(188.0))
+                    .w(px(200.0))
                     .p(px(5.0))
                     .rounded(px(theme.radius_md))
                     .bg(theme.bg_elevated)
@@ -18840,7 +25968,130 @@ impl WePostApp {
                                     }),
                                 ),
                         )
+                        .child(
+                            div()
+                                .id("ctx-refresh-folder")
+                                .h(px(28.0))
+                                .px(px(9.0))
+                                .rounded(px(theme.radius_sm))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_primary)
+                                .child(icon_svg("icons/refresh.svg", px(13.0), theme.text_muted))
+                                .child("刷新目录")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ctx_menu = None;
+                                        this.refresh_sidebar(Some(id_refresh.clone()), cx);
+                                    }),
+                                ),
+                        )
                     })
+                    .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .id("ctx-exp-postman")
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(theme.radius_sm))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(icon_svg("icons/upload.svg", px(12.5), theme.text_muted))
+                            .child("导出 Postman v2.1")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ctx_menu = None;
+                                    this.export_node_format(&id_exp_pm, "postman", cx);
+                                }),
+                            ),
+                    )
+                    .when(!is_req, |d| {
+                        d.child(
+                            div()
+                                .id("ctx-exp-openapi")
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(theme.radius_sm))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(icon_svg("icons/code.svg", px(12.5), theme.text_muted))
+                                .child("导出 OpenAPI 3.0")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ctx_menu = None;
+                                        this.export_node_format(&id_exp_oa, "openapi", cx);
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("ctx-exp-md")
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(theme.radius_sm))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(icon_svg("icons/file-text.svg", px(12.5), theme.text_muted))
+                            .child("导出 Markdown 文档")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ctx_menu = None;
+                                    this.export_node_format(&id_exp_md, "markdown", cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-exp-wepost")
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(theme.radius_sm))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(icon_svg("icons/save.svg", px(12.5), theme.text_muted))
+                            .child("导出 WePost JSON")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ctx_menu = None;
+                                    this.export_node_format(&id_exp_wp, "wepost", cx);
+                                }),
+                            ),
+                    )
                     .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(theme.border_hairline))
                     .child(
                         div()
@@ -19007,7 +26258,7 @@ impl WePostApp {
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(10.5))
                                                 .text_color(theme.text_muted)
-                                                .child("⌘V"),
+                                                .child(format!("{MOD_KEY}V")),
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -19038,7 +26289,7 @@ impl WePostApp {
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(10.5))
                                                 .text_color(theme.text_muted)
-                                                .child("⌘N"),
+                                                .child(format!("{MOD_KEY}N")),
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -19092,7 +26343,7 @@ impl WePostApp {
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(10.5))
                                                 .text_color(theme.text_muted)
-                                                .child("⌘⇧H"),
+                                                .child(format!("{MOD_KEY}{SHIFT_KEY}H")),
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -19124,7 +26375,7 @@ impl WePostApp {
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(10.5))
                                                 .text_color(theme.text_muted)
-                                                .child("⌘/"),
+                                                .child(format!("{MOD_KEY}/")),
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -19395,7 +26646,7 @@ impl WePostApp {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.text_primary)
-                                            .child("开发者工具箱 · JWT / Base64 / JSON 反转义 (⌘T)"),
+                                            .child(format!("开发者工具箱 · JWT / Base64 / JSON 反转义 ({MOD_KEY}T)")),
                                     ),
                             )
                             .child(
@@ -19577,6 +26828,81 @@ impl WePostApp {
                                                             Ok(s) => s,
                                                             Err(e) => e,
                                                         };
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tb-url-enc")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("URL 编码")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toolbox_output =
+                                                        url_encode(&this.toolbox_input);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tb-url-dec")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("URL 解码")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toolbox_output =
+                                                        match url_decode(&this.toolbox_input) {
+                                                            Ok(s) => s,
+                                                            Err(e) => e,
+                                                        };
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tb-strip-json5")
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.bg_subtle)
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("去 JSON5 注释")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toolbox_output =
+                                                        strip_json_comments(&this.toolbox_input);
                                                     cx.notify();
                                                 }),
                                             ),
@@ -21993,7 +29319,7 @@ impl WePostApp {
                             .text_size(px(14.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.text_primary)
-                            .child("全局查找替换 (⌘⇧H)"),
+                            .child(format!("全局查找替换 ({MOD_KEY}{SHIFT_KEY}H)")),
                     )
                     .child(
                         div()
@@ -22131,21 +29457,29 @@ impl WePostApp {
 
     fn render_shortcuts_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let items = [
-            ("⌘↵", "发送当前请求"),
-            ("⌘K", "全局命令面板 / 搜索接口"),
-            ("⌘T", "开发者工具箱 (JWT / Base64)"),
-            ("⌘S", "保存请求 / 弹出草稿保存框"),
-            ("⌘N", "新建空白请求"),
-            ("⌘D", "复制当前请求"),
-            ("⌘W", "关闭当前标签页"),
-            ("⌘L", "聚焦 URL 地址栏"),
-            ("⌘F", "聚焦侧边栏搜索"),
-            ("⌘B", "展开/收起侧边栏"),
-            ("⌘⇧H", "全局查找替换 URL / Header"),
-            ("⌘Z / ⌘⇧Z", "撤销 / 重做编辑"),
-            ("⌘1 ~ ⌘5", "快速切换请求区 Tab"),
-            ("⌘,", "打开设置面板"),
-            ("⌘/", "打开/关闭本快捷键速查表"),
+            (format!("{MOD_KEY}{ENTER_KEY} / F5"), "发送当前请求"),
+            (format!("{MOD_KEY}K"), "全局命令面板 / 搜索接口"),
+            (format!("{MOD_KEY}T"), "开发者工具箱 (JWT / Base64)"),
+            (format!("{MOD_KEY}S"), "保存请求 / 弹出草稿保存框"),
+            (format!("{MOD_KEY}N"), "新建空白请求"),
+            (format!("{MOD_KEY}D"), "复制当前请求"),
+            (format!("{MOD_KEY}W"), "关闭当前标签页"),
+            (format!("{MOD_KEY}L"), "聚焦 URL 地址栏"),
+            (format!("{MOD_KEY}F"), "聚焦侧边栏搜索"),
+            (format!("{MOD_KEY}B"), "展开/收起侧边栏"),
+            ("F2".to_string(), "重命名当前接口"),
+            (format!("{MOD_KEY}{SHIFT_KEY}H"), "全局查找替换 URL / Header"),
+            (
+                if cfg!(target_os = "macos") {
+                    format!("{MOD_KEY}Z / {MOD_KEY}{SHIFT_KEY}Z")
+                } else {
+                    format!("{MOD_KEY}Z / {MOD_KEY}Y")
+                },
+                "撤销 / 重做编辑",
+            ),
+            (format!("{MOD_KEY}1 ~ {MOD_KEY}5"), "快速切换请求区 Tab"),
+            (format!("{MOD_KEY},"), "打开设置面板"),
+            (format!("{MOD_KEY}/"), "打开/关闭本快捷键速查表"),
         ];
         div()
             .id("shortcuts-backdrop")
@@ -22182,7 +29516,7 @@ impl WePostApp {
                             .text_size(px(14.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.text_primary)
-                            .child("WePost 快捷键速查表 (⌘/)"),
+                            .child(format!("WePost 快捷键速查表 ({MOD_KEY}/)")),
                     )
                     .child(
                         div()
@@ -22227,9 +29561,12 @@ impl EntityInputHandler for WePostApp {
         _cx: &mut Context<Self>,
     ) -> Option<String> {
         let text = self.current_field_text()?;
-        let start = utf16_to_utf8_offset(&text, range_utf16.start);
-        let end = utf16_to_utf8_offset(&text, range_utf16.end);
-        *adjusted_range = Some(range_utf16);
+        let max_u16 = text.encode_utf16().count();
+        let lo_u16 = range_utf16.start.min(range_utf16.end).min(max_u16);
+        let hi_u16 = range_utf16.start.max(range_utf16.end).min(max_u16);
+        let start = utf16_to_utf8_offset(&text, lo_u16);
+        let end = utf16_to_utf8_offset(&text, hi_u16).max(start);
+        *adjusted_range = Some(lo_u16..hi_u16);
         Some(text[start..end].to_string())
     }
 
@@ -22243,6 +29580,18 @@ impl EntityInputHandler for WePostApp {
             return None;
         }
         let text = self.current_field_text().unwrap_or_default();
+        if let Some((s, e)) = self.body_selection_range() {
+            let s16 = char_idx_to_utf16(&text, s);
+            let e16 = char_idx_to_utf16(&text, e);
+            let reversed = self
+                .body_sel_anchor
+                .zip(self.body_sel_end)
+                .is_some_and(|(a, b)| b < a);
+            return Some(UTF16Selection {
+                range: s16..e16,
+                reversed,
+            });
+        }
         let u16_pos = char_idx_to_utf16(&text, self.cursor_pos);
         Some(UTF16Selection {
             range: u16_pos..u16_pos,
@@ -22306,12 +29655,21 @@ impl EntityInputHandler for WePostApp {
         if self.active_field == ActiveField::None {
             return;
         }
+        if self.marked_range.is_none() {
+            self.delete_body_selection_if_any();
+            self.push_undo_snapshot();
+        }
         let replace_u16 = range_utf16.or_else(|| self.marked_range.take());
         let mut next_cursor = self.cursor_pos;
         let mut new_marked: Option<std::ops::Range<usize>> = None;
         self.mutate_active_field(|s| {
+            let max_u16 = s.encode_utf16().count();
             let (start_b, end_b) = if let Some(r) = replace_u16 {
-                (utf16_to_utf8_offset(s, r.start), utf16_to_utf8_offset(s, r.end))
+                let lo = r.start.min(r.end).min(max_u16);
+                let hi = r.start.max(r.end).min(max_u16);
+                let sb = utf16_to_utf8_offset(s, lo);
+                let eb = utf16_to_utf8_offset(s, hi).max(sb);
+                (sb, eb)
             } else {
                 let b = s
                     .char_indices()
@@ -22340,6 +29698,12 @@ impl EntityInputHandler for WePostApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if let Some(cb) = last_caret_bounds() {
+            return Some(Bounds::new(
+                cb.origin,
+                size(cb.size.width.max(px(1.5)), cb.size.height.max(px(18.0))),
+            ));
+        }
         Some(Bounds::new(
             point(element_bounds.origin.x + px(320.0), element_bounds.origin.y + px(110.0)),
             size(px(1.0), px(20.0)),
@@ -22352,7 +29716,8 @@ impl EntityInputHandler for WePostApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.cursor_pos)
+        let text = self.current_field_text().unwrap_or_default();
+        Some(char_idx_to_utf16(&text, self.cursor_pos))
     }
 }
 
@@ -22417,7 +29782,7 @@ impl WePostApp {
                                 .cursor_pointer()
                                 .text_size(px(12.0))
                                 .text_color(theme.text_primary)
-                                .child("复制选中内容 (⌘C)")
+                                .child(format!("复制选中内容 ({MOD_KEY}C)"))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -22936,8 +30301,8 @@ impl WePostApp {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
-        let menu_w = 186.0_f32;
-        let menu_h = 196.0_f32;
+        let menu_w = 204.0_f32;
+        let menu_h = 264.0_f32;
         let rx: f32 = raw_x.into();
         let ry: f32 = raw_y.into();
         let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
@@ -22957,7 +30322,7 @@ impl WePostApp {
             .child(animate_popover(
                 "anim-sb-blank-ctx",
                 div()
-                    .w(px(182.0))
+                    .w(px(200.0))
                     .p(px(5.0))
                     .rounded(px(10.0))
                     .bg(theme.bg_elevated)
@@ -23046,7 +30411,7 @@ impl WePostApp {
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .text_color(theme.text_primary)
-                            .child("导入 Postman / OpenAPI")
+                            .child("从剪贴板导入 (JSON / .bru)")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -23056,7 +30421,80 @@ impl WePostApp {
                                 }),
                             ),
                     )
+                    .child(
+                        div()
+                            .id("sbctx-import-file")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("从文件导入 (Postman / Apifox / Bruno)…")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.prompt_import_file_or_dir(
+                                        "选择 Postman / Apifox / Bruno / OpenAPI / WePost 文件",
+                                        true,
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sbctx-export-ws")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child("导出当前工作区 (Postman v2.1)")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.export_workspace_format("postman", cx);
+                                }),
+                            ),
+                    )
                     .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .id("sbctx-refresh")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child(icon_svg("icons/refresh.svg", px(12.0), theme.text_muted))
+                            .child("刷新列表")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_blank_ctx_menu = None;
+                                    this.refresh_sidebar(None, cx);
+                                }),
+                            ),
+                    )
                     .child(
                         div()
                             .id("sbctx-expand-all")
@@ -23304,6 +30742,7 @@ impl WePostApp {
                         div()
                             .px(px(16.0))
                             .py(px(10.0))
+                            .rounded_b(px(13.0))
                             .bg(theme.bg_subtle)
                             .border_t_1()
                             .border_color(theme.border_hairline)
@@ -23347,7 +30786,7 @@ impl WePostApp {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.accent_fg)
-                                    .child("保存 (↵)")
+                                    .child(format!("保存 ({})", ENTER_KEY))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -23397,6 +30836,10 @@ impl Render for WePostApp {
                 this.plugins = list_plugins();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.persist_sync();
+                cx.quit();
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if let Some(orig) = this.topbar_drag_origin {
@@ -23419,6 +30862,21 @@ impl Render for WePostApp {
                         let new_y = (start_sy + (dy / travel) * max_y).clamp(0.0, max_y);
                         let cur_x = handle.offset().x;
                         handle.set_offset(point(cur_x, px(-new_y)));
+                        cx.notify();
+                    }
+                }
+                if let Some((ref handle, start_mx, start_sx)) = this.dragging_h_scrollbar {
+                    let max_x: f32 = handle.max_offset().x.into();
+                    let vw: f32 = handle.bounds().size.width.into();
+                    if max_x > 1.0 && vw > 40.0 {
+                        let track_w = (vw - 22.0).max(24.0);
+                        let thumb_w = ((vw / (vw + max_x)) * track_w).clamp(32.0, track_w);
+                        let travel = (track_w - thumb_w).max(1.0);
+                        let mx: f32 = ev.position.x.into();
+                        let dx = mx - start_mx;
+                        let new_x = (start_sx + (dx / travel) * max_x).clamp(0.0, max_x);
+                        let cur_y = handle.offset().y;
+                        handle.set_offset(point(px(-new_x), cur_y));
                         cx.notify();
                     }
                 }
@@ -23480,6 +30938,7 @@ impl Render for WePostApp {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.topbar_drag_origin = None;
                     this.dragging_scrollbar = None;
+                    this.dragging_h_scrollbar = None;
                     if this.resizing_sidebar || this.resizing_split {
                         this.resizing_sidebar = false;
                         this.resizing_split = false;
@@ -23540,6 +30999,9 @@ impl Render for WePostApp {
             .flex_col()
             .font_family(FONT_UI)
             .bg(theme.bg_window)
+            .when(cfg!(target_os = "windows") && !window.is_maximized(), |d| {
+                d.border_1().border_color(theme.border_subtle)
+            })
             .text_color(theme.text_primary)
             .child(ImeBridge::new(cx.entity().clone(), self.focus_handle.clone()))
             .child(self.render_topbar(&theme, window, cx))
@@ -23548,13 +31010,13 @@ impl Render for WePostApp {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(if self.resizing_sidebar {
+                    .child(if self.resizing_sidebar || motion::is_reduce_motion() {
                         div()
                             .h_full()
-                            .w(px(sb_width))
+                            .w(px(sidebar_target))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .child(self.render_sidebar(&theme, cx))
+                            .when(self.sidebar_open, |d| d.child(self.render_sidebar(&theme, cx)))
                             .into_any_element()
                     } else {
                         div()
@@ -23597,7 +31059,8 @@ impl Render for WePostApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
+                            .min_h_0()
+                            .when(!theme.is_soft_style, |d| d.h_full())
                             .flex()
                             .flex_col()
                             .when(theme.is_soft_style, |d| {
@@ -23741,7 +31204,7 @@ impl Render for WePostApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.accent)
                                 .whitespace_nowrap()
-                                .child("环境变量补全:"),
+                                .child(tr(&self.data.language, "环境变量补全:", "Env Autocomplete:")),
                         )
                         .children(items.into_iter().take(8).enumerate().map(
                             |(vi, (k, v_preview))| {
@@ -23778,10 +31241,38 @@ impl Render for WePostApp {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            for _ in 0..prefix_len {
-                                                this.backspace_at_cursor();
-                                            }
-                                            this.insert_at_cursor(&format!("{k_ins}}}}}"));
+                                            this.push_undo_snapshot();
+                                            let pos = this.cursor_pos;
+                                            let already_closed = this
+                                                .current_field_text()
+                                                .map(|t| {
+                                                    t.chars()
+                                                        .skip(pos)
+                                                        .take(2)
+                                                        .collect::<String>()
+                                                        == "}}"
+                                                })
+                                                .unwrap_or(false);
+                                            let ins = if already_closed {
+                                                k_ins.clone()
+                                            } else {
+                                                format!("{k_ins}}}}}")
+                                            };
+                                            let start_char = pos.saturating_sub(prefix_len);
+                                            this.mutate_active_field(|s| {
+                                                let sb = s
+                                                    .char_indices()
+                                                    .nth(start_char)
+                                                    .map(|(i, _)| i)
+                                                    .unwrap_or(s.len());
+                                                let eb = s
+                                                    .char_indices()
+                                                    .nth(pos)
+                                                    .map(|(i, _)| i)
+                                                    .unwrap_or(s.len());
+                                                s.replace_range(sb..eb, &ins);
+                                            });
+                                            this.cursor_pos = start_char + ins.chars().count();
                                             cx.notify();
                                         }),
                                     )
@@ -23790,9 +31281,74 @@ impl Render for WePostApp {
                 )
             })
             .child(self.render_statusbar(&theme, cx))
+            // Watermark renders cleanly behind popups/modals by default so dialogs stay 100% legible
+            .when(
+                self.is_watermark_active() && !self.data.watermark_over_modals,
+                |d| d.child(self.render_watermark_overlay(&theme)),
+            )
             .when(self.popup_menu != PopupMenu::None, |d| {
-                d.child(self.render_popup_menu(&theme, cx))
+                d.child(
+                    div()
+                        .id("popup-dismiss-backdrop")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.popup_menu = PopupMenu::None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.popup_menu = PopupMenu::None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.render_popup_menu(&theme, cx))
             })
+            .when(
+                self.ctx_menu.is_some()
+                    || self.tab_ctx_menu.is_some()
+                    || self.resp_ctx_menu.is_some()
+                    || self.sidebar_blank_ctx_menu.is_some(),
+                |d| {
+                    d.child(
+                        div()
+                            .id("ctx-dismiss-backdrop")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ctx_menu = None;
+                                    this.tab_ctx_menu = None;
+                                    this.resp_ctx_menu = None;
+                                    this.sidebar_blank_ctx_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ctx_menu = None;
+                                    this.tab_ctx_menu = None;
+                                    this.resp_ctx_menu = None;
+                                    this.sidebar_blank_ctx_menu = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                },
+            )
             .when(self.ctx_menu.is_some(), |d| {
                 d.child(self.render_context_menu(&theme, window, cx))
             })
@@ -23850,39 +31406,15 @@ impl Render for WePostApp {
             .when(self.trash_modal_open, |d| {
                 d.child(self.render_trash_modal(&theme, cx))
             })
+            .when(
+                self.is_watermark_active() && self.data.watermark_over_modals,
+                |d| d.child(self.render_watermark_overlay(&theme)),
+            )
             .when(self.settings_open, |d| {
-                d.child(self.render_settings_modal(&theme, cx))
+                d.child(self.render_settings_modal(&theme, window, cx))
             })
-            .when(!self.data.watermark_text.trim().is_empty(), |d| {
-                let wm = self.data.watermark_text.trim().to_string();
-                let mut wm_col = theme.text_primary;
-                wm_col.a = if theme.is_dark { 0.045 } else { 0.055 };
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .justify_around()
-                        .children((0..5usize).map(move |row_i| {
-                            let wm_r = wm.clone();
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_around()
-                                .pl(if row_i % 2 == 1 { px(90.0) } else { px(0.0) })
-                                .children((0..4usize).map(move |_| {
-                                    div()
-                                        .text_size(px(18.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(wm_col)
-                                        .whitespace_nowrap()
-                                        .child(wm_r.clone())
-                                }))
-                        })),
-                )
+            .when(self.update_modal_open, |d| {
+                d.child(self.render_update_modal(&theme, cx))
             })
     }
 }
@@ -23907,7 +31439,7 @@ impl WePostApp {
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_surface)
+            .when(!theme.is_soft_style, |d| d.bg(theme.bg_surface))
             .child(
                 div()
                     .h(px(36.0))
@@ -24261,6 +31793,7 @@ impl WePostApp {
                             .max_h(px(380.0))
                             .overflow_y_scroll()
                             .p(px(14.0))
+                            .rounded_b(px(13.0))
                             .bg(theme.bg_window)
                             .font_family(FONT_MONO)
                             .text_size(px(12.0))
@@ -24539,6 +32072,10 @@ impl WePostApp {
                                                     name: n,
                                                     value: v,
                                                     path: "/".to_string(),
+                                                    secure: false,
+                                                    http_only: false,
+                                                    same_site: None,
+                                                    expires_at: None,
                                                 });
                                             }
                                             this.new_cookie_name.clear();
@@ -24904,6 +32441,7 @@ impl WePostApp {
                             .max_h(px(380.0))
                             .overflow_y_scroll()
                             .p(px(14.0))
+                            .rounded_b(px(13.0))
                             .bg(theme.bg_window)
                             .font_family(FONT_MONO)
                             .text_size(px(12.0))
@@ -25167,18 +32705,32 @@ fn main() {
         }
     });
     app.run(|cx: &mut App| {
-        cx.on_action(|_: &QuitApp, cx| cx.quit());
-        cx.set_menus(vec![
-            Menu::new("WePost").items(vec![
-                MenuItem::action("偏好设置...", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
-                MenuItem::separator(),
-                MenuItem::action("退出 WePost", QuitApp),
-            ]),
-            Menu::new("Edit").items(vec![MenuItem::separator()]),
-            Menu::new("Window").items(vec![MenuItem::separator()]),
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([
+            gpui::KeyBinding::new("cmd-q", QuitApp, None),
+            gpui::KeyBinding::new("cmd-,", OpenSettings, None),
         ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            gpui::KeyBinding::new("ctrl-q", QuitApp, None),
+            gpui::KeyBinding::new("ctrl-,", OpenSettings, None),
+        ]);
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        #[cfg(target_os = "macos")]
+        {
+            let init_lang = load_app_data().language;
+            cx.set_menus(vec![
+                Menu::new("WePost").items(vec![
+                    MenuItem::action(tr(&init_lang, "偏好设置...", "Preferences..."), OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action(tr(&init_lang, "退出 WePost", "Quit WePost"), QuitApp),
+                ]),
+                Menu::new("Edit").items(vec![MenuItem::separator()]),
+                Menu::new("Window").items(vec![MenuItem::separator()]),
+            ]);
+        }
         open_main_window(cx);
     });
 }

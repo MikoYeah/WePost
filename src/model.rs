@@ -100,6 +100,81 @@ pub struct TreeNode {
 }
 
 impl TreeNode {
+    pub fn new_collection(id: String, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            node_type: "collection".to_string(),
+            parent_id: None,
+            method: None,
+            url: None,
+            headers: Vec::new(),
+            params: Vec::new(),
+            body: None,
+            body_type: None,
+            form_params: Vec::new(),
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        }
+    }
+
+    pub fn new_folder(id: String, name: impl Into<String>, parent_id: Option<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            node_type: "folder".to_string(),
+            parent_id,
+            method: None,
+            url: None,
+            headers: Vec::new(),
+            params: Vec::new(),
+            body: None,
+            body_type: None,
+            form_params: Vec::new(),
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        }
+    }
+
+    pub fn new_request(id: String, name: impl Into<String>, parent_id: Option<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            node_type: "request".to_string(),
+            parent_id,
+            method: Some("GET".to_string()),
+            url: Some(String::new()),
+            headers: Vec::new(),
+            params: Vec::new(),
+            body: None,
+            body_type: Some("none".to_string()),
+            form_params: Vec::new(),
+            auth: None,
+            plugin_protocol: None,
+            plugin_payload: None,
+            pre_script: None,
+            post_script: None,
+            docs: None,
+            saved_example: None,
+            response_notes: HashMap::new(),
+            is_draft: None,
+        }
+    }
+
     pub fn is_request(&self) -> bool {
         self.node_type == "request"
     }
@@ -217,6 +292,29 @@ pub struct CookieRecord {
     pub value: String,
     #[serde(default = "default_cookie_path")]
     pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub same_site: Option<String>,
+    /// Unix timestamp in seconds when this cookie expires (None = session cookie).
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// User-authored or AI-generated watermark style plugin (cnblogs-style custom SVG template).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatermarkPluginPreset {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// SVG template supporting {{text}}, {{lines_svg}}, {{subtitle}}, {{env}}, {{date}},
+    /// {{time}}, {{workspace}}, {{version}}, {{angle}}, {{opacity}}, {{tile_w}}, {{tile_h}}.
+    pub svg_template: String,
 }
 
 fn default_cookie_path() -> String {
@@ -243,7 +341,7 @@ pub struct AppData {
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String, // "system" | "light" | "dark"
     #[serde(default = "default_theme_preset")]
-    pub theme_preset: String, // "linear" | "bruno" | "nordic" | "warm"
+    pub theme_preset: String, // "antigravity" | "linear" | "bruno" | "nordic" | "warm"
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String, // "auto" | "direct" | "manual"
     #[serde(default)]
@@ -261,39 +359,122 @@ pub struct AppData {
     #[serde(default)]
     pub expanded_ids: Vec<String>,
     #[serde(default)]
+    pub has_saved_expanded: bool,
+    #[serde(default)]
     pub history: Vec<HistoryEntry>,
     #[serde(default)]
     pub cookies: Vec<CookieRecord>,
     #[serde(default = "default_language")]
-    pub language: String, // "zh" | "en"
+    pub language: String, // "zh-CN" | "zh-TW" | "en" | "ja" | "ru" | "ko" (legacy "zh" supported)
     #[serde(default)]
     pub mcp_enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub verify_ssl: bool,
     #[serde(default = "default_code_font_size")]
     pub code_font_size: f32,
     #[serde(default)]
+    pub code_word_wrap: bool,
+    #[serde(default)]
     pub compact_mode: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
     #[serde(default)]
     pub show_kv_description: bool,
     #[serde(default)]
     pub auto_trace_header: bool,
-    /// Secondary request tabs pinned directly to the request tab bar ("scripts", "docs", "example").
-    /// Empty by default so the tab bar stays minimal and tucks them under "More ▾".
-    #[serde(default)]
+    /// Secondary request tabs pinned directly to the request tab bar ("scripts", "auth", "docs", "example").
+    /// Defaults to `["scripts"]` so Scripts is visible while Auth/Docs/Example tuck cleanly under "More ▾".
+    #[serde(default = "default_pinned_req_tabs")]
     pub pinned_req_tabs: Vec<String>,
+    /// True once user has explicitly customized pinned request tabs.
+    #[serde(default)]
+    pub has_custom_pinned_tabs: bool,
     /// Show the Workspace switcher in the top-left titlebar.
     #[serde(default = "default_true")]
     pub show_workspace_switcher: bool,
-    /// Optional subtle workspace watermark text (empty = disabled).
+    /// Optional subtle workspace watermark main text (supports multiline `\n`; empty = disabled in preset mode).
     #[serde(default)]
     pub watermark_text: String,
+    /// Optional secondary / English artistic subtitle below main watermark.
+    #[serde(default)]
+    pub watermark_subtitle: String,
+    /// Main watermark typography style: "editorial" | "minimal" | "serif" | "mono" | "stamp"
+    #[serde(default = "default_watermark_style")]
+    pub watermark_style: String,
+    /// Subtitle English artistic font: "tracked_sans" | "editorial_italic" | "didone" | "editorial" | "geometric" | "tech_mono"
+    #[serde(default = "default_watermark_sub_font")]
+    pub watermark_sub_font: String,
+    /// Show a crisp hairline divider between main watermark text and subtitle.
+    #[serde(default = "default_true")]
+    pub watermark_divider: bool,
+    /// Watermark rotation angle in degrees: -30, -24, 0, etc.
+    #[serde(default = "default_watermark_angle")]
+    pub watermark_angle: i32,
+    /// Watermark opacity preset: "low" | "medium" | "high"
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: String,
+    /// Watermark tiling density: "sparse" | "medium" | "dense"
+    #[serde(default = "default_watermark_density")]
+    pub watermark_density: String,
+    /// Watermark font size preset: "sm" | "md" | "lg"
+    #[serde(default = "default_watermark_size")]
+    pub watermark_size: String,
+    /// Watermark rendering mode: "preset" | "custom_svg"
+    #[serde(default = "default_watermark_mode")]
+    pub watermark_mode: String,
+    /// User-authored or AI-generated SVG style template when `watermark_mode == "custom_svg"`.
+    #[serde(default)]
+    pub watermark_custom_svg: String,
+    /// Saved custom watermark style plugins (cnblogs-style reusable style snippets).
+    #[serde(default)]
+    pub watermark_plugins: Vec<WatermarkPluginPreset>,
+    /// Active custom watermark plugin ID if selected.
+    #[serde(default)]
+    pub watermark_active_plugin_id: Option<String>,
+    /// Whether watermark also overlays modals (false = workspace canvas only, keeps dialogs crisp).
+    #[serde(default)]
+    pub watermark_over_modals: bool,
+    /// One-time guard so legacy WebKit backfill never re-runs on every launch.
+    #[serde(default)]
+    pub legacy_plugin_backfilled: bool,
     #[serde(default)]
     pub trash: Vec<TreeNode>,
+}
+
+fn default_watermark_mode() -> String {
+    "preset".to_string()
+}
+
+fn default_pinned_req_tabs() -> Vec<String> {
+    vec!["scripts".to_string()]
+}
+
+fn default_watermark_style() -> String {
+    "editorial".to_string()
+}
+
+fn default_watermark_sub_font() -> String {
+    "tracked_sans".to_string()
+}
+
+fn default_watermark_angle() -> i32 {
+    -24
+}
+
+fn default_watermark_opacity() -> String {
+    "medium".to_string()
+}
+
+fn default_watermark_density() -> String {
+    "medium".to_string()
+}
+
+fn default_watermark_size() -> String {
+    "md".to_string()
 }
 
 fn default_timeout_secs() -> u64 {
@@ -305,7 +486,7 @@ fn default_code_font_size() -> f32 {
 }
 
 fn default_language() -> String {
-    "zh".to_string()
+    "zh-CN".to_string()
 }
 
 fn default_mcp_port() -> u16 {
@@ -317,7 +498,7 @@ fn default_theme_mode() -> String {
 }
 
 fn default_theme_preset() -> String {
-    "linear".to_string()
+    "antigravity".to_string()
 }
 
 fn default_proxy_mode() -> String {
@@ -453,7 +634,7 @@ impl Default for AppData {
             active_workspace_id: "ws_default".to_string(),
             dark_mode: false,
             theme_mode: "system".to_string(),
-            theme_preset: "linear".to_string(),
+            theme_preset: "antigravity".to_string(),
             proxy_mode: "auto".to_string(),
             proxy_config: ProxyConfig::default(),
             proxy_profiles: Vec::new(),
@@ -462,20 +643,38 @@ impl Default for AppData {
             open_tabs: Vec::new(),
             active_req_id: None,
             expanded_ids: Vec::new(),
+            has_saved_expanded: false,
             history: Vec::new(),
             cookies: Vec::new(),
-            language: "zh".to_string(),
+            language: "zh-CN".to_string(),
             mcp_enabled: false,
             mcp_port: 4524,
             timeout_secs: 30,
-            verify_ssl: false,
+            verify_ssl: true,
             code_font_size: 12.0,
+            code_word_wrap: false,
             compact_mode: false,
+            reduce_motion: false,
             show_kv_description: false,
             auto_trace_header: false,
-            pinned_req_tabs: Vec::new(),
+            pinned_req_tabs: default_pinned_req_tabs(),
+            has_custom_pinned_tabs: false,
             show_workspace_switcher: true,
             watermark_text: String::new(),
+            watermark_subtitle: String::new(),
+            watermark_style: default_watermark_style(),
+            watermark_sub_font: default_watermark_sub_font(),
+            watermark_divider: true,
+            watermark_angle: default_watermark_angle(),
+            watermark_opacity: default_watermark_opacity(),
+            watermark_density: default_watermark_density(),
+            watermark_size: default_watermark_size(),
+            watermark_mode: default_watermark_mode(),
+            watermark_custom_svg: String::new(),
+            watermark_plugins: Vec::new(),
+            watermark_active_plugin_id: None,
+            watermark_over_modals: false,
+            legacy_plugin_backfilled: false,
             trash: Vec::new(),
         }
     }
@@ -486,6 +685,10 @@ pub struct RequestTimeline {
     pub prepare_ms: u64,
     pub dns_ms: Option<u64>,
     pub ttfb_ms: u64,
+    /// Real Time-To-First-Token (ms from request send to first AI content/reasoning token).
+    pub ttft_ms: Option<u64>,
+    /// Token generation duration (ms from first token to stream end).
+    pub generation_ms: Option<u64>,
     pub download_ms: u64,
     pub total_ms: u64,
     pub http_version: String,
@@ -503,6 +706,43 @@ pub struct RequestTimeline {
 }
 
 #[derive(Debug, Clone)]
+pub struct AiSseEventItem {
+    pub seq: usize,
+    pub elapsed_ms: u64,
+    pub kind: String, // "reasoning" | "content" | "tool" | "usage" | "done" | "event"
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiStreamMetrics {
+    pub provider: String,
+    pub model: Option<String>,
+    pub is_streaming: bool,
+    /// Time from request send to first non-empty content or reasoning token (ms).
+    pub ttft_ms: Option<u64>,
+    /// Time from request send to first non-empty final answer content token (ms).
+    pub ttfc_ms: Option<u64>,
+    /// HTTP header TTFB for comparison with TTFT (ms).
+    pub ttfb_ms: u64,
+    /// Time elapsed from first token until latest token / end of stream (ms).
+    pub generation_ms: u64,
+    pub chunk_count: usize,
+    pub token_chunks: usize,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
+    pub is_tps_estimated: bool,
+    pub finish_reason: Option<String>,
+    pub reasoning_text: String,
+    pub content_text: String,
+    pub tool_calls: Vec<(String, String)>,
+    pub events: Vec<AiSseEventItem>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HttpResponseData {
     pub status: u16,
     pub status_text: String,
@@ -514,6 +754,7 @@ pub struct HttpResponseData {
     pub content_type: String,
     pub final_url: String,
     pub timeline: Option<RequestTimeline>,
+    pub ai_metrics: Option<AiStreamMetrics>,
     pub cached_pretty_lines: std::sync::Arc<Vec<String>>,
     pub cached_raw_lines: std::sync::Arc<Vec<String>>,
     pub cached_json: Option<std::sync::Arc<serde_json::Value>>,
@@ -522,13 +763,18 @@ pub struct HttpResponseData {
 
 impl HttpResponseData {
     pub fn with_caches(mut self) -> Self {
+        const MAX_EAGER_JSON_BYTES: usize = 4 * 1024 * 1024;
         self.cached_pretty_lines =
             std::sync::Arc::new(self.formatted_body.lines().map(str::to_string).collect());
         self.cached_raw_lines =
             std::sync::Arc::new(self.body.lines().map(str::to_string).collect());
-        self.cached_json = serde_json::from_str::<serde_json::Value>(self.body.trim())
-            .ok()
-            .map(std::sync::Arc::new);
+        self.cached_json = if self.body.len() <= MAX_EAGER_JSON_BYTES {
+            serde_json::from_str::<serde_json::Value>(self.body.trim())
+                .ok()
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
         self.leak_warnings = crate::security::audit_response_leaks(&self.body);
         self
     }

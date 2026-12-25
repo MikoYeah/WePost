@@ -21,6 +21,16 @@ const C = {
   cyan: '\x1b[36m',
 };
 
+const HTTP_METHOD_BLOCKS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'options']);
+const BRACE_AWARE_BLOCKS = new Set([
+  'body:json',
+  'body',
+  'body:graphql',
+  'body:graphql:vars',
+  'script:post-response',
+  'script:pre-request',
+]);
+
 function printHelp() {
   console.log(`
 ${C.bold}WePost CLI v0.1.1${C.reset} — Native .wepost Collection & CI Runner
@@ -65,9 +75,55 @@ function parseArgs(argv) {
 }
 
 function resolveTemplate(str, vars) {
-  return String(str || '').replace(/\{\{(\w+)\}\}/g, (_, k) =>
-    Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : `{{${k}}}`
-  );
+  return String(str || '').replace(/\{\{([^}]+)\}\}/g, (match, rawKey) => {
+    const k = rawKey.trim();
+    return Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : match;
+  });
+}
+
+function appendQueryParams(rawUrl, params, vars) {
+  if (!Array.isArray(params) || params.length === 0) return rawUrl;
+  const resolved = [];
+  for (const [k, v] of params) {
+    const rk = resolveTemplate(k, vars);
+    if (!rk) continue;
+    resolved.push([rk, resolveTemplate(v, vars)]);
+  }
+  if (resolved.length === 0) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    for (const [k, v] of resolved) {
+      u.searchParams.append(k, v);
+    }
+    return u.toString();
+  } catch {
+    const sp = new URLSearchParams();
+    for (const [k, v] of resolved) sp.append(k, v);
+    return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}${sp.toString()}`;
+  }
+}
+
+function scanBracesInLine(line, state, supportSingleQuotes) {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (state.inQuote) {
+      if (state.escaped) {
+        state.escaped = false;
+      } else if (ch === '\\') {
+        state.escaped = true;
+      } else if (ch === state.inQuote) {
+        state.inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || (supportSingleQuotes && ch === "'")) {
+      state.inQuote = ch;
+    } else if (ch === '{') {
+      state.depth++;
+    } else if (ch === '}') {
+      state.depth--;
+    }
+  }
 }
 
 function parseWePostFile(content, filePath) {
@@ -90,6 +146,7 @@ function parseWePostFile(content, filePath) {
 
   let block = null;
   let lines = [];
+  let braceState = { depth: 0, inQuote: null, escaped: false };
 
   const parseKv = (arr, target) => {
     for (const raw of arr) {
@@ -108,7 +165,7 @@ function parseWePostFile(content, filePath) {
         const idx = l.indexOf(':');
         if (idx !== -1 && l.slice(0, idx).trim() === 'name') req.name = l.slice(idx + 1).trim();
       }
-    } else if (['get', 'post', 'put', 'delete', 'patch'].includes(b)) {
+    } else if (HTTP_METHOD_BLOCKS.has(b)) {
       req.method = b.toUpperCase();
       for (const l of arr) {
         const idx = l.indexOf(':');
@@ -166,7 +223,18 @@ function parseWePostFile(content, filePath) {
 
   for (const line of content.split(/\r?\n/)) {
     if (block) {
-      if (line === '}') {
+      if (BRACE_AWARE_BLOCKS.has(block)) {
+        const supportSingle = block.startsWith('script:');
+        scanBracesInLine(line, braceState, supportSingle);
+        if (braceState.depth <= 0 && !braceState.inQuote && line.trim() === '}') {
+          flush(block, lines);
+          block = null;
+          lines = [];
+          braceState = { depth: 0, inQuote: null, escaped: false };
+        } else {
+          lines.push(line);
+        }
+      } else if (line === '}') {
         flush(block, lines);
         block = null;
         lines = [];
@@ -178,6 +246,7 @@ function parseWePostFile(content, filePath) {
       if (t.endsWith('{')) {
         block = t.slice(0, -1).trim().toLowerCase();
         lines = [];
+        braceState = { depth: 1, inQuote: null, escaped: false };
       }
     }
   }
@@ -221,21 +290,77 @@ function walkWePostFiles(dir) {
   return out;
 }
 
+/**
+ * RFC 4180 compliant CSV parser supporting quoted fields, embedded commas,
+ * escaped double quotes (`""`), and embedded newlines.
+ */
+function parseCsvRecords(input) {
+  const text = input.replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < text.length && text[i + 1] === '"') {
+          field += '"';
+          i += 2;
+        } else {
+          inQuotes = false;
+          i++;
+        }
+      } else {
+        field += ch;
+        i++;
+      }
+    } else if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+      i++;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+      i++;
+    } else if (ch === '\r') {
+      row.push(field);
+      field = '';
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      row = [];
+      i += text[i + 1] === '\n' ? 2 : 1;
+    } else if (ch === '\n') {
+      row.push(field);
+      field = '';
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      row = [];
+      i++;
+    } else {
+      field += ch;
+      i++;
+    }
+  }
+  row.push(field);
+  if (row.some((cell) => cell !== '')) rows.push(row);
+  return rows;
+}
+
 function parseDataRows(filePath) {
   if (!filePath) return [{}];
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
-  if (raw.startsWith('[') || filePath.endsWith('.json')) {
-    const arr = JSON.parse(raw);
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[') || filePath.endsWith('.json')) {
+    const arr = JSON.parse(trimmed);
     return Array.isArray(arr) && arr.length > 0 ? arr : [{}];
   }
-  const lines = raw.split(/\r?\n/).filter(Boolean);
-  if (lines.length < 2) return [{}];
-  const headers = lines[0].split(',').map((s) => s.trim().replace(/^"|"$/g, ''));
-  return lines.slice(1).map((line) => {
-    const cols = line.split(',').map((s) => s.trim().replace(/^"|"$/g, ''));
+  const records = parseCsvRecords(raw);
+  if (records.length < 2) return [{}];
+  const headers = records[0].map((s) => s.trim());
+  return records.slice(1).map((cols) => {
     const rec = {};
-    headers.forEach((h, i) => {
-      if (h) rec[h] = cols[i] ?? '';
+    headers.forEach((h, idx) => {
+      if (h) rec[h] = cols[idx] ?? '';
     });
     return rec;
   });
@@ -337,18 +462,26 @@ async function main() {
     : {};
   const dataRows = parseDataRows(args.data);
 
+  // When writing machine-readable JSON/JUnit to stdout (no --output), route human logs to stderr.
+  const machineStdout = !args.output && (args.reporter === 'json' || args.reporter === 'junit');
+  const logProgress = (msg) => {
+    if (machineStdout) process.stderr.write(`${msg}\n`);
+    else process.stdout.write(`${msg}\n`);
+  };
+
   const allResults = [];
-  console.log(`${C.bold}WePost CLI${C.reset} · Running ${wepostFiles.length} request(s) × ${dataRows.length} iteration(s)\n`);
+  logProgress(`${C.bold}WePost CLI${C.reset} · Running ${wepostFiles.length} request(s) × ${dataRows.length} iteration(s)\n`);
 
   for (let iter = 0; iter < dataRows.length; iter++) {
     const vars = { ...baseEnv, ...dataRows[iter] };
     if (dataRows.length > 1) {
-      console.log(`${C.cyan}── Iteration #${iter + 1}${C.reset}`);
+      logProgress(`${C.cyan}── Iteration #${iter + 1}${C.reset}`);
     }
 
     for (const file of wepostFiles) {
       const req = parseWePostFile(fs.readFileSync(file, 'utf8'), file);
       let url = resolveTemplate(req.url, vars);
+      url = appendQueryParams(url, req.params, vars);
       const headers = {};
       for (const [k, v] of req.headers) headers[k] = resolveTemplate(v, vars);
 
@@ -360,15 +493,14 @@ async function main() {
         headers['Authorization'] = `Basic ${Buffer.from(`${u}:${p}`).toString('base64')}`;
       } else if (req.auth.type === 'apikey' && req.auth.apiKeyName) {
         if (req.auth.apiKeyIn === 'query') {
-          const sep = url.includes('?') ? '&' : '?';
-          url += `${sep}${encodeURIComponent(req.auth.apiKeyName)}=${encodeURIComponent(resolveTemplate(req.auth.apiKeyValue || '', vars))}`;
+          url = appendQueryParams(url, [[req.auth.apiKeyName, req.auth.apiKeyValue || '']], vars);
         } else {
           headers[req.auth.apiKeyName] = resolveTemplate(req.auth.apiKeyValue || '', vars);
         }
       }
 
       let body = undefined;
-      if (req.method !== 'GET') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
         if (req.bodyType === 'graphql' && req.graphqlQuery) {
           headers['Content-Type'] ||= 'application/json';
           const q = resolveTemplate(req.graphqlQuery, vars);
@@ -426,9 +558,9 @@ async function main() {
         });
 
         const badge = passed ? `${C.green}PASS${C.reset}` : `${C.red}FAIL${C.reset}`;
-        console.log(`  ${badge}  ${C.bold}${req.method.padEnd(6)}${C.reset} ${req.name}  ${C.dim}[${resp.status} · ${durationMs}ms]${C.reset}`);
+        logProgress(`  ${badge}  ${C.bold}${req.method.padEnd(6)}${C.reset} ${req.name}  ${C.dim}[${resp.status} · ${durationMs}ms]${C.reset}`);
         for (const a of failedAssertions) {
-          console.log(`        ${C.red}✗ ${a.name} — ${a.error}${C.reset}`);
+          logProgress(`        ${C.red}✗ ${a.name} — ${a.error}${C.reset}`);
         }
       } catch (err) {
         const durationMs = Date.now() - start;
@@ -442,14 +574,14 @@ async function main() {
           passed: false,
           error: String(err),
         });
-        console.log(`  ${C.red}ERR ${C.reset}  ${C.bold}${req.method.padEnd(6)}${C.reset} ${req.name}  ${C.red}${err}${C.reset}`);
+        logProgress(`  ${C.red}ERR ${C.reset}  ${C.bold}${req.method.padEnd(6)}${C.reset} ${req.name}  ${C.red}${err}${C.reset}`);
       }
     }
   }
 
   const passedCount = allResults.filter((r) => r.passed).length;
   const failedCount = allResults.length - passedCount;
-  console.log(`\n${C.bold}Summary:${C.reset} ${C.green}${passedCount} passed${C.reset}, ${failedCount > 0 ? C.red : C.dim}${failedCount} failed${C.reset} (${allResults.length} total)`);
+  logProgress(`\n${C.bold}Summary:${C.reset} ${C.green}${passedCount} passed${C.reset}, ${failedCount > 0 ? C.red : C.dim}${failedCount} failed${C.reset} (${allResults.length} total)`);
 
   if (args.output) {
     const outContent =
@@ -457,11 +589,11 @@ async function main() {
         ? buildJunitXml(allResults)
         : JSON.stringify({ summary: { total: allResults.length, passed: passedCount, failed: failedCount }, results: allResults }, null, 2);
     fs.writeFileSync(args.output, outContent, 'utf8');
-    console.log(`${C.dim}Report written to ${args.output}${C.reset}`);
+    logProgress(`${C.dim}Report written to ${args.output}${C.reset}`);
   } else if (args.reporter === 'json') {
-    console.log(JSON.stringify(allResults, null, 2));
+    process.stdout.write(`${JSON.stringify(allResults, null, 2)}\n`);
   } else if (args.reporter === 'junit') {
-    console.log(buildJunitXml(allResults));
+    process.stdout.write(buildJunitXml(allResults));
   }
 
   process.exit(failedCount > 0 ? 1 : 0);
