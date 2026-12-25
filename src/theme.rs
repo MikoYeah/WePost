@@ -704,31 +704,54 @@ pub fn shadow_canvas(theme: &AppTheme) -> Vec<BoxShadow> {
 
 /// Layered Apple-style popover / dropdown elevation shadow.
 pub fn shadow_popover(theme: &AppTheme) -> Vec<BoxShadow> {
-    let (a1, a2) = if theme.is_dark {
-        (0.50, 0.28)
+    let (a1, a2, a3) = if theme.is_dark {
+        (0.56, 0.30, 0.22)
     } else {
-        (0.11, 0.05)
+        (0.14, 0.06, 0.04)
     };
     let mut c1: Hsla = rgba(0x000000ff).into();
     c1.a = a1;
     let mut c2: Hsla = rgba(0x000000ff).into();
     c2.a = a2;
+    let mut c3: Hsla = rgba(0x000000ff).into();
+    c3.a = a3;
     vec![
         BoxShadow {
             color: c1,
-            offset: point(px(0.0), px(10.0)),
+            offset: point(px(0.0), px(12.0)),
             blur_radius: px(28.0),
-            spread_radius: px(-4.0),
+            spread_radius: px(-6.0),
             inset: false,
         },
         BoxShadow {
             color: c2,
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
+            offset: point(px(0.0), px(3.0)),
+            blur_radius: px(8.0),
+            spread_radius: px(-1.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: c3,
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(1.0),
+            spread_radius: px(0.5),
             inset: false,
         },
     ]
+}
+
+/// Native desktop menu item hover fill (subtle accent tint rather than dull flat web gray).
+pub fn menu_item_hover(theme: &AppTheme) -> Hsla {
+    let mut c = theme.accent;
+    c.a = if theme.is_dark { 0.22 } else { 0.11 };
+    c
+}
+
+/// Native desktop menu destructive item hover fill (soft crimson tint).
+pub fn menu_danger_hover(theme: &AppTheme) -> Hsla {
+    let mut c = theme.status_err;
+    c.a = if theme.is_dark { 0.20 } else { 0.11 };
+    c
 }
 
 /// Deep modal elevation shadow.
