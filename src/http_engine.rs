@@ -1487,6 +1487,8 @@ pub async fn execute_request_with_options(
     const MAX_PRETTY_BYTES: usize = 5 * 1024 * 1024;
 
     let download_start = Instant::now();
+    let requested_model =
+        crate::ai_stream::extract_requested_model(request_body_preview.as_deref());
     let ct_lower = content_type.to_lowercase();
     let is_streaming_ct = ct_lower.contains("event-stream")
         || ct_lower.contains("x-ndjson")
@@ -1495,7 +1497,10 @@ pub async fn execute_request_with_options(
     let mut ai_metrics: Option<crate::model::AiStreamMetrics> = None;
     let (body, raw_size_bytes) = if let Some(tx) = stream_tx.filter(|_| is_streaming_ct) {
         let mut buf: Vec<u8> = Vec::new();
-        let mut acc = crate::ai_stream::AiStreamAccumulator::new(ttfb_ms);
+        let mut acc = crate::ai_stream::AiStreamAccumulator::with_requested_model(
+            ttfb_ms,
+            requested_model.clone(),
+        );
         let mut last_emit = Instant::now() - Duration::from_millis(100);
         let mut has_unemitted = false;
         let mut receiver_alive = true;
@@ -1603,15 +1608,22 @@ pub async fn execute_request_with_options(
     let size_bytes = raw_size_bytes;
     if ai_metrics.is_none() {
         if is_streaming_ct || body.trim_start().starts_with("data:") {
-            let mut acc = crate::ai_stream::AiStreamAccumulator::new(ttfb_ms);
+            let mut acc = crate::ai_stream::AiStreamAccumulator::with_requested_model(
+                ttfb_ms,
+                requested_model.clone(),
+            );
             acc.feed_bytes(body.as_bytes(), duration_ms);
             acc.finish(duration_ms);
             if acc.is_recognized_ai() {
                 ai_metrics = acc.snapshot(duration_ms);
             }
         } else {
-            ai_metrics =
-                crate::ai_stream::parse_non_streaming_ai_json(&body, ttfb_ms, duration_ms);
+            ai_metrics = crate::ai_stream::parse_non_streaming_ai_json(
+                &body,
+                ttfb_ms,
+                duration_ms,
+                requested_model.clone(),
+            );
         }
     }
     let formatted_body = if body.len() > MAX_PRETTY_BYTES {

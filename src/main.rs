@@ -68,7 +68,10 @@ use ime::{char_idx_to_utf16, utf16_to_utf8_offset, utf8_byte_to_char_idx, ImeBri
 use importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 use json_tree::{flatten_json_tree, JsonNodeKind};
 use jsonpath::eval_jsonpath_pretty;
-use markdown::{render_markdown, render_markdown_source_line};
+use markdown::{
+    build_inline_styled_parts, build_styled_text, clamp_char_boundary, parse_markdown_blocks,
+    render_markdown, render_markdown_source_line, word_byte_bounds_at, MarkdownBlock,
+};
 use mcp_server::{
     run_mcp_http_server, sanitize_custom_watermark_svg, CachedResponseSnapshot, McpBridge,
     McpUiMutation,
@@ -564,6 +567,12 @@ struct WePostApp {
     resp_raw_mode: bool,
     ai_resp_view: AiRespViewMode,
     ai_thinking_collapsed: bool,
+    ai_sel_anchor: Option<(usize, usize)>,
+    ai_sel_end: Option<(usize, usize)>,
+    ai_selecting: bool,
+    ai_blocks_cache: std::cell::RefCell<Vec<String>>,
+    ai_ctx_menu: Option<(usize, Pixels, Pixels)>,
+    ai_resp_scroll: ScrollHandle,
     active_field: ActiveField,
     cursor_pos: usize,
     marked_range: Option<std::ops::Range<usize>>,
@@ -889,6 +898,12 @@ impl WePostApp {
             resp_raw_mode: false,
             ai_resp_view: AiRespViewMode::Rendered,
             ai_thinking_collapsed: false,
+            ai_sel_anchor: None,
+            ai_sel_end: None,
+            ai_selecting: false,
+            ai_blocks_cache: std::cell::RefCell::new(Vec::new()),
+            ai_ctx_menu: None,
+            ai_resp_scroll: ScrollHandle::new(),
             active_field: ActiveField::None,
             cursor_pos: 0,
             marked_range: None,
@@ -2175,6 +2190,7 @@ impl WePostApp {
         self.resp_sel_anchor = None;
         self.resp_sel_end = None;
         self.resp_selecting = false;
+        self.clear_ai_selection();
         self.resp_folded_lines.clear();
         self.json_collapsed.clear();
         let method_upper = self
@@ -3755,6 +3771,7 @@ impl WePostApp {
         self.resp_sel_anchor = None;
         self.resp_sel_end = None;
         self.resp_selecting = false;
+        self.clear_ai_selection();
         self.status_toast = None;
         self.popup_menu = PopupMenu::None;
         cx.notify();
@@ -4929,6 +4946,131 @@ impl WePostApp {
             &res.formatted_body
         };
         Some(content.lines().map(str::to_string).collect())
+    }
+
+    fn clear_ai_selection(&mut self) {
+        self.ai_sel_anchor = None;
+        self.ai_sel_end = None;
+        self.ai_selecting = false;
+        self.ai_ctx_menu = None;
+    }
+
+    fn is_ai_rendered_view_active(&self) -> bool {
+        if self.resp_tab != RespTab::Body
+            || self.resp_raw_mode
+            || self.ai_resp_view == AiRespViewMode::Raw
+        {
+            return false;
+        }
+        let Some(req_id) = self.active_req_id.as_ref() else {
+            return false;
+        };
+        matches!(
+            self.responses.get(req_id),
+            Some(ResponseState::Success(res)) if res.ai_metrics.is_some()
+        )
+    }
+
+    fn ai_block_sel_range(&self, block_idx: usize, text_len: usize) -> Option<std::ops::Range<usize>> {
+        let (Some(a), Some(b)) = (self.ai_sel_anchor, self.ai_sel_end) else {
+            return None;
+        };
+        if a == b {
+            return None;
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if block_idx < start.0 || block_idx > end.0 {
+            return None;
+        }
+        let s = if block_idx == start.0 {
+            start.1.min(text_len)
+        } else {
+            0
+        };
+        let e = if block_idx == end.0 {
+            end.1.min(text_len)
+        } else {
+            text_len
+        };
+        if s < e {
+            Some(s..e)
+        } else {
+            None
+        }
+    }
+
+    fn selected_ai_text_string(&self) -> Option<String> {
+        let (Some(a), Some(b)) = (self.ai_sel_anchor, self.ai_sel_end) else {
+            return None;
+        };
+        if a == b {
+            return None;
+        }
+        let blocks = self.ai_blocks_cache.borrow();
+        if blocks.is_empty() {
+            return None;
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let last_idx = end.0.min(blocks.len().saturating_sub(1));
+        if start.0 > last_idx {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (idx, block_text) in blocks.iter().enumerate().take(last_idx + 1).skip(start.0) {
+            let s = if idx == start.0 {
+                clamp_char_boundary(block_text, start.1)
+            } else {
+                0
+            };
+            let e = if idx == end.0 {
+                clamp_char_boundary(block_text, end.1)
+            } else {
+                block_text.len()
+            };
+            if s <= e {
+                parts.push(&block_text[s..e]);
+            }
+        }
+        let joined = parts.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
+
+    fn copy_selected_ai_text(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(selected) = self.selected_ai_text_string() {
+            let char_count = selected.chars().count();
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            self.show_toast(format!("已复制选中的 {char_count} 个字符"), cx);
+            return true;
+        }
+        if let Some(req_id) = self.active_req_id.as_ref()
+            && let Some(ResponseState::Success(res)) = self.responses.get(req_id)
+            && let Some(ai) = res.ai_metrics.as_ref()
+        {
+            let fallback = if !ai.content_text.is_empty() {
+                ai.content_text.clone()
+            } else {
+                ai.reasoning_text.clone()
+            };
+            if !fallback.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(fallback));
+                self.show_toast("已复制 AI 生成正文", cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn select_all_ai_text(&mut self) {
+        let blocks = self.ai_blocks_cache.borrow();
+        if let Some((last_idx, last_text)) = blocks.iter().enumerate().last() {
+            self.ai_sel_anchor = Some((0, 0));
+            self.ai_sel_end = Some((last_idx, last_text.len()));
+            self.ai_selecting = false;
+        }
     }
 
     fn copy_selected_response_lines(&mut self, cx: &mut Context<Self>) -> bool {
@@ -6165,6 +6307,8 @@ impl WePostApp {
                 }
             if let Some(text) = self.current_field_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+            } else if self.is_ai_rendered_view_active() {
+                self.copy_selected_ai_text(cx);
             } else {
                 self.copy_selected_response_lines(cx);
             }
@@ -6310,6 +6454,11 @@ impl WePostApp {
 
         if self.active_field == ActiveField::None {
             if cmd && ks.key.eq_ignore_ascii_case("a") {
+                if self.is_ai_rendered_view_active() {
+                    self.select_all_ai_text();
+                    cx.notify();
+                    return;
+                }
                 if let Some(lines) = self.active_response_lines()
                     && !lines.is_empty() {
                         let last_row = lines.len() - 1;
@@ -6372,12 +6521,17 @@ impl WePostApp {
                         return;
                     }
                 }
-            if ks.key == "escape" && (self.resp_sel_anchor.is_some() || self.resp_ctx_menu.is_some())
+            if ks.key == "escape"
+                && (self.resp_sel_anchor.is_some()
+                    || self.resp_ctx_menu.is_some()
+                    || self.ai_sel_anchor.is_some()
+                    || self.ai_ctx_menu.is_some())
             {
                 self.resp_sel_anchor = None;
                 self.resp_sel_end = None;
                 self.resp_selecting = false;
                 self.resp_ctx_menu = None;
+                self.clear_ai_selection();
                 cx.notify();
                 return;
             }
@@ -16236,6 +16390,265 @@ impl WePostApp {
             .into_any_element()
     }
 
+    fn render_selectable_ai_text(
+        &self,
+        block_idx: usize,
+        plain: String,
+        highlights: &[(std::ops::Range<usize>, gpui::HighlightStyle)],
+        font_overrides: &[(std::ops::Range<usize>, SharedString)],
+        font_size: f32,
+        line_height_mult: f32,
+        base_color: gpui::Hsla,
+        base_weight: FontWeight,
+        is_mono: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mut sel_bg = theme.accent;
+        sel_bg.a = if theme.is_dark { 0.34 } else { 0.22 };
+        let sel_range = self.ai_block_sel_range(block_idx, plain.len());
+        let st = build_styled_text(&plain, highlights, font_overrides, sel_range, sel_bg);
+        let layout_down = st.layout().clone();
+        let layout_move = st.layout().clone();
+        let plain_down = plain.clone();
+        let plain_move = plain;
+
+        div()
+            .id(SharedString::from(format!("ai-sel-blk-{block_idx}")))
+            .w_full()
+            .min_w_0()
+            .cursor_text()
+            .when(is_mono, |d| d.font_family(FONT_MONO))
+            .text_size(px(font_size))
+            .line_height(px(font_size * line_height_mult))
+            .font_weight(base_weight)
+            .text_color(base_color)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.active_field = ActiveField::None;
+                    this.ai_ctx_menu = None;
+                    this.resp_ctx_menu = None;
+                    let byte_ix = if plain_down.is_empty() {
+                        0
+                    } else {
+                        let raw_ix = match layout_down.index_for_position(ev.position) {
+                            Ok(ix) | Err(ix) => ix,
+                        };
+                        clamp_char_boundary(&plain_down, raw_ix)
+                    };
+                    if ev.click_count >= 3 {
+                        this.ai_sel_anchor = Some((block_idx, 0));
+                        this.ai_sel_end = Some((block_idx, plain_down.len()));
+                        this.ai_selecting = false;
+                    } else if ev.click_count == 2 {
+                        let range = word_byte_bounds_at(&plain_down, byte_ix);
+                        this.ai_sel_anchor = Some((block_idx, range.start));
+                        this.ai_sel_end = Some((block_idx, range.end));
+                        this.ai_selecting = false;
+                    } else if ev.modifiers.shift && this.ai_sel_anchor.is_some() {
+                        this.ai_sel_end = Some((block_idx, byte_ix));
+                        this.ai_selecting = false;
+                    } else {
+                        this.ai_sel_anchor = Some((block_idx, byte_ix));
+                        this.ai_sel_end = Some((block_idx, byte_ix));
+                        this.ai_selecting = true;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if !this.ai_selecting || !ev.dragging() {
+                    return;
+                }
+                let byte_ix = if plain_move.is_empty() {
+                    0
+                } else {
+                    let raw_ix = match layout_move.index_for_position(ev.position) {
+                        Ok(ix) | Err(ix) => ix,
+                    };
+                    clamp_char_boundary(&plain_move, raw_ix)
+                };
+                if this.ai_sel_end != Some((block_idx, byte_ix)) {
+                    this.ai_sel_end = Some((block_idx, byte_ix));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.popup_menu = PopupMenu::None;
+                    this.ctx_menu = None;
+                    this.tab_ctx_menu = None;
+                    this.resp_ctx_menu = None;
+                    this.sidebar_blank_ctx_menu = None;
+                    this.ai_ctx_menu = Some((block_idx, ev.position.x, ev.position.y));
+                    cx.notify();
+                }),
+            )
+            .child(st)
+            .into_any_element()
+    }
+
+    fn render_ai_context_menu(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((block_idx, raw_x, raw_y)) = self.ai_ctx_menu else {
+            return div().into_any_element();
+        };
+        let lang = &self.data.language;
+        let has_sel = self.selected_ai_text_string().is_some();
+        let block_text = self
+            .ai_blocks_cache
+            .borrow()
+            .get(block_idx)
+            .cloned()
+            .unwrap_or_default();
+        let has_block = !block_text.trim().is_empty();
+
+        let vp = window.viewport_size();
+        let menu_w = px(188.0);
+        let menu_h = px(142.0);
+        let left = raw_x.min((vp.width - menu_w - px(8.0)).max(px(8.0)));
+        let top = raw_y.min((vp.height - menu_h - px(8.0)).max(px(8.0)));
+
+        let r_md = px(theme.radius_md);
+        let menu = div()
+            .id("ai-context-menu")
+            .occlude()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(menu_w)
+            .p(px(4.0))
+            .rounded(r_md)
+            .bg(theme.bg_elevated)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .shadow(shadow_popover(theme))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .when(has_sel, |d| {
+                d.child(
+                    div()
+                        .id("ai-ctx-copy-sel")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(theme.radius_sm))
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_primary)
+                        .child(tr(lang, "复制选中内容", "Copy Selection"))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(format!("{MOD_KEY}C")),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ai_ctx_menu = None;
+                                this.copy_selected_ai_text(cx);
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .when(has_block, |d| {
+                let blk_copy = block_text.clone();
+                d.child(
+                    div()
+                        .id("ai-ctx-copy-block")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(theme.radius_sm))
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_primary)
+                        .child(tr(lang, "复制此段内容", "Copy Paragraph"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ai_ctx_menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(blk_copy.clone()));
+                                this.show_toast("已复制当前段落", cx);
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("ai-ctx-copy-all")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(theme.radius_sm))
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_primary)
+                    .child(tr(lang, "复制全部正文", "Copy Full Answer"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ai_ctx_menu = None;
+                            this.clear_ai_selection();
+                            this.copy_selected_ai_text(cx);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(div().my(px(2.0)).h(px(1.0)).bg(theme.border_hairline))
+            .child(
+                div()
+                    .id("ai-ctx-select-all")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(theme.radius_sm))
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_primary)
+                    .child(tr(lang, "全选内容", "Select All"))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(format!("{MOD_KEY}A")),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ai_ctx_menu = None;
+                            this.select_all_ai_text();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        animate_popover("ai-ctx-pop", menu).into_any_element()
+    }
+
     fn render_ai_metrics_bar(
         &self,
         theme: &AppTheme,
@@ -16249,27 +16662,53 @@ impl WePostApp {
             self.ai_resp_view
         };
 
-        let model_label = ai
-            .model
-            .clone()
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| ai.provider.clone());
+        let req_m = ai.requested_model.as_deref().filter(|s| !s.is_empty());
+        let resp_m = ai.model.as_deref().filter(|s| !s.is_empty());
+        let is_routed = match (req_m, resp_m) {
+            (Some(r), Some(a)) => !r.eq_ignore_ascii_case(a),
+            _ => false,
+        };
+        let model_label = match (req_m, resp_m) {
+            (Some(r), Some(a)) if !r.eq_ignore_ascii_case(a) => format!("{r} → {a}"),
+            (_, Some(a)) => a.to_string(),
+            (Some(r), None) => r.to_string(),
+            (None, None) => ai.provider.clone(),
+        };
+        let model_tooltip = match (req_m, resp_m) {
+            (Some(r), Some(a)) if !r.eq_ignore_ascii_case(a) => {
+                format!(
+                    "请求模型: {r} · 服务端实际返回: {a}（网关已路由/映射，协议: {}）",
+                    ai.provider
+                )
+            }
+            (_, Some(a)) => format!("模型: {a} · 协议: {}", ai.provider),
+            (Some(r), None) => format!("请求模型: {r} · 协议: {}", ai.provider),
+            _ => format!("协议: {}", ai.provider),
+        };
 
-        let mut ttft_bg: gpui::Hsla = gpui::rgb(0x8b5cf6).into();
-        ttft_bg.a = if theme.is_dark { 0.18 } else { 0.11 };
+        let (model_bg, model_fg) = if is_routed {
+            let mut bg = theme.status_warn;
+            bg.a = if theme.is_dark { 0.16 } else { 0.11 };
+            (bg, theme.status_warn)
+        } else {
+            (theme.accent_soft, theme.accent)
+        };
+
         let ttft_fg: gpui::Hsla = if theme.is_dark {
             gpui::rgb(0xc4b5fd).into()
         } else {
             gpui::rgb(0x6d28d9).into()
         };
 
-        let mut tps_bg = theme.status_ok;
-        tps_bg.a = if theme.is_dark { 0.16 } else { 0.10 };
-
         let ttft_tooltip = {
             let mut parts = vec![format!("HTTP 首包 (TTFB): {}", format_ms_compact(ai.ttfb_ms))];
             if let Some(t) = ai.ttft_ms {
-                parts.push(format!("首 Token (TTFT): {}", format_ms_compact(t)));
+                let tag = if ai.ttfc_ms.is_some() && ai.ttfc_ms != Some(t) {
+                    "首思考 (TTFT)"
+                } else {
+                    "首 Token (TTFT)"
+                };
+                parts.push(format!("{tag}: {}", format_ms_compact(t)));
             }
             if let Some(c) = ai.ttfc_ms
                 && ai.ttft_ms != Some(c)
@@ -16283,7 +16722,7 @@ impl WePostApp {
         };
 
         let token_summary = match (ai.prompt_tokens, ai.completion_tokens, ai.total_tokens) {
-            (Some(p), Some(c), _) => Some(format!("↑{p} · ↓{c}")),
+            (Some(p), Some(c), _) => Some(format!("↑{p} / ↓{c}")),
             (None, Some(c), _) => Some(format!("↓{c} tok")),
             (_, _, Some(t)) => Some(format!("{t} tok")),
             _ => None,
@@ -16314,150 +16753,38 @@ impl WePostApp {
             ai.reasoning_text.clone()
         };
         let has_copyable = !copy_text.is_empty();
+        let has_telemetry = ai.ttft_ms.is_some()
+            || ai.tokens_per_sec.is_some()
+            || token_summary.is_some()
+            || ai.finish_reason.is_some();
 
         div()
-            .px(px(12.0))
-            .py(px(6.0))
             .flex_shrink_0()
-            .bg(theme.bg_subtle)
+            .flex()
+            .flex_col()
             .border_b_1()
             .border_color(theme.border_hairline)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            // Row 1: Segmented View Switcher + Model Badge + Copy Answer
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    // Model / Live streaming badge
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(theme.accent_soft)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.accent)
-                            .when(ai.is_streaming, |d| {
-                                d.child(render_pulse_dot("ai-stream-dot", theme.accent, 5.5))
-                            })
-                            .when(!ai.is_streaming, |d| {
-                                d.child(icon_svg("icons/sparkles.svg", px(11.0), theme.accent))
-                            })
-                            .child(if ai.is_streaming {
-                                format!("{} · {}", tr(lang, "流式生成中", "Streaming"), model_label)
-                            } else {
-                                model_label
-                            }),
-                    )
-                    // TTFT badge
-                    .when_some(ai.ttft_ms, |d, ttft| {
-                        d.child(
-                            div()
-                                .id("ai-metric-ttft")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(ttft_bg)
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ttft_fg)
-                                .tooltip(tip_fn(ttft_tooltip.clone(), None, theme.is_dark))
-                                .child(format!(
-                                    "{} {}",
-                                    tr(lang, "首字 TTFT", "TTFT"),
-                                    format_ms_compact(ttft)
-                                )),
-                        )
-                    })
-                    // TPS badge
-                    .when_some(ai.tokens_per_sec, |d, tps| {
-                        let label = if ai.is_tps_estimated {
-                            format!("~{tps:.1} 帧/s")
-                        } else {
-                            format!("{tps:.1} tok/s")
-                        };
-                        d.child(
-                            div()
-                                .id("ai-metric-tps")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(tps_bg)
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.status_ok)
-                                .tooltip(tip_fn(
-                                    if ai.is_tps_estimated {
-                                        "实时估算速率（流结束后若返回 usage 将自动切换为精确 tok/s）"
-                                    } else {
-                                        "模型输出吞吐速度 (Completion Tokens / 生成耗时)"
-                                    },
-                                    None,
-                                    theme.is_dark,
-                                ))
-                                .child(label),
-                        )
-                    })
-                    // Token usage badge
-                    .when_some(token_summary, |d, tok_str| {
-                        d.child(
-                            div()
-                                .id("ai-metric-tokens")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(theme.bg_surface)
-                                .border_1()
-                                .border_color(theme.border_hairline)
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.5))
-                                .text_color(theme.text_secondary)
-                                .tooltip(tip_fn(token_tooltip.clone(), None, theme.is_dark))
-                                .child(tok_str),
-                        )
-                    })
-                    // Finish reason badge
-                    .when_some(ai.finish_reason.clone(), |d, fr| {
-                        d.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(theme.bg_surface)
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.0))
-                                .text_color(theme.text_muted)
-                                .child(fr),
-                        )
-                    }),
-            )
-            // Right-side 3-mode view toggle + copy answer
-            .child(
-                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(theme.bg_surface)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .p(px(2.0))
                             .rounded(px(6.0))
-                            .bg(theme.bg_window)
+                            .bg(theme.bg_subtle)
                             .border_1()
                             .border_color(theme.border_hairline)
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .flex_shrink_0()
                             .children(
                                 [
                                     (
@@ -16483,11 +16810,11 @@ impl WePostApp {
                                     let is_act = active_view == mode;
                                     div()
                                         .id(SharedString::from(format!("ai-view-seg-{idx}")))
-                                        .px(px(7.0))
-                                        .py(px(2.0))
+                                        .px(px(8.0))
+                                        .py(px(2.5))
                                         .rounded(px(4.5))
                                         .bg(if is_act {
-                                            theme.bg_surface
+                                            theme.bg_elevated
                                         } else {
                                             gpui::transparent_black()
                                         })
@@ -16499,7 +16826,7 @@ impl WePostApp {
                                             }
                                         })
                                         .cursor_pointer()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.0))
                                         .font_weight(if is_act {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -16510,6 +16837,7 @@ impl WePostApp {
                                         } else {
                                             theme.text_muted
                                         })
+                                        .whitespace_nowrap()
                                         .child(label)
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -16517,44 +16845,191 @@ impl WePostApp {
                                                 cx.stop_propagation();
                                                 this.ai_resp_view = mode;
                                                 this.resp_raw_mode = mode == AiRespViewMode::Raw;
+                                                this.clear_ai_selection();
                                                 cx.notify();
                                             }),
                                         )
                                 }),
                             ),
                     )
-                    .when(has_copyable, |d| {
-                        d.child(
-                            div()
-                                .id("btn-ai-copy-content")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(theme.bg_surface)
-                                .border_1()
-                                .border_color(theme.border_hairline)
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.5))
-                                .text_color(theme.text_secondary)
-                                .child(icon_svg("icons/copy.svg", px(11.0), theme.text_muted))
-                                .child(tr(lang, "复制正文", "Copy Text"))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                        this.show_toast("已复制 AI 生成正文", cx);
-                                    }),
-                                ),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("ai-model-badge")
+                                    .max_w(px(240.0))
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .bg(model_bg)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(model_fg)
+                                    .tooltip(tip_fn(model_tooltip, None, theme.is_dark))
+                                    .when(ai.is_streaming, |d| {
+                                        d.child(render_pulse_dot("ai-stream-dot", model_fg, 5.0))
+                                    })
+                                    .when(!ai.is_streaming, |d| {
+                                        d.child(icon_svg("icons/sparkles.svg", px(10.5), model_fg))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .child(model_label),
+                                    ),
+                            )
+                            .when(has_copyable, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-ai-copy-content")
+                                        .flex_shrink_0()
+                                        .px(px(7.5))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_subtle)
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
+                                        .child(icon_svg("icons/copy.svg", px(11.0), theme.text_muted))
+                                        .child(tr(lang, "复制正文", "Copy"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_text.clone(),
+                                                ));
+                                                this.show_toast("已复制 AI 生成正文", cx);
+                                            }),
+                                        ),
+                                )
+                            }),
+                    ),
             )
+            // Row 2: Clean Low-Noise Telemetry Strip
+            .when(has_telemetry, |d| {
+                d.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(4.5))
+                        .bg(theme.bg_subtle)
+                        .border_t_1()
+                        .border_color(theme.border_hairline)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(12.0))
+                        .gap_y(px(4.0))
+                        .text_size(px(10.5))
+                        .when_some(ai.ttft_ms, |d2, ttft| {
+                            d2.child(
+                                div()
+                                    .id("ai-metric-ttft")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .tooltip(tip_fn(ttft_tooltip.clone(), None, theme.is_dark))
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .child(tr(lang, "首字 TTFT", "TTFT")),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ttft_fg)
+                                            .child(format_ms_compact(ttft)),
+                                    ),
+                            )
+                        })
+                        .when_some(ai.tokens_per_sec, |d2, tps| {
+                            let label = if ai.is_tps_estimated {
+                                format!("~{tps:.1} 帧/s")
+                            } else {
+                                format!("{tps:.1} tok/s")
+                            };
+                            d2.child(
+                                div()
+                                    .id("ai-metric-tps")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .tooltip(tip_fn(
+                                        if ai.is_tps_estimated {
+                                            "实时估算速率（流结束后若返回 usage 将自动切换为精确 tok/s）"
+                                        } else {
+                                            "模型输出吞吐速度 (Completion Tokens / 生成耗时)"
+                                        },
+                                        None,
+                                        theme.is_dark,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .child(tr(lang, "速率", "Speed")),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.status_ok)
+                                            .child(label),
+                                    ),
+                            )
+                        })
+                        .when_some(token_summary, |d2, tok_str| {
+                            d2.child(
+                                div()
+                                    .id("ai-metric-tokens")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .tooltip(tip_fn(token_tooltip.clone(), None, theme.is_dark))
+                                    .child(div().text_color(theme.text_muted).child("Tokens"))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child(tok_str),
+                                    ),
+                            )
+                        })
+                        .when_some(ai.finish_reason.clone(), |d2, fr| {
+                            d2.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(fr),
+                            )
+                        }),
+                )
+            })
     }
 
     fn render_ai_stream_body(
@@ -16564,37 +17039,43 @@ impl WePostApp {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let lang = &self.data.language;
+        let mut blocks_buf: Vec<String> = Vec::new();
+        let mut push_block = |s: String| -> usize {
+            let idx = blocks_buf.len();
+            blocks_buf.push(s);
+            idx
+        };
+
         if self.ai_resp_view == AiRespViewMode::Events {
             let events = ai.events.clone();
-            return div()
-                .id("resp-ai-events-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .when(events.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .p(px(16.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("暂无流式事件帧（非流式 JSON 响应可直接查看 AI 视图或原始响应）"),
-                    )
-                })
-                .children(events.into_iter().map(|ev| {
-                    let (tag_label, tag_col): (&str, gpui::Hsla) = match ev.kind.as_str() {
-                        "reasoning" => ("思考", gpui::rgb(0x8b5cf6).into()),
-                        "content" => ("正文", theme.accent),
-                        "tool" => ("工具", theme.status_warn),
-                        "usage" => ("用量", theme.status_ok),
-                        "done" => ("结束", theme.text_muted),
-                        _ => ("事件", theme.text_secondary),
-                    };
-                    let mut tag_bg = tag_col;
-                    tag_bg.a = if theme.is_dark { 0.16 } else { 0.10 };
+            let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(events.len());
+            for ev in events {
+                let (tag_label, tag_col): (&str, gpui::Hsla) = match ev.kind.as_str() {
+                    "reasoning" => ("思考", gpui::rgb(0x8b5cf6).into()),
+                    "content" => ("正文", theme.accent),
+                    "tool" => ("工具", theme.status_warn),
+                    "usage" => ("用量", theme.status_ok),
+                    "done" => ("结束", theme.text_muted),
+                    _ => ("事件", theme.text_secondary),
+                };
+                let mut tag_bg = tag_col;
+                tag_bg.a = if theme.is_dark { 0.16 } else { 0.10 };
+                let preview = ev.preview.replace('\n', "\\n");
+                let blk_idx = push_block(preview.clone());
+                let sel_el = self.render_selectable_ai_text(
+                    blk_idx,
+                    preview,
+                    &[],
+                    &[],
+                    11.0,
+                    1.55,
+                    theme.text_primary,
+                    FontWeight::NORMAL,
+                    true,
+                    theme,
+                    cx,
+                );
+                rows.push(
                     div()
                         .w_full()
                         .px(px(8.0))
@@ -16634,64 +17115,695 @@ impl WePostApp {
                                 .text_color(tag_col)
                                 .child(tag_label),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(theme.text_primary)
-                                .child(ev.preview.replace('\n', "\\n")),
+                        .child(div().flex_1().min_w_0().child(sel_el))
+                        .into_any_element(),
+                );
+            }
+            *self.ai_blocks_cache.borrow_mut() = blocks_buf;
+            return div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("resp-ai-events-scroll")
+                        .track_scroll(&self.ai_resp_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(10.0))
+                        .pr(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            this.touch_scrollbar("ai-resp", cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_field = ActiveField::None;
+                                this.clear_ai_selection();
+                                cx.notify();
+                            }),
                         )
-                }))
+                        .when(rows.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .p(px(16.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("暂无流式事件帧（非流式 JSON 响应可直接查看 AI 视图或原始响应）"),
+                            )
+                        })
+                        .children(rows),
+                )
+                .child(self.render_v_scrollbar("ai-resp", &self.ai_resp_scroll, theme, cx))
                 .into_any_element();
         }
 
-        // Default: AiRespViewMode::Rendered (Collapsible Thinking + Live Markdown + Tool Calls)
+        // Default: AiRespViewMode::Rendered (Collapsible Selectable Thinking + Native StyledText Selectable Markdown + Tool Calls)
         let has_reasoning = !ai.reasoning_text.trim().is_empty();
         let has_content = !ai.content_text.is_empty();
         let is_thinking_live = ai.is_streaming && has_reasoning && !has_content;
         let reasoning_chars = ai.reasoning_text.chars().count();
         let collapsed = self.ai_thinking_collapsed;
 
-        div()
-            .id("resp-ai-rendered-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            // 1. Collapsible Thinking / Reasoning Card
-            .when(has_reasoning, |d| {
-                let mut think_accent: gpui::Hsla = gpui::rgb(0x8b5cf6).into();
-                think_accent.a = if theme.is_dark { 0.75 } else { 0.65 };
-                let header_title = if is_thinking_live {
-                    tr(lang, "正在深度思考...", "Thinking...")
-                } else {
-                    tr(lang, "深度思考过程", "Thought Process")
-                };
-                let meta_suffix = if let Some(rtok) = ai.reasoning_tokens {
-                    format!("{reasoning_chars} 字 · {rtok} tok")
-                } else {
-                    format!("{reasoning_chars} 字")
-                };
-                d.child(
+        let mut sections: Vec<gpui::AnyElement> = Vec::new();
+
+        // 1. Collapsible Thinking / Reasoning Card (with selectable text + Copy Thinking button)
+        if has_reasoning {
+            let mut think_accent: gpui::Hsla = gpui::rgb(0x8b5cf6).into();
+            think_accent.a = if theme.is_dark { 0.75 } else { 0.55 };
+            let header_title = if is_thinking_live {
+                tr(lang, "正在深度思考...", "Thinking...")
+            } else {
+                tr(lang, "深度思考过程", "Thought Process")
+            };
+            let meta_suffix = if let Some(rtok) = ai.reasoning_tokens {
+                format!("{reasoning_chars} 字 · {rtok} tok")
+            } else {
+                format!("{reasoning_chars} 字")
+            };
+            let reasoning_copy = ai.reasoning_text.clone();
+            let mut think_paras: Vec<gpui::AnyElement> = Vec::new();
+            if !collapsed {
+                for para in ai.reasoning_text.split("\n\n") {
+                    let p_trim = para.trim();
+                    if p_trim.is_empty() {
+                        continue;
+                    }
+                    let blk_idx = push_block(p_trim.to_string());
+                    think_paras.push(self.render_selectable_ai_text(
+                        blk_idx,
+                        p_trim.to_string(),
+                        &[],
+                        &[],
+                        12.0,
+                        1.72,
+                        theme.text_muted,
+                        FontWeight::NORMAL,
+                        false,
+                        theme,
+                        cx,
+                    ));
+                }
+            }
+
+            sections.push(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(theme.bg_subtle)
+                    .border_1()
+                    .border_color(theme.border_hairline)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("btn-toggle-ai-thinking")
+                            .px(px(12.0))
+                            .py(px(7.5))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon_svg(
+                                        if collapsed {
+                                            "icons/chevron-right.svg"
+                                        } else {
+                                            "icons/chevron-down.svg"
+                                        },
+                                        px(12.0),
+                                        theme.text_muted,
+                                    ))
+                                    .when(is_thinking_live, |d2| {
+                                        d2.child(render_pulse_dot(
+                                            "ai-think-dot",
+                                            gpui::rgb(0x8b5cf6).into(),
+                                            5.5,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_secondary)
+                                            .child(header_title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(meta_suffix),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-copy-ai-thinking")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(theme.bg_surface))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .tooltip(tip_fn(
+                                                tr(lang, "复制思考过程", "Copy Thought Process"),
+                                                None,
+                                                theme.is_dark,
+                                            ))
+                                            .child(icon_svg(
+                                                "icons/copy.svg",
+                                                px(10.0),
+                                                theme.text_muted,
+                                            ))
+                                            .child(tr(lang, "复制", "Copy"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            reasoning_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast("已复制深度思考过程", cx);
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ai_thinking_collapsed = !this.ai_thinking_collapsed;
+                                    this.clear_ai_selection();
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .when(!collapsed && !think_paras.is_empty(), |d2| {
+                        d2.child(
+                            div()
+                                .mx(px(12.0))
+                                .mb(px(11.0))
+                                .mt(px(2.0))
+                                .pl(px(10.0))
+                                .border_l_2()
+                                .border_color(think_accent)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .children(think_paras),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        // 2. Main Answer: Selectable Native StyledText Markdown Blocks
+        if has_content {
+            let md_blocks = parse_markdown_blocks(&ai.content_text);
+            let mut md_els: Vec<gpui::AnyElement> = Vec::with_capacity(md_blocks.len());
+            let mut code_copy_seq = 0usize;
+            for blk in md_blocks {
+                match blk {
+                    MarkdownBlock::Rule => {
+                        md_els.push(
+                            div()
+                                .my(px(6.0))
+                                .h(px(1.0))
+                                .w_full()
+                                .bg(theme.border_hairline)
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::Heading { level, text } => {
+                        let (fs, wt, col, with_border, mt, mb, pb) = match level {
+                            1 => (16.0, FontWeight::BOLD, theme.text_primary, true, 4.0, 6.0, 5.0),
+                            2 => (14.5, FontWeight::SEMIBOLD, theme.text_primary, true, 10.0, 4.0, 4.0),
+                            3 => (13.5, FontWeight::SEMIBOLD, theme.text_primary, false, 8.0, 2.0, 0.0),
+                            4 => (13.0, FontWeight::SEMIBOLD, theme.text_primary, false, 6.0, 1.0, 0.0),
+                            _ => (12.5, FontWeight::SEMIBOLD, theme.text_secondary, false, 4.0, 1.0, 0.0),
+                        };
+                        let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                        let blk_idx = push_block(plain.clone());
+                        let sel_el = self.render_selectable_ai_text(
+                            blk_idx, plain, &hl, &fo, fs, 1.5, col, wt, false, theme, cx,
+                        );
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .mt(px(mt))
+                                .mb(px(mb))
+                                .when(pb > 0.0, |d| d.pb(px(pb)))
+                                .when(with_border, |d| {
+                                    d.border_b_1().border_color(theme.border_hairline)
+                                })
+                                .child(sel_el)
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::Paragraph(text) => {
+                        let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                        let blk_idx = push_block(plain.clone());
+                        md_els.push(self.render_selectable_ai_text(
+                            blk_idx,
+                            plain,
+                            &hl,
+                            &fo,
+                            13.0,
+                            1.74,
+                            theme.text_primary,
+                            FontWeight::NORMAL,
+                            false,
+                            theme,
+                            cx,
+                        ));
+                    }
+                    MarkdownBlock::Blockquote(text) => {
+                        let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                        let blk_idx = push_block(plain.clone());
+                        let sel_el = self.render_selectable_ai_text(
+                            blk_idx,
+                            plain,
+                            &hl,
+                            &fo,
+                            12.5,
+                            1.68,
+                            theme.text_secondary,
+                            FontWeight::NORMAL,
+                            false,
+                            theme,
+                            cx,
+                        );
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .my(px(2.0))
+                                .pl(px(10.0))
+                                .pr(px(8.0))
+                                .py(px(5.0))
+                                .border_l_2()
+                                .border_color(theme.accent)
+                                .bg(theme.bg_subtle)
+                                .rounded_r(px(5.0))
+                                .child(sel_el)
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::Ordered { indent, num, text } => {
+                        let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                        let blk_idx = push_block(plain.clone());
+                        let sel_el = self.render_selectable_ai_text(
+                            blk_idx,
+                            plain,
+                            &hl,
+                            &fo,
+                            13.0,
+                            1.74,
+                            theme.text_primary,
+                            FontWeight::NORMAL,
+                            false,
+                            theme,
+                            cx,
+                        );
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_start()
+                                .gap(px(6.0))
+                                .pl(px(4.0 + (indent as f32) * 16.0))
+                                .child(
+                                    div()
+                                        .min_w(px(18.0))
+                                        .text_size(px(13.0))
+                                        .line_height(px(13.0 * 1.74))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .flex_shrink_0()
+                                        .child(format!("{num}.")),
+                                )
+                                .child(div().flex_1().min_w_0().child(sel_el))
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::Bullet { indent, text } => {
+                        let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                        let blk_idx = push_block(plain.clone());
+                        let sel_el = self.render_selectable_ai_text(
+                            blk_idx,
+                            plain,
+                            &hl,
+                            &fo,
+                            13.0,
+                            1.74,
+                            theme.text_primary,
+                            FontWeight::NORMAL,
+                            false,
+                            theme,
+                            cx,
+                        );
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .pl(px(4.0 + (indent as f32) * 16.0))
+                                .child(
+                                    div()
+                                        .mt(px(9.0))
+                                        .w(px(4.5))
+                                        .h(px(4.5))
+                                        .rounded_full()
+                                        .bg(theme.text_muted)
+                                        .flex_shrink_0(),
+                                )
+                                .child(div().flex_1().min_w_0().child(sel_el))
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::Task {
+                        indent,
+                        checked,
+                        text,
+                    } => {
+                        let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                        let blk_idx = push_block(plain.clone());
+                        let sel_el = self.render_selectable_ai_text(
+                            blk_idx,
+                            plain,
+                            &hl,
+                            &fo,
+                            13.0,
+                            1.74,
+                            if checked {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            },
+                            FontWeight::NORMAL,
+                            false,
+                            theme,
+                            cx,
+                        );
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .pl(px(4.0 + (indent as f32) * 16.0))
+                                .child(
+                                    div()
+                                        .mt(px(4.5))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded(px(3.5))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .when(checked, |d| {
+                                            d.bg(theme.accent)
+                                                .text_color(theme.accent_fg)
+                                                .child("✓")
+                                        })
+                                        .when(!checked, |d| {
+                                            d.border_1()
+                                                .border_color(theme.border_subtle)
+                                                .bg(theme.bg_input)
+                                        }),
+                                )
+                                .child(div().flex_1().min_w_0().child(sel_el))
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::CodeBlock { lang: code_lang, code } => {
+                        let c_seq = code_copy_seq;
+                        code_copy_seq += 1;
+                        let code_copy = code.clone();
+                        let blk_idx = push_block(code.clone());
+                        let sel_el = self.render_selectable_ai_text(
+                            blk_idx,
+                            code,
+                            &[],
+                            &[],
+                            12.0,
+                            1.6,
+                            theme.text_primary,
+                            FontWeight::NORMAL,
+                            true,
+                            theme,
+                            cx,
+                        );
+                        let lang_label = if code_lang.is_empty() {
+                            "code".to_string()
+                        } else {
+                            code_lang
+                        };
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .my(px(4.0))
+                                .rounded(px(7.0))
+                                .bg(theme.bg_subtle)
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .bg(theme.bg_window)
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child(lang_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-ai-copy-code-{c_seq}"
+                                                )))
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(icon_svg(
+                                                    "icons/copy.svg",
+                                                    px(10.0),
+                                                    theme.text_muted,
+                                                ))
+                                                .child(tr(lang, "复制代码", "Copy"))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                code_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast("已复制代码块", cx);
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(div().w_full().min_w_0().p(px(10.0)).child(sel_el))
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlock::Table { headers, rows } => {
+                        let mut hdr_els: Vec<gpui::AnyElement> = Vec::with_capacity(headers.len());
+                        for h in headers {
+                            let (plain, hl, fo) = build_inline_styled_parts(&h, theme);
+                            let blk_idx = push_block(plain.clone());
+                            hdr_els.push(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.render_selectable_ai_text(
+                                        blk_idx,
+                                        plain,
+                                        &hl,
+                                        &fo,
+                                        11.5,
+                                        1.55,
+                                        theme.text_secondary,
+                                        FontWeight::SEMIBOLD,
+                                        false,
+                                        theme,
+                                        cx,
+                                    ))
+                                    .into_any_element(),
+                            );
+                        }
+                        let mut row_els: Vec<gpui::AnyElement> = Vec::with_capacity(rows.len());
+                        for (ri, row) in rows.into_iter().enumerate() {
+                            let bg = if ri % 2 == 1 {
+                                theme.bg_window
+                            } else {
+                                gpui::transparent_black()
+                            };
+                            let mut cell_els: Vec<gpui::AnyElement> = Vec::with_capacity(row.len());
+                            for c in row {
+                                let (plain, hl, fo) = build_inline_styled_parts(&c, theme);
+                                let blk_idx = push_block(plain.clone());
+                                cell_els.push(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(self.render_selectable_ai_text(
+                                            blk_idx,
+                                            plain,
+                                            &hl,
+                                            &fo,
+                                            12.0,
+                                            1.55,
+                                            theme.text_primary,
+                                            FontWeight::NORMAL,
+                                            false,
+                                            theme,
+                                            cx,
+                                        ))
+                                        .into_any_element(),
+                                );
+                            }
+                            row_els.push(
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .bg(bg)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .children(cell_els)
+                                    .into_any_element(),
+                            );
+                        }
+                        md_els.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .my(px(4.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(theme.border_hairline)
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .bg(theme.bg_subtle)
+                                        .border_b_1()
+                                        .border_color(theme.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .children(hdr_els),
+                                )
+                                .children(row_els)
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            sections.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(md_els)
+                    .into_any_element(),
+            );
+        }
+
+        // 3. Tool Calls (Selectable JSON args + Copy button)
+        if !ai.tool_calls.is_empty() {
+            let mut tc_els: Vec<gpui::AnyElement> = Vec::with_capacity(ai.tool_calls.len());
+            for (i, (name, args)) in ai.tool_calls.iter().enumerate() {
+                let pretty_args = format_json_pretty(args).unwrap_or_else(|_| args.clone());
+                let tc_copy = pretty_args.clone();
+                let blk_idx = push_block(pretty_args.clone());
+                let sel_el = self.render_selectable_ai_text(
+                    blk_idx,
+                    pretty_args,
+                    &[],
+                    &[],
+                    11.5,
+                    1.55,
+                    theme.text_secondary,
+                    FontWeight::NORMAL,
+                    true,
+                    theme,
+                    cx,
+                );
+                tc_els.push(
                     div()
+                        .id(SharedString::from(format!("ai-tool-call-{i}")))
                         .w_full()
+                        .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(theme.bg_subtle)
                         .border_1()
                         .border_color(theme.border_hairline)
-                        .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .id("btn-toggle-ai-thinking")
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .hover(|s| s.bg(theme.bg_hover))
-                                .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -16701,97 +17813,10 @@ impl WePostApp {
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(icon_svg(
-                                            if collapsed {
-                                                "icons/chevron-right.svg"
-                                            } else {
-                                                "icons/chevron-down.svg"
-                                            },
+                                            "icons/terminal.svg",
                                             px(12.0),
-                                            theme.text_muted,
+                                            theme.status_warn,
                                         ))
-                                        .when(is_thinking_live, |d2| {
-                                            d2.child(render_pulse_dot(
-                                                "ai-think-dot",
-                                                gpui::rgb(0x8b5cf6).into(),
-                                                5.5,
-                                            ))
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_secondary)
-                                                .child(header_title),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_muted)
-                                        .child(meta_suffix),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.ai_thinking_collapsed = !this.ai_thinking_collapsed;
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .when(!collapsed, |d2| {
-                            d2.child(
-                                div()
-                                    .mx(px(12.0))
-                                    .mb(px(10.0))
-                                    .pl(px(10.0))
-                                    .border_l_2()
-                                    .border_color(think_accent)
-                                    .text_size(px(12.0))
-                                    .line_height(px(20.0))
-                                    .text_color(theme.text_muted)
-                                    .child(ai.reasoning_text.clone()),
-                            )
-                        }),
-                )
-            })
-            // 2. Main Answer (Live Markdown Rendering)
-            .when(has_content, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .child(render_markdown(&ai.content_text, theme)),
-                )
-            })
-            // 3. Tool Calls (if any)
-            .when(!ai.tool_calls.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .children(ai.tool_calls.iter().enumerate().map(|(i, (name, args))| {
-                            let pretty_args = format_json_pretty(args).unwrap_or_else(|_| args.clone());
-                            div()
-                                .id(SharedString::from(format!("ai-tool-call-{i}")))
-                                .w_full()
-                                .p(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border_hairline)
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(icon_svg("icons/terminal.svg", px(12.0), theme.status_warn))
                                         .child(
                                             div()
                                                 .font_family(FONT_MONO)
@@ -16803,38 +17828,107 @@ impl WePostApp {
                                 )
                                 .child(
                                     div()
-                                        .p(px(8.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.bg_window)
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_secondary)
-                                        .child(pretty_args),
-                                )
-                        })),
-                )
-            })
-            // 4. Live streaming pulse footer
-            .when(ai.is_streaming, |d| {
-                d.child(
-                    div()
-                        .pt(px(4.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(render_loading_dots("ai-gen-dots", theme.accent, 4.0))
+                                        .id(SharedString::from(format!("btn-ai-copy-tc-{i}")))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .child(tr(lang, "复制", "Copy"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    tc_copy.clone(),
+                                                ));
+                                                this.show_toast("已复制工具调用参数", cx);
+                                            }),
+                                        ),
+                                ),
+                        )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child(if !has_content && !has_reasoning {
-                                    tr(lang, "等待模型输出首个 Token...", "Waiting for first token...")
-                                } else {
-                                    tr(lang, "模型正在流式输出...", "Streaming tokens...")
-                                }),
-                        ),
-                )
-            })
+                                .p(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(theme.bg_window)
+                                .child(sel_el),
+                        )
+                        .into_any_element(),
+                );
+            }
+            sections.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(tc_els)
+                    .into_any_element(),
+            );
+        }
+
+        // Persist rendered block texts for Cmd+C / Cmd+A / right-click copy
+        *self.ai_blocks_cache.borrow_mut() = blocks_buf;
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("resp-ai-rendered-scroll")
+                    .track_scroll(&self.ai_resp_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(16.0))
+                    .pr(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.touch_scrollbar("ai-resp", cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_field = ActiveField::None;
+                            this.clear_ai_selection();
+                            cx.notify();
+                        }),
+                    )
+                    .children(sections)
+                    .when(ai.is_streaming, |d| {
+                        d.child(
+                            div()
+                                .pt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(render_loading_dots("ai-gen-dots", theme.accent, 4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(if !has_content && !has_reasoning {
+                                            tr(
+                                                lang,
+                                                "等待模型输出首个 Token...",
+                                                "Waiting for first token...",
+                                            )
+                                        } else {
+                                            tr(lang, "模型正在流式输出...", "Streaming tokens...")
+                                        }),
+                                ),
+                        )
+                    }),
+            )
+            .child(self.render_v_scrollbar("ai-resp", &self.ai_resp_scroll, theme, cx))
             .into_any_element()
     }
 
@@ -30948,6 +32042,9 @@ impl Render for WePostApp {
                     if this.resp_selecting {
                         this.resp_selecting = false;
                     }
+                    if this.ai_selecting {
+                        this.ai_selecting = false;
+                    }
                     if this.body_selecting {
                         this.body_selecting = false;
                     }
@@ -30983,6 +32080,10 @@ impl Render for WePostApp {
                     }
                     if this.resp_ctx_menu.is_some() {
                         this.resp_ctx_menu = None;
+                        changed = true;
+                    }
+                    if this.ai_ctx_menu.is_some() {
+                        this.ai_ctx_menu = None;
                         changed = true;
                     }
                     if this.sidebar_blank_ctx_menu.is_some() {
@@ -31316,6 +32417,7 @@ impl Render for WePostApp {
                 self.ctx_menu.is_some()
                     || self.tab_ctx_menu.is_some()
                     || self.resp_ctx_menu.is_some()
+                    || self.ai_ctx_menu.is_some()
                     || self.sidebar_blank_ctx_menu.is_some(),
                 |d| {
                     d.child(
@@ -31331,6 +32433,7 @@ impl Render for WePostApp {
                                     this.ctx_menu = None;
                                     this.tab_ctx_menu = None;
                                     this.resp_ctx_menu = None;
+                                    this.ai_ctx_menu = None;
                                     this.sidebar_blank_ctx_menu = None;
                                     cx.notify();
                                 }),
@@ -31342,6 +32445,7 @@ impl Render for WePostApp {
                                     this.ctx_menu = None;
                                     this.tab_ctx_menu = None;
                                     this.resp_ctx_menu = None;
+                                    this.ai_ctx_menu = None;
                                     this.sidebar_blank_ctx_menu = None;
                                     cx.notify();
                                 }),
@@ -31357,6 +32461,9 @@ impl Render for WePostApp {
             })
             .when(self.resp_ctx_menu.is_some(), |d| {
                 d.child(self.render_resp_context_menu(&theme, window, cx))
+            })
+            .when(self.ai_ctx_menu.is_some(), |d| {
+                d.child(self.render_ai_context_menu(&theme, window, cx))
             })
             .when(self.sidebar_blank_ctx_menu.is_some(), |d| {
                 d.child(self.render_sidebar_blank_menu(&theme, window, cx))

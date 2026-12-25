@@ -716,6 +716,9 @@ pub struct AiSseEventItem {
 #[derive(Debug, Clone, Default)]
 pub struct AiStreamMetrics {
     pub provider: String,
+    /// Model requested by the user in the JSON request body (if any).
+    pub requested_model: Option<String>,
+    /// Actual model reported by the upstream API response (if any).
     pub model: Option<String>,
     pub is_streaming: bool,
     /// Time from request send to first non-empty content or reasoning token (ms).

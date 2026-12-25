@@ -25,7 +25,7 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
-          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "3.0.5" }
+          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "3.0.6" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $nsi = @"
           !include "MUI2.nsh"
@@ -94,7 +94,7 @@ jobs:
       - name: Package Linux .deb installer
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.0.5"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.0.6"; fi
           PKG="dist/wepost_${VERSION}_amd64"
           mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/128x128/apps"
           cp target/release/WePost "$PKG/usr/bin/wepost"

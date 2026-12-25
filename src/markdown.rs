@@ -1,5 +1,9 @@
 use crate::theme::{AppTheme, FONT_MONO};
-use gpui::{div, prelude::*, px, AnyElement, FontWeight, Hsla};
+use gpui::{
+    div, prelude::*, px, AnyElement, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString,
+    StrikethroughStyle, StyledText, UnderlineStyle,
+};
+use std::ops::Range;
 
 #[derive(Debug, PartialEq, Eq)]
 enum InlineSpan {
@@ -9,24 +13,6 @@ enum InlineSpan {
     Strike(String),
     Code(String),
     Link { label: String, url: String },
-}
-
-/// Insert zero-width break opportunities after `/`, `.`, `,`, `(`, `:` in long unbroken prose tokens
-/// (like Java package names, method signatures, and file paths) so GPUI wraps them cleanly
-/// without clipping at the right edge of the docs pane.
-/// NOTE: Never use this on fenced code blocks or raw source mode lines so copied text stays clean.
-fn soft_break_long_code(s: &str) -> String {
-    if s.chars().count() <= 24 {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        out.push(ch);
-        if matches!(ch, '/' | '.' | ',' | '(' | ':' | '?' | '&' | '=') {
-            out.push('\u{200B}');
-        }
-    }
-    out
 }
 
 fn find_closing_single_star(s: &str) -> Option<usize> {
@@ -155,6 +141,262 @@ fn parse_inline(line: &str) -> Vec<InlineSpan> {
     spans
 }
 
+/// Clamp any byte offset safely down to a UTF-8 character boundary within `0..=text.len()`.
+pub fn clamp_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Compute double-click word selection bounds (in UTF-8 byte indices) around `byte_idx`.
+pub fn word_byte_bounds_at(text: &str, byte_idx: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let pos = clamp_char_boundary(text, byte_idx);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return 0..0;
+    }
+    let mut ci = chars
+        .iter()
+        .position(|(b, _)| *b >= pos)
+        .unwrap_or(chars.len() - 1);
+    if ci > 0 && chars[ci].0 > pos {
+        ci -= 1;
+    }
+    let cls = |c: char| -> u8 {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            1
+        } else if c.is_whitespace() {
+            2
+        } else if c as u32 >= 0x4E00 && c as u32 <= 0x9FFF {
+            3
+        } else {
+            4
+        }
+    };
+    let target = cls(chars[ci].1);
+    let mut start_ci = ci;
+    while start_ci > 0 && cls(chars[start_ci - 1].1) == target {
+        start_ci -= 1;
+    }
+    let mut end_ci = ci + 1;
+    while end_ci < chars.len() && cls(chars[end_ci].1) == target {
+        end_ci += 1;
+    }
+    let start_b = chars[start_ci].0;
+    let end_b = if end_ci < chars.len() {
+        chars[end_ci].0
+    } else {
+        text.len()
+    };
+    start_b..end_b
+}
+
+/// Build continuous plain text + sorted non-overlapping `HighlightStyle` runs + monospace overrides
+/// for inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `[label](url)`).
+/// Using native `StyledText` guarantees natural inline line-wrapping with zero orphan punctuation!
+pub fn build_inline_styled_parts(
+    line: &str,
+    theme: &AppTheme,
+) -> (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<(Range<usize>, SharedString)>,
+) {
+    let spans = parse_inline(line);
+    let mut text = String::with_capacity(line.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
+
+    let mut code_bg = theme.bg_subtle;
+    code_bg.a = if theme.is_dark { 0.9 } else { 0.85 };
+
+    for span in spans {
+        let start = text.len();
+        match span {
+            InlineSpan::Text(t) => {
+                text.push_str(&t);
+            }
+            InlineSpan::Bold(t) => {
+                text.push_str(&t);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.text_primary),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Italic(t) => {
+                text.push_str(&t);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Strike(t) => {
+                text.push_str(&t);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.text_muted),
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.0),
+                                color: Some(theme.text_muted),
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Code(c) => {
+                text.push_str(&c);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.accent),
+                            background_color: Some(code_bg),
+                            font_weight: Some(FontWeight::MEDIUM),
+                            ..Default::default()
+                        },
+                    ));
+                    font_overrides.push((start..end, SharedString::from(FONT_MONO)));
+                }
+            }
+            InlineSpan::Link { label, url: _ } => {
+                text.push_str(&label);
+                let end = text.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.accent),
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(theme.accent),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    (text, highlights, font_overrides)
+}
+
+/// Overlay a character-accurate selection highlight onto existing sorted, non-overlapping highlights,
+/// producing strictly sorted, non-overlapping UTF-8-safe ranges suitable for `StyledText::with_highlights`.
+pub fn merge_selection_highlight(
+    text: &str,
+    base: &[(Range<usize>, HighlightStyle)],
+    sel: Option<Range<usize>>,
+    sel_bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some(raw_sel) = sel else {
+        return base.to_vec();
+    };
+    let s = clamp_char_boundary(text, raw_sel.start.min(raw_sel.end));
+    let e = clamp_char_boundary(text, raw_sel.start.max(raw_sel.end));
+    if s >= e {
+        return base.to_vec();
+    }
+
+    let mut cuts: Vec<usize> = Vec::with_capacity(base.len() * 2 + 4);
+    cuts.push(0);
+    cuts.push(text.len());
+    cuts.push(s);
+    cuts.push(e);
+    for (r, _) in base {
+        let rs = clamp_char_boundary(text, r.start);
+        let re = clamp_char_boundary(text, r.end);
+        if rs < re {
+            cuts.push(rs);
+            cuts.push(re);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if a >= b {
+            continue;
+        }
+        let in_sel = a >= s && b <= e;
+        let base_style = base
+            .iter()
+            .find(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, st)| *st);
+        match (base_style, in_sel) {
+            (Some(mut st), true) => {
+                st.background_color = Some(sel_bg);
+                merged.push((a..b, st));
+            }
+            (None, true) => {
+                merged.push((
+                    a..b,
+                    HighlightStyle {
+                        background_color: Some(sel_bg),
+                        ..Default::default()
+                    },
+                ));
+            }
+            (Some(st), false) => {
+                merged.push((a..b, st));
+            }
+            (None, false) => {}
+        }
+    }
+    merged
+}
+
+/// Build a native `StyledText` element with optional selection highlight overlay.
+pub fn build_styled_text(
+    text: &str,
+    base_highlights: &[(Range<usize>, HighlightStyle)],
+    font_overrides: &[(Range<usize>, SharedString)],
+    sel: Option<Range<usize>>,
+    sel_bg: Hsla,
+) -> StyledText {
+    if text.is_empty() {
+        return StyledText::new(SharedString::from(" "));
+    }
+    let merged = merge_selection_highlight(text, base_highlights, sel, sel_bg);
+    let mut st = StyledText::new(SharedString::from(text.to_string()));
+    if !merged.is_empty() {
+        st = st.with_highlights(merged);
+    }
+    if !font_overrides.is_empty() {
+        st = st.with_font_family_overrides(font_overrides.iter().cloned());
+    }
+    st
+}
+
 fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement {
     render_inline_row_with_style(
         line,
@@ -172,74 +414,147 @@ fn render_inline_row_with_style(
     base_color: Hsla,
     base_weight: FontWeight,
 ) -> AnyElement {
-    let spans = parse_inline(line);
-    if spans.len() == 1
-        && let InlineSpan::Text(ref t) = spans[0]
-    {
-        return div()
-            .w_full()
-            .min_w_0()
-            .text_size(px(font_size))
-            .line_height(px(font_size * 1.65))
-            .font_weight(base_weight)
-            .text_color(base_color)
-            .child(soft_break_long_code(t))
-            .into_any_element();
-    }
+    let (plain, highlights, font_overrides) = build_inline_styled_parts(line, theme);
+    let st = build_styled_text(
+        &plain,
+        &highlights,
+        &font_overrides,
+        None,
+        gpui::transparent_black(),
+    );
 
     div()
         .w_full()
         .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(3.0))
-        .gap_y(px(2.0))
         .text_size(px(font_size))
-        .line_height(px(font_size * 1.65))
+        .line_height(px(font_size * 1.68))
         .font_weight(base_weight)
-        .children(spans.into_iter().map(|span| match span {
-            InlineSpan::Text(t) => div()
-                .min_w_0()
-                .text_color(base_color)
-                .child(soft_break_long_code(&t)),
-            InlineSpan::Bold(t) => div()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(soft_break_long_code(&t)),
-            InlineSpan::Italic(t) => div()
-                .min_w_0()
-                .italic()
-                .text_color(base_color)
-                .child(soft_break_long_code(&t)),
-            InlineSpan::Strike(t) => div()
-                .min_w_0()
-                .line_through()
-                .text_color(theme.text_muted)
-                .child(soft_break_long_code(&t)),
-            InlineSpan::Code(c) => div()
-                .min_w_0()
-                .max_w_full()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.5))
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border_hairline)
-                .font_family(FONT_MONO)
-                .font_weight(FontWeight::NORMAL)
-                .text_size(px((font_size - 1.2).max(10.0)))
-                .line_height(px(((font_size - 1.0).max(10.0)) * 1.55))
-                .text_color(theme.text_primary)
-                .child(soft_break_long_code(&c)),
-            InlineSpan::Link { label, url: _ } => div()
-                .min_w_0()
-                .underline()
-                .text_color(theme.accent)
-                .child(soft_break_long_code(&label)),
-        }))
+        .text_color(base_color)
+        .child(st)
         .into_any_element()
+}
+
+/// Structured Markdown block representation for rich selectable rendering (AI Stream View & Docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    Blockquote(String),
+    Bullet { indent: usize, text: String },
+    Ordered { indent: usize, num: String, text: String },
+    Task { indent: usize, checked: bool, text: String },
+    CodeBlock { lang: String, code: String },
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    Rule,
+}
+
+fn leading_indent_level(raw: &str) -> usize {
+    let mut spaces = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            ' ' => spaces += 1,
+            '\t' => spaces += 2,
+            _ => break,
+        }
+    }
+    (spaces / 2).min(4)
+}
+
+/// Parse Markdown source into clean structured blocks (handles headings, fenced code,
+/// tables, nested lists, tasks, blockquotes, horizontal rules, and continuous paragraphs).
+pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
+    let mut blocks = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let indent = leading_indent_level(raw);
+
+        if trimmed.starts_with("```") {
+            let lang = trimmed.trim_start_matches('`').trim().to_string();
+            let (code, next_i) = collect_fenced_code(&lines, i + 1);
+            i = next_i;
+            blocks.push(MarkdownBlock::CodeBlock { lang, code });
+            continue;
+        }
+
+        if trimmed.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
+            let headers = split_table_cells(trimmed);
+            let col_count = headers.len().max(1);
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() && lines[i].trim().contains('|') {
+                rows.push(normalize_table_row(lines[i], col_count));
+                i += 1;
+            }
+            blocks.push(MarkdownBlock::Table { headers, rows });
+            continue;
+        }
+
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            blocks.push(MarkdownBlock::Rule);
+            i += 1;
+            continue;
+        }
+
+        if let Some((level, rest)) = parse_heading(trimmed) {
+            blocks.push(MarkdownBlock::Heading {
+                level,
+                text: rest.to_string(),
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            blocks.push(MarkdownBlock::Blockquote(rest.trim().to_string()));
+            i += 1;
+            continue;
+        }
+
+        if let Some((checked, rest)) = parse_task_item(trimmed) {
+            blocks.push(MarkdownBlock::Task {
+                indent,
+                checked,
+                text: rest.to_string(),
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some((num, rest)) = parse_ordered_list_item(trimmed) {
+            blocks.push(MarkdownBlock::Ordered {
+                indent,
+                num: num.to_string(),
+                text: rest.to_string(),
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            blocks.push(MarkdownBlock::Bullet {
+                indent,
+                text: rest.to_string(),
+            });
+            i += 1;
+            continue;
+        }
+
+        blocks.push(MarkdownBlock::Paragraph(trimmed.to_string()));
+        i += 1;
+    }
+
+    blocks
 }
 
 /// Parse Markdown ATX heading H1..H6 (`# `..`###### `).
@@ -996,5 +1311,35 @@ mod tests {
         assert_eq!(next_i, 3);
         assert_eq!(code, lines[1]);
         assert!(!code.contains('\u{200B}'));
+    }
+
+    #[test]
+    fn styled_inline_preserves_chinese_punctuation_continuity_and_selection_merge() {
+        let theme = crate::theme::theme_for(false, "antigravity");
+        let line = "**基于作用域自动释放**：当所有者变量离开其作用域时，释放 `Box<T>` 内存。";
+        let (plain, hl, fonts) = build_inline_styled_parts(line, &theme);
+        assert_eq!(
+            plain,
+            "基于作用域自动释放：当所有者变量离开其作用域时，释放 Box<T> 内存。"
+        );
+        assert_eq!(hl.len(), 2); // bold + inline code
+        assert_eq!(fonts.len(), 1); // inline code mono override
+        assert_eq!(&plain[hl[0].0.clone()], "基于作用域自动释放");
+        assert_eq!(&plain[hl[1].0.clone()], "Box<T>");
+
+        // Overlay a selection spanning across bold + colon + normal text + partial code
+        let sel_start = "基于".len();
+        let sel_end = plain.find("Box<T>").unwrap() + 3;
+        let sel_bg: Hsla = gpui::rgba(0x3b82f644).into();
+        let merged = merge_selection_highlight(&plain, &hl, Some(sel_start..sel_end), sel_bg);
+        let mut prev_end = 0usize;
+        for (r, _) in &merged {
+            assert!(r.start >= prev_end, "ranges must be sorted and non-overlapping");
+            assert!(r.start < r.end);
+            assert!(plain.is_char_boundary(r.start));
+            assert!(plain.is_char_boundary(r.end));
+            prev_end = r.end;
+        }
+        assert!(merged.iter().any(|(_, st)| st.background_color == Some(sel_bg)));
     }
 }

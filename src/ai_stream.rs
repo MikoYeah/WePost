@@ -25,13 +25,19 @@ pub struct AiStreamAccumulator {
 }
 
 impl AiStreamAccumulator {
+    #[allow(dead_code)]
     pub fn new(ttfb_ms: u64) -> Self {
+        Self::with_requested_model(ttfb_ms, None)
+    }
+
+    pub fn with_requested_model(ttfb_ms: u64, requested_model: Option<String>) -> Self {
         Self {
             raw_buf: Vec::new(),
             cur_event: None,
             cur_data: Vec::new(),
             metrics: AiStreamMetrics {
                 provider: "SSE".to_string(),
+                requested_model,
                 is_streaming: true,
                 ttfb_ms,
                 ..Default::default()
@@ -659,12 +665,27 @@ fn safe_prefix_len(s: &str, keep_tail: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// Extract `"model"` string from a JSON request body (if present).
+pub fn extract_requested_model(req_body: Option<&str>) -> Option<String> {
+    let raw = req_body?.trim();
+    if !raw.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Detect and parse non-streaming AI JSON responses (OpenAI / Anthropic / Gemini / Ollama)
 /// so even `stream: false` LLM calls get Token Usage, Thinking & Markdown preview!
 pub fn parse_non_streaming_ai_json(
     body: &str,
     ttfb_ms: u64,
     duration_ms: u64,
+    requested_model: Option<String>,
 ) -> Option<AiStreamMetrics> {
     let trimmed = body.trim();
     if !trimmed.starts_with('{') || trimmed.len() > 4 * 1024 * 1024 {
@@ -672,7 +693,7 @@ pub fn parse_non_streaming_ai_json(
     }
     let val: Value = serde_json::from_str(trimmed).ok()?;
 
-    let mut acc = AiStreamAccumulator::new(ttfb_ms);
+    let mut acc = AiStreamAccumulator::with_requested_model(ttfb_ms, requested_model);
     acc.metrics.is_streaming = false;
 
     // OpenAI Chat Completions non-streaming
@@ -919,10 +940,32 @@ mod tests {
     #[test]
     fn non_streaming_openai_json_extracts_metrics() {
         let raw = r#"{"id":"chatcmpl-1","model":"gpt-4.1","choices":[{"index":0,"message":{"role":"assistant","content":"Hi there!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":4,"total_tokens":22}}"#;
-        let m = parse_non_streaming_ai_json(raw, 210, 620).expect("should parse non-streaming");
+        let m = parse_non_streaming_ai_json(raw, 210, 620, Some("gpt-4.1".into()))
+            .expect("should parse non-streaming");
         assert_eq!(m.provider, "OpenAI");
         assert_eq!(m.model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(m.requested_model.as_deref(), Some("gpt-4.1"));
         assert_eq!(m.content_text, "Hi there!");
         assert_eq!(m.total_tokens, Some(22));
+    }
+
+    #[test]
+    fn gateway_model_routing_mismatch_is_preserved() {
+        let req = r#"{"model":"claude-opus-5","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req_model = extract_requested_model(Some(req));
+        assert_eq!(req_model.as_deref(), Some("claude-opus-5"));
+        let mut acc = AiStreamAccumulator::with_requested_model(100, req_model);
+        acc.feed_bytes(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"gemini-4-neon\",\"usage\":{\"input_tokens\":10}}}\n\n",
+            120,
+        );
+        acc.feed_bytes(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            250,
+        );
+        acc.finish(260);
+        let snap = acc.snapshot(260).unwrap();
+        assert_eq!(snap.requested_model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(snap.model.as_deref(), Some("gemini-4-neon"));
     }
 }
