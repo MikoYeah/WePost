@@ -1,6 +1,6 @@
 [package]
 name = "wepost"
-version = "3.0.7"
+version = "3.0.8"
 edition = "2024"
 authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
 license = "MIT"

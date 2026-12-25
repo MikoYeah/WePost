@@ -1519,9 +1519,12 @@ impl WePostApp {
 
         if !is_single_line {
             let pos = self.cursor_pos.min(len);
-            let sel = self
-                .body_selection_range()
-                .map(|(s, e)| (s.min(len), e.min(len)));
+            let sel = if focused {
+                self.body_selection_range()
+                    .map(|(s, e)| (s.min(len), e.min(len)))
+            } else {
+                None
+            };
             let mut offset = 0usize;
             let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
             return div()
@@ -8349,20 +8352,23 @@ impl WePostApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.ctx_menu = None;
-                                    if is_req {
-                                        this.select_request(node_id.clone(), cx);
-                                    } else {
-                                        this.active_folder_id = Some(node_id.clone());
-                                        this.active_field = ActiveField::None;
-                                        cx.notify();
-                                    }
-                                }),
-                            );
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ctx_menu = None;
+                                        if is_renaming_here {
+                                            return;
+                                        }
+                                        if is_req {
+                                            this.select_request(node_id.clone(), cx);
+                                        } else {
+                                            this.active_folder_id = Some(node_id.clone());
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }
+                                    }),
+                                );
 
                         if is_req {
                             let raw_m = node.method_str();
@@ -8566,25 +8572,106 @@ impl WePostApp {
                                     theme.text_muted,
                                 ))
                             })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.0))
-                                    .font_weight(if is_collection || is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_collection || is_active {
-                                        theme.text_primary
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .child(node.name),
-                            )
+                            .when(is_renaming_here, |r| {
+                                r.child(
+                                    div()
+                                        .id("sb-dir-inline-rename-input")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_input)
+                                        .border_1()
+                                        .border_color(theme.border_focus)
+                                        .flex()
+                                        .items_center()
+                                        .overflow_x_scroll()
+                                        .cursor_text()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .whitespace_nowrap()
+                                        .child(self.render_with_caret_el(&node.name, true, cx))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                window.focus(&this.focus_handle, cx);
+                                                this.set_active_field(ActiveField::ReqName);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("sb-dir-inline-rename-ok")
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .flex_shrink_0()
+                                        .hover(|s| s.bg(theme.bg_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(tip_fn(
+                                            "确认重命名",
+                                            Some(ENTER_KEY.into()),
+                                            theme.is_dark,
+                                        ))
+                                        .child(icon_svg("icons/check.svg", px(13.5), theme.status_ok))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.commit_inline_rename(cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("sb-dir-inline-rename-cancel")
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .flex_shrink_0()
+                                        .hover(|s| s.bg(theme.bg_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(tip_fn("取消", Some("Esc".into()), theme.is_dark))
+                                        .child(icon_svg("icons/x.svg", px(13.0), theme.text_secondary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.cancel_inline_rename(cx);
+                                            }),
+                                        ),
+                                )
+                            })
+                            .when(!is_renaming_here, |r| {
+                                r.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.0))
+                                        .font_weight(if is_collection || is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_collection || is_active {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(node.name),
+                                )
+                            })
                         }
                     }))
                     )
@@ -12616,7 +12703,11 @@ impl WePostApp {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(true);
                         let grpc_m_focused = self.active_field == ActiveField::GrpcMethod;
-                        let body_sel = self.body_selection_range();
+                        let body_sel = if body_focused {
+                            self.body_selection_range()
+                        } else {
+                            None
+                        };
                         let probe_arc = Arc::clone(&self.body_code_left_x);
                         div()
                             .flex_1()
@@ -20678,6 +20769,7 @@ impl WePostApp {
                                 d.child(
                                     div()
                                         .p(px(6.0))
+                                        .rounded_b(px(theme.radius_md - 1.0))
                                         .border_t_1()
                                         .border_color(theme.border_hairline)
                                         .bg(theme.bg_subtle)
@@ -26578,11 +26670,11 @@ impl WePostApp {
         };
         let pct = (ratio * 100.0).round() as u32;
 
-        let card_w = if has_update { 484.0_f32 } else { 396.0_f32 };
+        let card_w = if has_update { 520.0_f32 } else { 448.0_f32 };
         let mut ok_bg = theme.status_ok;
-        ok_bg.a = if theme.is_dark { 0.20 } else { 0.13 };
+        ok_bg.a = if theme.is_dark { 0.18 } else { 0.12 };
         let mut err_bg = theme.status_err;
-        err_bg.a = if theme.is_dark { 0.18 } else { 0.10 };
+        err_bg.a = if theme.is_dark { 0.16 } else { 0.09 };
 
         div()
             .id("update-modal-backdrop")
@@ -26618,12 +26710,12 @@ impl WePostApp {
                     .flex_col()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Cohesive Native Hero Header (no harsh horizontal divider!)
+                    // Refined Architectural Header
                     .child(
                         div()
-                            .px(px(18.0))
+                            .px(px(20.0))
                             .pt(px(18.0))
-                            .pb(px(12.0))
+                            .pb(px(14.0))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -26632,16 +26724,17 @@ impl WePostApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(12.0))
+                                    .gap(px(11.0))
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .w(px(38.0))
-                                            .h(px(38.0))
+                                            .w(px(36.0))
+                                            .h(px(36.0))
                                             .rounded(px(10.0))
                                             .flex_shrink_0()
-                                            .bg(theme.accent)
-                                            .shadow(shadow_accent(theme))
+                                            .bg(theme.bg_subtle)
+                                            .border_1()
+                                            .border_color(theme.border_hairline)
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -26649,17 +26742,17 @@ impl WePostApp {
                                                 if has_update {
                                                     "icons/download.svg"
                                                 } else {
-                                                    "icons/sparkles.svg"
+                                                    "icons/layers.svg"
                                                 },
-                                                px(18.0),
-                                                theme.accent_fg,
+                                                px(17.0),
+                                                theme.accent,
                                             )),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(px(2.5))
                                             .min_w_0()
                                             .child(
                                                 div()
@@ -26669,7 +26762,7 @@ impl WePostApp {
                                                     .child(
                                                         div()
                                                             .text_size(px(14.5))
-                                                            .font_weight(FontWeight::BOLD)
+                                                            .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(theme.text_primary)
                                                             .child(if has_update {
                                                                 tr(
@@ -26685,22 +26778,32 @@ impl WePostApp {
                                                                 )
                                                             }),
                                                     )
-                                                    .when_some(
-                                                        self.update_available.as_ref(),
-                                                        |d, info| {
-                                                            d.child(
-                                                                div()
-                                                                    .px(px(6.0))
-                                                                    .py(px(1.0))
-                                                                    .rounded(px(4.5))
-                                                                    .bg(theme.accent_soft)
-                                                                    .font_family(FONT_MONO)
-                                                                    .text_size(px(10.0))
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(theme.accent)
-                                                                    .child(info.tag.clone()),
-                                                            )
-                                                        },
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.5))
+                                                            .py(px(1.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(if has_update {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                theme.bg_subtle
+                                                            })
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if has_update {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_muted
+                                                            })
+                                                            .child(
+                                                                self.update_available
+                                                                    .as_ref()
+                                                                    .map(|i| i.tag.clone())
+                                                                    .unwrap_or_else(|| {
+                                                                        current_ver.clone()
+                                                                    }),
+                                                            ),
                                                     ),
                                             )
                                             .child(
@@ -26710,10 +26813,12 @@ impl WePostApp {
                                                     .text_color(theme.text_muted)
                                                     .child(match &self.update_available {
                                                         Some(info) => format!(
-                                                            "{current_ver} → {}  {}",
+                                                            "{current_ver} → {}  ·  {}",
                                                             info.tag, info.published_at
                                                         ),
-                                                        None => format!("WePost {current_ver}"),
+                                                        None => format!(
+                                                            "WePost Desktop · {current_ver}"
+                                                        ),
                                                     }),
                                             ),
                                     ),
@@ -26722,16 +26827,16 @@ impl WePostApp {
                                 d.child(
                                     div()
                                         .id("btn-close-update-modal")
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .rounded(px(6.0))
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.5))
                                         .flex_shrink_0()
                                         .hover(|s| s.bg(theme.bg_hover))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                        .child(icon_svg("icons/x.svg", px(13.5), theme.text_muted))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -26743,12 +26848,12 @@ impl WePostApp {
                                 )
                             }),
                     )
-                    // Compact Solid Content Area
+                    // Clean Content Area
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
-                            .px(px(18.0))
+                            .px(px(20.0))
                             .pb(px(16.0))
                             .flex()
                             .flex_col()
@@ -26759,17 +26864,38 @@ impl WePostApp {
                                 } else {
                                     info.body.clone()
                                 };
+                                let rel_title = if info.name.trim().is_empty() {
+                                    info.tag.clone()
+                                } else {
+                                    info.name.clone()
+                                };
                                 d.child(
                                     div()
-                                        .id("update-notes-scroll")
-                                        .max_h(px(230.0))
-                                        .p(px(12.0))
-                                        .rounded(px(9.0))
-                                        .bg(theme.bg_subtle)
-                                        .border_1()
-                                        .border_color(theme.border_hairline)
-                                        .overflow_y_scroll()
-                                        .child(render_markdown(&notes, theme)),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_secondary)
+                                                .child(format!(
+                                                    "{} · {rel_title}",
+                                                    tr(lang, "版本说明", "Release Notes")
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("update-notes-scroll")
+                                                .max_h(px(230.0))
+                                                .p(px(12.0))
+                                                .rounded(px(10.0))
+                                                .bg(theme.bg_subtle)
+                                                .border_1()
+                                                .border_color(theme.border_hairline)
+                                                .overflow_y_scroll()
+                                                .child(render_markdown(&notes, theme)),
+                                        ),
                                 )
                             })
                             .when(is_busy, |d| {
@@ -26791,14 +26917,14 @@ impl WePostApp {
                                     .unwrap_or_else(|| "WePost 更新包".to_string());
                                 d.child(
                                     div()
-                                        .p(px(11.0))
-                                        .rounded(px(9.0))
+                                        .p(px(12.0))
+                                        .rounded(px(10.0))
                                         .bg(theme.bg_subtle)
                                         .border_1()
                                         .border_color(theme.border_hairline)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(7.0))
+                                        .gap(px(8.0))
                                         .child(
                                             div()
                                                 .flex()
@@ -26809,7 +26935,7 @@ impl WePostApp {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(12.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.text_primary)
                                                         .child(if self.update_installing {
@@ -26848,9 +26974,9 @@ impl WePostApp {
                             .when(!is_busy && !has_update, |d| {
                                 d.child(
                                     div()
-                                        .px(px(12.0))
-                                        .py(px(11.0))
-                                        .rounded(px(9.0))
+                                        .px(px(14.0))
+                                        .py(px(12.0))
+                                        .rounded(px(10.0))
                                         .bg(if is_error { err_bg } else { theme.bg_subtle })
                                         .border_1()
                                         .border_color(if is_error {
@@ -26860,7 +26986,7 @@ impl WePostApp {
                                         })
                                         .flex()
                                         .items_center()
-                                        .gap(px(10.0))
+                                        .gap(px(11.0))
                                         .when(is_checking, |d2| {
                                             d2.child(
                                                 div()
@@ -26964,35 +27090,34 @@ impl WePostApp {
                                 )
                             }),
                     )
-                    // Solid Recessed Native Footer Well
+                    // Inset Hairline + Seamless Unified Footer (0% square corner bleed!)
+                    .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border_hairline))
                     .child(
                         div()
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .bg(theme.bg_subtle)
-                            .border_t_1()
-                            .border_color(theme.border_hairline)
+                            .px(px(20.0))
+                            .py(px(13.0))
+                            .rounded_b(px(13.0))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
                                     .id("btn-upd-recheck")
-                                    .h(px(28.0))
-                                    .px(px(9.0))
-                                    .rounded(px(6.0))
+                                    .h(px(29.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.5))
                                     .when(!is_busy && !is_checking, |d| {
                                         d.hover(|s| s.bg(theme.bg_hover))
                                     })
                                     .opacity(if is_busy || is_checking { 0.45 } else { 1.0 })
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(5.5))
                                     .cursor_pointer()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_secondary)
-                                    .child(icon_svg("icons/refresh.svg", px(12.0), theme.text_muted))
+                                    .child(icon_svg("icons/refresh.svg", px(12.5), theme.text_muted))
                                     .child(tr(lang, "重新检查", "Recheck"))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -27016,13 +27141,12 @@ impl WePostApp {
                                         d.child(
                                             div()
                                                 .id("btn-upd-later")
-                                                .h(px(28.0))
-                                                .px(px(13.0))
+                                                .h(px(29.0))
+                                                .px(px(14.0))
                                                 .rounded(px(6.5))
-                                                .bg(theme.bg_elevated)
+                                                .bg(theme.bg_subtle)
                                                 .border_1()
                                                 .border_color(theme.border_subtle)
-                                                .shadow(shadow_sm(theme))
                                                 .hover(|s| s.bg(theme.bg_hover))
                                                 .flex()
                                                 .items_center()
@@ -27049,8 +27173,8 @@ impl WePostApp {
                                         d.child(
                                             div()
                                                 .id("btn-upd-install-now")
-                                                .h(px(28.0))
-                                                .px(px(14.0))
+                                                .h(px(29.0))
+                                                .px(px(15.0))
                                                 .rounded(px(6.5))
                                                 .bg(theme.accent)
                                                 .when(!is_busy, |x| {
@@ -27265,9 +27389,10 @@ impl WePostApp {
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.ctx_menu = None;
+                                        window.focus(&this.focus_handle, cx);
                                         this.select_request(id2.clone(), cx);
                                         this.start_inline_rename(id2.clone(), false, cx);
                                     }),
@@ -27440,9 +27565,10 @@ impl WePostApp {
                                 .child("重命名")
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.ctx_menu = None;
+                                        window.focus(&this.focus_handle, cx);
                                         this.start_inline_rename(id_ren_dir.clone(), false, cx);
                                     }),
                                 ),
@@ -28102,6 +28228,7 @@ impl WePostApp {
                         div()
                             .h(px(30.0))
                             .px(px(12.0))
+                            .rounded_b(px(11.0))
                             .flex_shrink_0()
                             .bg(theme.bg_subtle)
                             .border_t_1()
@@ -31973,9 +32100,10 @@ impl WePostApp {
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.tab_ctx_menu = None;
+                                    window.focus(&this.focus_handle, cx);
                                     this.select_request(tab_id.clone(), cx);
                                     this.start_inline_rename(tab_id.clone(), true, cx);
                                 }),
