@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 const MAX_STRING_PREVIEW_CHARS: usize = 180;
+const MAX_TREE_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct JsonTreeRow {
@@ -27,10 +28,14 @@ pub enum JsonNodeKind {
 }
 
 fn needs_bracket_key(key: &str) -> bool {
-    key.is_empty()
-        || key
-            .chars()
-            .any(|c| matches!(c, '.' | '[' | ']' | '"' | '\'' | '\\') || c.is_whitespace())
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return true;
+    }
+    !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn format_object_child_path(parent: &str, key: &str) -> String {
@@ -184,6 +189,9 @@ fn walk_value(
     out: &mut Vec<JsonTreeRow>,
     total: &mut usize,
 ) {
+    if depth > MAX_TREE_DEPTH {
+        return;
+    }
     if out.len() >= max_rows {
         if count_total {
             *total += count_visible_nodes(val, Some(&path), collapsed_paths);

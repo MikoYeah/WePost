@@ -339,15 +339,23 @@ pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
     nodes
 }
 
-/// Fetch a remote `?wsdl` URL and parse it into TreeNodes, enforcing HTTP 2xx and a 10 MB size guard.
+/// Fetch a remote `?wsdl` URL and parse it into TreeNodes, enforcing HTTP 2xx, TLS verification, and a 10 MB size guard.
 pub async fn fetch_and_parse_wsdl(wsdl_url: String) -> Result<Vec<TreeNode>, String> {
+    fetch_and_parse_wsdl_with_options(wsdl_url, true).await
+}
+
+pub async fn fetch_and_parse_wsdl_with_options(
+    wsdl_url: String,
+    verify_ssl: bool,
+) -> Result<Vec<TreeNode>, String> {
     const MAX_WSDL_BYTES: usize = 10 * 1024 * 1024;
     let url = wsdl_url.trim().to_string();
     if url.is_empty() {
         return Err("WSDL URL 不能为空".to_string());
     }
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(!verify_ssl)
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;

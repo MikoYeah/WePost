@@ -201,46 +201,53 @@ fn is_java_keyword(s: &str) -> bool {
             | "volatile"
             | "while"
             | "yield"
-    )
-}
-
-fn is_go_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "break"
-            | "case"
-            | "chan"
-            | "const"
-            | "continue"
-            | "default"
-            | "defer"
-            | "else"
-            | "fallthrough"
-            | "for"
-            | "func"
-            | "go"
-            | "goto"
-            | "if"
-            | "import"
-            | "interface"
-            | "map"
-            | "package"
-            | "range"
-            | "return"
-            | "select"
-            | "struct"
-            | "switch"
-            | "type"
-            | "var"
+            | "_"
     )
 }
 
 fn to_go_field(k: &str) -> String {
-    let mut name = to_pascal_ascii(k, "Field");
-    if is_go_keyword(&name) {
-        name.push_str("Field");
+    to_pascal_ascii(k, "Field")
+}
+
+fn format_go_json_tag(raw_key: &str) -> String {
+    let escaped = escape_quoted_key(raw_key);
+    if escaped.contains('`') {
+        format!("\"json:\\\"{escaped}\\\"\"")
+    } else {
+        format!("`json:\"{escaped}\"`")
     }
-    name
+}
+
+fn escape_block_comment(note: &str) -> String {
+    note.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace("*/", "* /")
+}
+
+fn escape_line_comment(note: &str) -> String {
+    note.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+fn lookup_field_note<'a>(
+    notes: &'a HashMap<String, String>,
+    path: &str,
+    flat_key: &str,
+) -> Option<&'a String> {
+    notes.get(path).or_else(|| notes.get(flat_key))
+}
+
+fn alloc_unique_field(base: String, used: &mut HashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut i = 2usize;
+    loop {
+        let cand = format!("{base}{i}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        i += 1;
+    }
 }
 
 fn is_ts_identifier(s: &str) -> bool {
@@ -374,14 +381,24 @@ fn count_nested_type_names(val: &Value, counts: &mut HashMap<String, usize>) {
                 count_nested_type_names(v, counts);
             }
             Value::Array(arr) => {
-                if let Some(rep) = representative_array_element(arr)
-                    && rep.is_object()
-                {
-                    let item_key = format!("{k}Item");
-                    let simple = to_pascal_ascii(&item_key, "ItemModel");
-                    *counts.entry(simple).or_insert(0) += 1;
-                    count_nested_type_names(&rep, counts);
+                // Recurse through arbitrarily nested arrays so multi-dimensional object arrays are counted
+                fn unwrap_array_obj(a: &[Value], key: &str, counts: &mut HashMap<String, usize>) {
+                    if let Some(rep) = representative_array_element(a) {
+                        match rep {
+                            Value::Object(_) => {
+                                let item_key = format!("{key}Item");
+                                let simple = to_pascal_ascii(&item_key, "ItemModel");
+                                *counts.entry(simple).or_insert(0) += 1;
+                                count_nested_type_names(&rep, counts);
+                            }
+                            Value::Array(inner) => {
+                                unwrap_array_obj(&inner, &format!("{key}Item"), counts);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                unwrap_array_obj(arr, k, counts);
             }
             _ => {}
         }
@@ -400,6 +417,10 @@ impl NameAlloc {
         count_nested_type_names(root_val, &mut counts);
         let mut used = HashSet::new();
         used.insert(root_name.to_string());
+        // Protect ubiquitous standard library type names across Java / TS / Go / Rust
+        for reserved in ["String", "Object", "List", "Map", "Set", "Array", "Record", "Result", "Option", "Vec", "Error"] {
+            used.insert(reserved.to_string());
+        }
         Self { counts, used }
     }
 
@@ -446,33 +467,39 @@ pub fn generate_model(
     let mut sections: Vec<String> = Vec::new();
     let base_name = to_pascal_ascii(root_name, "RootModel");
     let mut alloc = NameAlloc::new(&base_name, &root_obj);
-    emit_struct(&base_name, &root_obj, notes, lang, &mut alloc, &mut sections);
+    emit_struct(&base_name, "$", &root_obj, notes, lang, true, &mut alloc, &mut sections);
     Ok(sections.join("\n\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_struct(
     name: &str,
+    json_path: &str,
     val: &Value,
     notes: &HashMap<String, String>,
     lang: ModelLang,
+    is_root: bool,
     alloc: &mut NameAlloc,
     out: &mut Vec<String>,
 ) {
     let Some(map) = val.as_object() else {
         return;
     };
-    let mut nested: Vec<(String, Value)> = Vec::new();
+    let mut nested: Vec<(String, String, Value)> = Vec::new();
+    let mut used_fields: HashSet<String> = HashSet::new();
     let mut buf = String::new();
 
     match lang {
         ModelLang::Java => {
-            buf.push_str(&format!("@Data\npublic class {name} {{\n"));
+            let vis = if is_root { "public class" } else { "class" };
+            buf.push_str(&format!("@Data\n{vis} {name} {{\n"));
             for (k, v) in map {
-                if let Some(note) = notes.get(k) {
-                    buf.push_str(&format!("    /** {note} */\n"));
+                let child_path = format!("{json_path}.{k}");
+                if let Some(note) = lookup_field_note(notes, &child_path, k) {
+                    buf.push_str(&format!("    /** {} */\n", escape_block_comment(note)));
                 }
-                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
-                let java_field = to_java_field(k);
+                let ty = infer_type(name, &child_path, k, v, lang, alloc, &mut nested);
+                let java_field = alloc_unique_field(to_java_field(k), &mut used_fields);
                 if java_field != *k {
                     buf.push_str(&format!(
                         "    @JsonProperty(\"{}\")\n",
@@ -486,10 +513,11 @@ fn emit_struct(
         ModelLang::TypeScript => {
             buf.push_str(&format!("export interface {name} {{\n"));
             for (k, v) in map {
-                if let Some(note) = notes.get(k) {
-                    buf.push_str(&format!("  /** {note} */\n"));
+                let child_path = format!("{json_path}.{k}");
+                if let Some(note) = lookup_field_note(notes, &child_path, k) {
+                    buf.push_str(&format!("  /** {} */\n", escape_block_comment(note)));
                 }
-                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
+                let ty = infer_type(name, &child_path, k, v, lang, alloc, &mut nested);
                 let opt = if v.is_null() { "?" } else { "" };
                 let prop_name = if is_ts_identifier(k) {
                     k.clone()
@@ -503,14 +531,14 @@ fn emit_struct(
         ModelLang::Go => {
             buf.push_str(&format!("type {name} struct {{\n"));
             for (k, v) in map {
-                let go_field = to_go_field(k);
-                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
-                let comment = notes
-                    .get(k)
-                    .map(|n| format!(" // {n}"))
+                let child_path = format!("{json_path}.{k}");
+                let go_field = alloc_unique_field(to_go_field(k), &mut used_fields);
+                let ty = infer_type(name, &child_path, k, v, lang, alloc, &mut nested);
+                let comment = lookup_field_note(notes, &child_path, k)
+                    .map(|n| format!(" // {}", escape_line_comment(n)))
                     .unwrap_or_default();
-                let tag_key = escape_quoted_key(k);
-                buf.push_str(&format!("\t{go_field} {ty} `json:\"{tag_key}\"`{comment}\n"));
+                let tag = format_go_json_tag(k);
+                buf.push_str(&format!("\t{go_field} {ty} {tag}{comment}\n"));
             }
             buf.push('}');
         }
@@ -519,12 +547,19 @@ fn emit_struct(
             buf.push_str("#[serde(rename_all = \"camelCase\")]\n");
             buf.push_str(&format!("pub struct {name} {{\n"));
             for (k, v) in map {
-                if let Some(note) = notes.get(k) {
-                    buf.push_str(&format!("    /// {note}\n"));
+                let child_path = format!("{json_path}.{k}");
+                if let Some(note) = lookup_field_note(notes, &child_path, k) {
+                    buf.push_str(&format!("    /// {}\n", escape_line_comment(note)));
                 }
                 let raw_snake = to_snake_ascii(k);
-                let (rust_ident, serde_field_name) = sanitize_rust_field(&raw_snake);
-                let ty = infer_type(name, k, v, lang, alloc, &mut nested);
+                let (base_ident, base_serde) = sanitize_rust_field(&raw_snake);
+                let rust_ident = alloc_unique_field(base_ident.clone(), &mut used_fields);
+                let serde_field_name = if rust_ident == base_ident {
+                    base_serde
+                } else {
+                    rust_ident.trim_start_matches("r#").to_string()
+                };
+                let ty = infer_type(name, &child_path, k, v, lang, alloc, &mut nested);
                 if serde_camel_case(&serde_field_name) != *k {
                     buf.push_str(&format!(
                         "    #[serde(rename = \"{}\")]\n",
@@ -538,18 +573,19 @@ fn emit_struct(
     }
 
     out.push(buf);
-    for (sub_name, sub_val) in nested {
-        emit_struct(&sub_name, &sub_val, notes, lang, alloc, out);
+    for (sub_name, sub_path, sub_val) in nested {
+        emit_struct(&sub_name, &sub_path, &sub_val, notes, lang, false, alloc, out);
     }
 }
 
 fn infer_type(
     parent_name: &str,
+    field_path: &str,
     key: &str,
     v: &Value,
     lang: ModelLang,
     alloc: &mut NameAlloc,
-    nested: &mut Vec<(String, Value)>,
+    nested: &mut Vec<(String, String, Value)>,
 ) -> String {
     match v {
         Value::Null => match lang {
@@ -606,13 +642,14 @@ fn infer_type(
         },
         Value::Object(_) => {
             let sub_name = alloc.alloc_nested(parent_name, key, "NestedModel");
-            nested.push((sub_name.clone(), v.clone()));
+            nested.push((sub_name.clone(), field_path.to_string(), v.clone()));
             sub_name
         }
         Value::Array(arr) => {
             if let Some(rep) = representative_array_element(arr) {
                 let item_key = format!("{key}Item");
-                let inner = infer_type(parent_name, &item_key, &rep, lang, alloc, nested);
+                let item_path = format!("{field_path}[]");
+                let inner = infer_type(parent_name, &item_path, &item_key, &rep, lang, alloc, nested);
                 match lang {
                     ModelLang::Java => format!("List<{inner}>"),
                     ModelLang::TypeScript => format!("{inner}[]"),

@@ -3,15 +3,15 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Auto-detect and import Postman v2.1, Apifox, Bruno JSON, Insomnia v4, WePost JSON,
-/// OpenAPI 3.x / Swagger 2.0 JSON, or a single Bruno `.bru` document.
+/// Auto-detect and import Postman v2.1, Apifox, Bruno (JSON / .bru), Insomnia v4,
+/// HAR 1.2, WePost JSON, or OpenAPI 3.x / Swagger 2.0 (both JSON & YAML).
 pub fn import_postman_or_openapi(raw_input: &str) -> Result<(Vec<TreeNode>, &'static str), String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
         return Err("导入内容为空".to_string());
     }
 
-    // Direct Bruno `.bru` text (doesn't start with `{` or `[`)
+    // Non-JSON text: check Bruno `.bru` first, then OpenAPI / Swagger YAML
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         if trimmed.contains("meta {")
             || trimmed.contains("get {")
@@ -23,14 +23,35 @@ pub fn import_postman_or_openapi(raw_input: &str) -> Result<(Vec<TreeNode>, &'st
             let node = parse_bru_content(trimmed, "Imported Request", None)?;
             return Ok((vec![node], "Bruno (.bru)"));
         }
+        if trimmed.contains("openapi:") || trimmed.contains("swagger:") || trimmed.contains("paths:")
+        {
+            if let Ok(yaml_val) = parse_yaml_to_json(trimmed)
+                && (yaml_val.get("openapi").is_some()
+                    || yaml_val.get("swagger").is_some()
+                    || yaml_val.get("paths").is_some())
+            {
+                let nodes = import_openapi(&yaml_val)?;
+                return Ok((nodes, "OpenAPI / Swagger (YAML)"));
+            }
+        }
         return Err(
-            "未识别的格式：请导入 Postman / Apifox / Bruno / OpenAPI / Swagger / Insomnia / WePost JSON 或 .bru 文件"
+            "未识别的格式：请导入 Postman / Apifox / Bruno / OpenAPI (JSON/YAML) / Swagger / HAR / Insomnia / WePost JSON 或 .bru 文件"
                 .to_string(),
         );
     }
 
     let val: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("不是有效的 JSON: {e}"))?;
+
+    // 0. HAR 1.2 HTTP Archive (Chrome / Firefox / Charles DevTools export)
+    if val
+        .pointer("/log/entries")
+        .and_then(|v| v.as_array())
+        .is_some()
+    {
+        let nodes = import_har_12(&val)?;
+        return Ok((nodes, "HAR 1.2"));
+    }
 
     // 1. WePost Native Export / Backup JSON
     if val.get("wepost_export").is_some()
@@ -204,7 +225,22 @@ fn parse_postman_auth(val: Option<&Value>) -> PostmanAuthDirective {
                 ..Default::default()
             })
         }
-        _ => PostmanAuthDirective::Inherit,
+        "oauth2" => {
+            let sec = a.get("oauth2");
+            let token_url = sec.and_then(|b| postman_auth_field(b, "accessTokenUrl"));
+            let client_id = sec.and_then(|b| postman_auth_field(b, "clientId"));
+            let client_secret = sec.and_then(|b| postman_auth_field(b, "clientSecret"));
+            let scope = sec.and_then(|b| postman_auth_field(b, "scope"));
+            PostmanAuthDirective::Configured(AuthConfig {
+                auth_type: "oauth2".to_string(),
+                oauth2_token_url: token_url,
+                oauth2_client_id: client_id,
+                oauth2_client_secret: client_secret,
+                oauth2_scope: scope,
+                ..Default::default()
+            })
+        }
+        _ => PostmanAuthDirective::NoAuth,
     }
 }
 
@@ -2335,6 +2371,388 @@ fn import_insomnia_v4(val: &Value) -> Result<Vec<TreeNode>, String> {
     }
     let _ = &mut root_id;
     Ok(out)
+}
+
+/// Import a HAR 1.2 (HTTP Archive) capture from browser DevTools or Charles/Proxyman.
+fn import_har_12(val: &Value) -> Result<Vec<TreeNode>, String> {
+    let entries = val
+        .pointer("/log/entries")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "HAR 缺少 log.entries".to_string())?;
+    let col_id = new_id();
+    let title = val
+        .pointer("/log/creator/name")
+        .and_then(|v| v.as_str())
+        .map(|s| format!("HAR Import ({s})"))
+        .unwrap_or_else(|| "HAR Import".to_string());
+    let mut out = vec![TreeNode::new_collection(col_id.clone(), title)];
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(req) = entry.get("request") else {
+            continue;
+        };
+        let method = req
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_uppercase();
+        let raw_url = req.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if raw_url.is_empty() {
+            continue;
+        }
+        let path_part = raw_url
+            .split('?')
+            .next()
+            .unwrap_or(raw_url)
+            .split("://")
+            .nth(1)
+            .and_then(|r| r.find('/').map(|p| &r[p..]))
+            .unwrap_or(raw_url);
+        let name = format!(
+            "{} {}",
+            method,
+            if path_part.len() > 48 {
+                &path_part[..48]
+            } else {
+                path_part
+            }
+        );
+
+        let headers: Vec<KVItem> = req
+            .get("headers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| {
+                        let k = h.get("name").and_then(|v| v.as_str())?.trim();
+                        if k.is_empty() || k.starts_with(':') {
+                            return None;
+                        }
+                        Some(KVItem {
+                            id: new_id(),
+                            key: k.to_string(),
+                            value: h
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            enabled: true,
+                            description: None,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let params: Vec<KVItem> = req
+            .get("queryString")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|q| {
+                        let k = q.get("name").and_then(|v| v.as_str())?.trim();
+                        if k.is_empty() {
+                            return None;
+                        }
+                        Some(KVItem {
+                            id: new_id(),
+                            key: k.to_string(),
+                            value: q
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            enabled: true,
+                            description: None,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut body = None;
+        let mut body_type = "none".to_string();
+        let mut form_params = Vec::new();
+        if let Some(pd) = req.get("postData") {
+            let mime = pd.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            if mime.contains("x-www-form-urlencoded")
+                && let Some(arr) = pd.get("params").and_then(|v| v.as_array())
+            {
+                body_type = "urlencoded".to_string();
+                for p in arr {
+                    if let Some(k) = p.get("name").and_then(|v| v.as_str()) {
+                        form_params.push(KVItem {
+                            id: new_id(),
+                            key: k.to_string(),
+                            value: p
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            enabled: true,
+                            description: None,
+                        });
+                    }
+                }
+            } else if let Some(txt) = pd.get("text").and_then(|v| v.as_str())
+                && !txt.is_empty()
+            {
+                body = Some(txt.to_string());
+                body_type = if mime.contains("json") {
+                    "json".to_string()
+                } else if mime.contains("xml") {
+                    "xml".to_string()
+                } else {
+                    "text".to_string()
+                };
+            }
+        }
+
+        let saved_example = entry
+            .pointer("/response/content/text")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty() && s.len() <= 256 * 1024)
+            .map(str::to_string);
+
+        let mut node = TreeNode::new_request(new_id(), name, Some(col_id.clone()));
+        node.method = Some(method);
+        node.url = Some(raw_url.to_string());
+        node.headers = headers;
+        node.params = params;
+        node.body = body;
+        node.body_type = Some(body_type);
+        node.form_params = form_params;
+        node.saved_example = saved_example;
+        let _ = idx;
+        out.push(node);
+    }
+    if out.len() <= 1 {
+        return Err("HAR 文件中没有可导入的 HTTP 请求条目".to_string());
+    }
+    Ok(out)
+}
+
+/// Pure-Rust indentation-based YAML subset parser covering OpenAPI 3.x / Swagger 2.0 YAML documents
+/// (nested mappings, block sequences `- item` / `- key: val`, inline flow `[...]` / `{...}`, quoted/scalar values).
+pub fn parse_yaml_to_json(input: &str) -> Result<Value, String> {
+    let lines: Vec<(usize, String)> = input
+        .lines()
+        .filter_map(|raw| {
+            let stripped = strip_yaml_comment(raw);
+            let trimmed = stripped.trim();
+            if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+                return None;
+            }
+            let indent = stripped.bytes().take_while(|&b| b == b' ').count();
+            Some((indent, trimmed.to_string()))
+        })
+        .collect();
+    if lines.is_empty() {
+        return Err("YAML 内容为空".to_string());
+    }
+    let mut pos = 0usize;
+    parse_yaml_block(&lines, &mut pos, lines[0].0)
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_q: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_q = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_q = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn split_yaml_kv(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut in_q: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_q = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_q = Some(b);
+        } else if b == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            return Some((text[..i].trim(), text[i + 1..].trim()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_yaml_key(k: &str) -> String {
+    let t = k.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_yaml_scalar(raw: &str) -> Value {
+    let t = raw.trim();
+    if t.is_empty() || t == "null" || t == "~" {
+        return Value::Null;
+    }
+    if t == "true" || t == "True" || t == "TRUE" {
+        return Value::Bool(true);
+    }
+    if t == "false" || t == "False" || t == "FALSE" {
+        return Value::Bool(false);
+    }
+    if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            return v;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let inner = &t[1..t.len() - 1];
+            let arr: Vec<Value> = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(parse_yaml_scalar)
+                .collect();
+            return Value::Array(arr);
+        }
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        if let Ok(s) = serde_json::from_str::<String>(t) {
+            return Value::String(s);
+        }
+        return Value::String(t[1..t.len() - 1].to_string());
+    }
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return Value::String(t[1..t.len() - 1].replace("''", "'"));
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        return json!(i);
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        return json!(f);
+    }
+    Value::String(t.to_string())
+}
+
+fn parse_yaml_block(
+    lines: &[(usize, String)],
+    pos: &mut usize,
+    base_indent: usize,
+) -> Result<Value, String> {
+    if *pos >= lines.len() {
+        return Ok(Value::Null);
+    }
+    if lines[*pos].1.starts_with("- ") || lines[*pos].1 == "-" {
+        let mut arr = Vec::new();
+        while *pos < lines.len() {
+            let (ind, ref text) = lines[*pos];
+            if ind < base_indent {
+                break;
+            }
+            if ind > base_indent || !(text.starts_with("- ") || text == "-") {
+                break;
+            }
+            let rest = text.strip_prefix('-').unwrap_or("").trim().to_string();
+            *pos += 1;
+            if rest.is_empty() {
+                if *pos < lines.len() && lines[*pos].0 > base_indent {
+                    let next_ind = lines[*pos].0;
+                    arr.push(parse_yaml_block(lines, pos, next_ind)?);
+                } else {
+                    arr.push(Value::Null);
+                }
+            } else if let Some((k, v)) = split_yaml_kv(&rest) {
+                let mut obj = Map::new();
+                let key = unquote_yaml_key(k);
+                let val = if v.is_empty() {
+                    if *pos < lines.len() && lines[*pos].0 > base_indent + 2 {
+                        let child_ind = lines[*pos].0;
+                        parse_yaml_block(lines, pos, child_ind)?
+                    } else {
+                        Value::Null
+                    }
+                } else {
+                    parse_yaml_scalar(v)
+                };
+                obj.insert(key, val);
+                if *pos < lines.len() && lines[*pos].0 > base_indent {
+                    let sub_ind = lines[*pos].0;
+                    if let Value::Object(extra) = parse_yaml_block(lines, pos, sub_ind)? {
+                        for (ek, ev) in extra {
+                            obj.insert(ek, ev);
+                        }
+                    }
+                }
+                arr.push(Value::Object(obj));
+            } else {
+                arr.push(parse_yaml_scalar(&rest));
+            }
+        }
+        return Ok(Value::Array(arr));
+    }
+
+    let mut obj = Map::new();
+    while *pos < lines.len() {
+        let (ind, ref text) = lines[*pos];
+        if ind < base_indent {
+            break;
+        }
+        if ind > base_indent {
+            *pos += 1;
+            continue;
+        }
+        if text.starts_with("- ") || text == "-" {
+            break;
+        }
+        let Some((k, v)) = split_yaml_kv(text) else {
+            *pos += 1;
+            continue;
+        };
+        let key = unquote_yaml_key(k);
+        let val_str = v.to_string();
+        *pos += 1;
+        let val = if val_str.is_empty() || val_str == "|" || val_str == ">" || val_str == "|-" || val_str == ">-" {
+            if val_str == "|" || val_str == ">" || val_str == "|-" || val_str == ">-" {
+                let mut block_lines = Vec::new();
+                while *pos < lines.len() && lines[*pos].0 > base_indent {
+                    block_lines.push(lines[*pos].1.clone());
+                    *pos += 1;
+                }
+                Value::String(block_lines.join("\n"))
+            } else if *pos < lines.len() && lines[*pos].0 > base_indent {
+                let child_ind = lines[*pos].0;
+                parse_yaml_block(lines, pos, child_ind)?
+            } else {
+                Value::Object(Map::new())
+            }
+        } else {
+            parse_yaml_scalar(&val_str)
+        };
+        obj.insert(key, val);
+    }
+    Ok(Value::Object(obj))
 }
 
 #[cfg(test)]

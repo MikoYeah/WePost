@@ -3,14 +3,23 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-fn build_postman_auth(auth: &AuthConfig) -> Option<Value> {
+fn build_postman_auth(auth: &AuthConfig, redact: bool) -> Option<Value> {
+    let secret = |s: Option<&str>| -> String {
+        let raw = s.unwrap_or("");
+        if redact {
+            crate::storage::redact_value_for_export(raw)
+        } else {
+            raw.to_string()
+        }
+    };
     match auth.auth_type.as_str() {
+        "none" => Some(json!({ "type": "noauth" })),
         "bearer" => Some(json!({
             "type": "bearer",
             "bearer": [
                 {
                     "key": "token",
-                    "value": auth.token.as_deref().unwrap_or(""),
+                    "value": secret(auth.token.as_deref()),
                     "type": "string"
                 }
             ]
@@ -25,7 +34,7 @@ fn build_postman_auth(auth: &AuthConfig) -> Option<Value> {
                 },
                 {
                     "key": "password",
-                    "value": auth.password.as_deref().unwrap_or(""),
+                    "value": secret(auth.password.as_deref()),
                     "type": "string"
                 }
             ]
@@ -40,7 +49,7 @@ fn build_postman_auth(auth: &AuthConfig) -> Option<Value> {
                 },
                 {
                     "key": "value",
-                    "value": auth.api_key_value.as_deref().unwrap_or(""),
+                    "value": secret(auth.api_key_value.as_deref()),
                     "type": "string"
                 },
                 {
@@ -50,8 +59,91 @@ fn build_postman_auth(auth: &AuthConfig) -> Option<Value> {
                 }
             ]
         })),
+        "oauth2" => Some(json!({
+            "type": "oauth2",
+            "oauth2": [
+                { "key": "grant_type", "value": "client_credentials", "type": "string" },
+                { "key": "accessTokenUrl", "value": auth.oauth2_token_url.as_deref().unwrap_or(""), "type": "string" },
+                { "key": "clientId", "value": auth.oauth2_client_id.as_deref().unwrap_or(""), "type": "string" },
+                { "key": "clientSecret", "value": secret(auth.oauth2_client_secret.as_deref()), "type": "string" },
+                { "key": "scope", "value": auth.oauth2_scope.as_deref().unwrap_or(""), "type": "string" }
+            ]
+        })),
         _ => None,
     }
+}
+
+fn infer_openapi_schema_from_json(
+    val: &Value,
+    notes: &HashMap<String, String>,
+    shared: &HashMap<String, String>,
+    path: &str,
+) -> Value {
+    match val {
+        Value::Null => json!({ "type": "string", "nullable": true }),
+        Value::Bool(_) => json!({ "type": "boolean" }),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                json!({ "type": "integer", "example": n })
+            } else {
+                json!({ "type": "number", "example": n })
+            }
+        }
+        Value::String(s) => json!({ "type": "string", "example": s }),
+        Value::Array(arr) => {
+            let item_schema = arr
+                .first()
+                .map(|first| infer_openapi_schema_from_json(first, notes, shared, &format!("{path}[]")))
+                .unwrap_or_else(|| json!({ "type": "string" }));
+            json!({ "type": "array", "items": item_schema })
+        }
+        Value::Object(obj) => {
+            let mut props = Map::new();
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            for k in keys {
+                let child_path = if path.is_empty() {
+                    format!("$.{k}")
+                } else {
+                    format!("{path}.{k}")
+                };
+                let mut child = infer_openapi_schema_from_json(&obj[k], notes, shared, &child_path);
+                if let Some(desc) = notes
+                    .get(&child_path)
+                    .or_else(|| notes.get(k))
+                    .or_else(|| shared.get(&child_path))
+                    .or_else(|| shared.get(k))
+                    && let Some(cobj) = child.as_object_mut()
+                {
+                    cobj.insert("description".into(), json!(desc));
+                }
+                props.insert(k.clone(), child);
+            }
+            json!({ "type": "object", "properties": Value::Object(props) })
+        }
+    }
+}
+
+fn markdown_code_fence(lang: &str, content: &str) -> String {
+    let mut max_ticks = 2usize;
+    let mut cur = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_ticks = max_ticks.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat((max_ticks + 1).max(3));
+    let mapped_lang = match lang {
+        "json" => "json",
+        "xml" => "xml",
+        "text" => "text",
+        "graphql" => "graphql",
+        _ => "",
+    };
+    format!("{fence}{mapped_lang}\n{content}\n{fence}")
 }
 
 fn build_postman_events(pre: Option<&str>, post: Option<&str>) -> Vec<Value> {
@@ -110,9 +202,14 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                         .iter()
                         .filter(|h| !h.key.trim().is_empty())
                         .map(|h| {
+                            let val = if crate::vault::is_sensitive_header_name(&h.key) {
+                                crate::storage::redact_value_for_export(&h.value)
+                            } else {
+                                h.value.clone()
+                            };
                             json!({
                                 "key": h.key,
-                                "value": h.value,
+                                "value": val,
                                 "disabled": !h.enabled,
                                 "description": h.description.clone().unwrap_or_default()
                             })
@@ -123,9 +220,14 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                         .iter()
                         .filter(|p| !p.key.trim().is_empty())
                         .map(|p| {
+                            let val = if crate::vault::is_sensitive_env_key(&p.key) {
+                                crate::storage::redact_value_for_export(&p.value)
+                            } else {
+                                p.value.clone()
+                            };
                             json!({
                                 "key": p.key,
-                                "value": p.value,
+                                "value": val,
                                 "disabled": !p.enabled,
                                 "description": p.description.clone().unwrap_or_default()
                             })
@@ -145,7 +247,7 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                             "query": query
                         }),
                     );
-                    if let Some(auth) = n.auth.as_ref().and_then(build_postman_auth) {
+                    if let Some(auth) = n.auth.as_ref().and_then(|a| build_postman_auth(a, true)) {
                         req_obj.insert("auth".into(), auth);
                     }
                     let bt = n.body_type_str();
@@ -220,7 +322,7 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                                 "formdata": items
                             }),
                         );
-                    } else if !n.body_str().is_empty() {
+                    } else if bt != "none" && !n.body_str().is_empty() {
                         req_obj.insert(
                             "body".into(),
                             json!({
@@ -243,7 +345,12 @@ pub fn export_postman_v21(ws: &WorkspaceRecord) -> String {
                 } else {
                     let mut folder_obj = Map::new();
                     folder_obj.insert("name".into(), json!(n.name));
-                    if let Some(auth) = n.auth.as_ref().and_then(build_postman_auth) {
+                    if let Some(docs) = &n.docs
+                        && !docs.trim().is_empty()
+                    {
+                        folder_obj.insert("description".into(), json!(docs));
+                    }
+                    if let Some(auth) = n.auth.as_ref().and_then(|a| build_postman_auth(a, true)) {
                         folder_obj.insert("auth".into(), auth);
                     }
                     if !events.is_empty() {
@@ -511,24 +618,57 @@ pub fn export_openapi_3(ws: &WorkspaceRecord) -> String {
                     }),
                 );
             } else if !n.body_str().is_empty() {
-                let example: Value =
-                    serde_json::from_str(n.body_str()).unwrap_or_else(|_| json!(n.body_str()));
-                op.insert(
-                    "requestBody".into(),
-                    json!({
-                        "content": {
-                            "application/json": { "example": example }
-                        }
-                    }),
-                );
+                let mime = match bt {
+                    "xml" => "application/xml",
+                    "text" => "text/plain",
+                    _ => "application/json",
+                };
+                if let Ok(parsed) = serde_json::from_str::<Value>(n.body_str()) {
+                    let schema = infer_openapi_schema_from_json(
+                        &parsed,
+                        &n.response_notes,
+                        &ws.shared_field_notes,
+                        "",
+                    );
+                    op.insert(
+                        "requestBody".into(),
+                        json!({
+                            "content": {
+                                mime: { "schema": schema, "example": parsed }
+                            }
+                        }),
+                    );
+                } else {
+                    op.insert(
+                        "requestBody".into(),
+                        json!({
+                            "content": {
+                                mime: { "example": n.body_str() }
+                            }
+                        }),
+                    );
+                }
             }
         }
-        op.insert(
-            "responses".into(),
+        let resp_200 = if let Some(ex) = n.saved_example.as_deref().filter(|s| !s.trim().is_empty())
+            && let Ok(parsed) = serde_json::from_str::<Value>(ex)
+        {
+            let schema = infer_openapi_schema_from_json(
+                &parsed,
+                &n.response_notes,
+                &ws.shared_field_notes,
+                "",
+            );
             json!({
-                "200": { "description": "OK" }
-            }),
-        );
+                "description": "OK",
+                "content": {
+                    "application/json": { "schema": schema, "example": parsed }
+                }
+            })
+        } else {
+            json!({ "description": "OK" })
+        };
+        op.insert("responses".into(), json!({ "200": resp_200 }));
 
         // Disambiguate duplicate `(path, method)` cleanly without clobbering
         let mut target_path = base_path.clone();
@@ -607,21 +747,43 @@ fn escape_md_table_cell(s: &str) -> String {
         .replace('\n', "<br>")
 }
 
-/// Export a workspace as a clean Markdown API documentation file.
+/// Export a workspace as a clean Markdown API documentation file (secrets redacted by default).
 pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
     let mut out = format!("# {} API 文档\n\n", ws.name);
     let mut children_map: HashMap<Option<String>, Vec<&TreeNode>> = HashMap::new();
+    let mut toc_rows: Vec<(String, String, String)> = Vec::new();
     for n in &ws.nodes {
         if n.is_draft == Some(true) {
             continue;
         }
+        if n.is_request() {
+            toc_rows.push((
+                n.method_str().to_string(),
+                n.name.clone(),
+                n.url_str().to_string(),
+            ));
+        }
         children_map.entry(n.parent_id.clone()).or_default().push(n);
+    }
+
+    if !toc_rows.is_empty() {
+        out.push_str("## 接口总览\n\n| 方法 | 名称 | URL |\n| --- | --- | --- |\n");
+        for (m, name, url) in &toc_rows {
+            out.push_str(&format!(
+                "| `{}` | {} | `{}` |\n",
+                escape_md_table_cell(m),
+                escape_md_table_cell(name),
+                escape_md_table_cell(url)
+            ));
+        }
+        out.push('\n');
     }
 
     fn walk_md(
         parent: Option<String>,
         depth: usize,
         map: &HashMap<Option<String>, Vec<&TreeNode>>,
+        shared_notes: &HashMap<String, String>,
         out: &mut String,
     ) {
         let Some(list) = map.get(&parent) else {
@@ -645,14 +807,16 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                     out.push_str("**认证 (Auth)**\n\n");
                     match auth.auth_type.as_str() {
                         "bearer" => {
+                            let tok = crate::storage::redact_value_for_export(
+                                auth.token.as_deref().unwrap_or(""),
+                            );
                             out.push_str(&format!(
-                                "- **Type**: `bearer`\n- **Token**: `{}`\n\n",
-                                auth.token.as_deref().unwrap_or("")
+                                "- **Type**: `bearer`\n- **Token**: `{tok}`\n\n"
                             ));
                         }
                         "basic" => {
                             out.push_str(&format!(
-                                "- **Type**: `basic`\n- **Username**: `{}`\n\n",
+                                "- **Type**: `basic`\n- **Username**: `{}`\n- **Password**: `{{{{REDACTED}}}}`\n\n",
                                 auth.username.as_deref().unwrap_or("")
                             ));
                         }
@@ -678,10 +842,15 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                         "**Query 参数**\n\n| 参数名 | 示例值 | 备注 |\n| --- | --- | --- |\n",
                     );
                     for p in active_params {
+                        let val = if crate::vault::is_sensitive_env_key(&p.key) {
+                            crate::storage::redact_value_for_export(&p.value)
+                        } else {
+                            p.value.clone()
+                        };
                         out.push_str(&format!(
                             "| `{}` | `{}` | {} |\n",
                             escape_md_table_cell(&p.key),
-                            escape_md_table_cell(&p.value),
+                            escape_md_table_cell(&val),
                             escape_md_table_cell(p.description.as_deref().unwrap_or(""))
                         ));
                     }
@@ -695,10 +864,15 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                 if !active_headers.is_empty() {
                     out.push_str("**请求头**\n\n| Header | 值 | 备注 |\n| --- | --- | --- |\n");
                     for h in active_headers {
+                        let val = if crate::vault::is_sensitive_header_name(&h.key) {
+                            crate::storage::redact_value_for_export(&h.value)
+                        } else {
+                            h.value.clone()
+                        };
                         out.push_str(&format!(
                             "| `{}` | `{}` | {} |\n",
                             escape_md_table_cell(&h.key),
-                            escape_md_table_cell(&h.value),
+                            escape_md_table_cell(&val),
                             escape_md_table_cell(h.description.as_deref().unwrap_or(""))
                         ));
                     }
@@ -717,47 +891,77 @@ pub fn export_markdown_docs(ws: &WorkspaceRecord) -> String {
                         n.body_type_str()
                     ));
                     for fp in active_form {
+                        let val = if crate::vault::is_sensitive_env_key(&fp.key) {
+                            crate::storage::redact_value_for_export(&fp.value)
+                        } else {
+                            fp.value.clone()
+                        };
                         out.push_str(&format!(
                             "| `{}` | `{}` | {} |\n",
                             escape_md_table_cell(&fp.key),
-                            escape_md_table_cell(&fp.value),
+                            escape_md_table_cell(&val),
                             escape_md_table_cell(fp.description.as_deref().unwrap_or(""))
                         ));
                     }
                     out.push('\n');
                 } else if !n.body_str().trim().is_empty() {
+                    let lang = if n.method_str().eq_ignore_ascii_case("GQL") {
+                        "graphql"
+                    } else {
+                        n.body_type_str()
+                    };
                     out.push_str(&format!(
-                        "**请求体**\n\n```{}\n{}\n```\n\n",
-                        n.body_type_str(),
-                        n.body_str().trim()
+                        "**请求体**\n\n{}\n\n",
+                        markdown_code_fence(lang, n.body_str().trim())
                     ));
                 }
                 if let Some(ex) = &n.saved_example
                     && !ex.trim().is_empty()
                 {
-                    out.push_str(&format!("**响应示例**\n\n```json\n{}\n```\n\n", ex.trim()));
+                    out.push_str(&format!(
+                        "**响应示例**\n\n{}\n\n",
+                        markdown_code_fence("json", ex.trim())
+                    ));
                 }
-                if !n.response_notes.is_empty() {
+                let mut merged_notes: HashMap<&str, &str> = HashMap::new();
+                for (k, v) in shared_notes {
+                    if n.saved_example
+                        .as_deref()
+                        .is_some_and(|ex| ex.contains(k.as_str()))
+                    {
+                        merged_notes.insert(k.as_str(), v.as_str());
+                    }
+                }
+                for (k, v) in &n.response_notes {
+                    merged_notes.insert(k.as_str(), v.as_str());
+                }
+                if !merged_notes.is_empty() {
                     out.push_str("**响应字段说明**\n\n| 字段路径 | 说明 |\n| --- | --- |\n");
-                    let mut keys: Vec<_> = n.response_notes.keys().collect();
+                    let mut keys: Vec<_> = merged_notes.keys().copied().collect();
                     keys.sort();
                     for k in keys {
                         out.push_str(&format!(
                             "| `{}` | {} |\n",
                             escape_md_table_cell(k),
-                            escape_md_table_cell(&n.response_notes[k])
+                            escape_md_table_cell(merged_notes[k])
                         ));
                     }
                     out.push('\n');
                 }
             } else {
                 out.push_str(&format!("{hashes} {}\n\n", n.name));
-                walk_md(Some(n.id.clone()), depth + 1, map, out);
+                if let Some(docs) = &n.docs
+                    && !docs.trim().is_empty()
+                {
+                    out.push_str(docs.trim());
+                    out.push_str("\n\n");
+                }
+                walk_md(Some(n.id.clone()), depth + 1, map, shared_notes, out);
             }
         }
     }
 
-    walk_md(None, 0, &children_map, &mut out);
+    walk_md(None, 0, &children_map, &ws.shared_field_notes, &mut out);
     out
 }
 
@@ -882,15 +1086,27 @@ pub fn build_scoped_workspace(ws: &WorkspaceRecord, root_node_id: &str) -> Optio
     })
 }
 
-/// Export a workspace (or scoped subtree) in lossless WePost Native JSON format.
+/// Export a workspace (or scoped subtree) in WePost Native JSON format (secrets redacted by default).
 pub fn export_wepost_json(ws: &WorkspaceRecord) -> String {
-    let nodes: Vec<&TreeNode> = ws
+    export_wepost_json_with_redaction(ws, true)
+}
+
+pub fn export_wepost_json_with_redaction(ws: &WorkspaceRecord, redact: bool) -> String {
+    let nodes: Vec<TreeNode> = ws
         .nodes
         .iter()
         .filter(|n| n.is_draft != Some(true))
+        .map(|n| {
+            if redact {
+                crate::storage::redact_node_for_export(n)
+            } else {
+                n.clone()
+            }
+        })
         .collect();
     let doc = json!({
         "wepost_export": "1.0",
+        "redacted": redact,
         "name": ws.name,
         "nodes": nodes,
     });

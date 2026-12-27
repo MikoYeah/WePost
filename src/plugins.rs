@@ -769,6 +769,7 @@ pub async fn execute_plugin_node(
         "headers": headers,
         "timeoutMs": 30000,
         "config": plugin.config,
+        "pluginConfig": plugin.config,
         "payload": payload,
         "proxy": proxy_stdin,
     })
@@ -838,6 +839,12 @@ pub async fn execute_plugin_node(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = cmd
         .spawn()

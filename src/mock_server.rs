@@ -276,8 +276,11 @@ pub async fn run_mock_http_server(
         };
 
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
-            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":\"Mock server concurrency limit\"}";
-            let _ = tokio::time::timeout(MOCK_IO_TIMEOUT, stream.write_all(resp.as_bytes())).await;
+            // Never block the accept loop on slow clients returning 503
+            tokio::spawn(async move {
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":\"Mock server concurrency limit\"}";
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(resp.as_bytes())).await;
+            });
             continue;
         };
 
@@ -330,21 +333,45 @@ pub async fn run_mock_http_server(
             let req_path = extract_route_path(raw_target);
 
             let mut origin_hdr: Option<String> = None;
+            let mut req_cors_headers: Option<String> = None;
             let mut content_length: usize = 0;
+            let mut is_chunked = false;
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     let kl = k.trim();
                     let val = v.trim();
                     if kl.eq_ignore_ascii_case("origin") {
                         origin_hdr = Some(val.to_string());
+                    } else if kl.eq_ignore_ascii_case("access-control-request-headers") {
+                        req_cors_headers = Some(val.to_string());
                     } else if kl.eq_ignore_ascii_case("content-length") {
                         content_length = val.parse::<usize>().unwrap_or(0);
+                    } else if kl.eq_ignore_ascii_case("transfer-encoding") {
+                        is_chunked = val
+                            .split(',')
+                            .any(|p| p.trim().eq_ignore_ascii_case("chunked"));
                     }
                 }
             }
 
-            // Drain bounded request body cleanly so HTTP clients don't observe TCP RST
-            if content_length > 0 {
+            // Drain bounded request body cleanly (both Content-Length and chunked) to avoid TCP RST
+            if is_chunked {
+                let mut buf = raw[he..].to_vec();
+                while !buf.windows(5).any(|w| w == b"0\r\n\r\n") && buf.len() < MAX_MOCK_BODY_DRAIN_BYTES {
+                    let remaining =
+                        read_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Ok(Ok(n)) = tokio::time::timeout(remaining, stream.read(&mut tmp)).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+            } else if content_length > 0 {
                 let target_drain = content_length.min(MAX_MOCK_BODY_DRAIN_BYTES);
                 let mut drained = raw.len().saturating_sub(he);
                 while drained < target_drain {
@@ -372,7 +399,7 @@ pub async fn run_mock_http_server(
                 _ => String::new(),
             };
 
-            // CORS preflight
+            // CORS preflight (dynamically reflect safe Access-Control-Request-Headers & log hit)
             if method == "OPTIONS" {
                 if origin_hdr.is_some() && cors_header.is_empty() {
                     let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"error\":\"Forbidden non-loopback origin\"}";
@@ -381,11 +408,28 @@ pub async fn run_mock_http_server(
                             .await;
                     return;
                 }
+                let allow_headers = req_cors_headers
+                    .filter(|h| !h.contains('\r') && !h.contains('\n') && h.len() <= 512)
+                    .unwrap_or_else(|| "Content-Type, Authorization, X-Requested-With".to_string());
                 let resp = format!(
-                    "HTTP/1.1 204 No Content\r\n{cors_header}Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 204 No Content\r\n{cors_header}Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS\r\nAccess-Control-Allow-Headers: {allow_headers}\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ =
                     tokio::time::timeout(MOCK_IO_TIMEOUT, stream.write_all(resp.as_bytes())).await;
+                let mut lg = logs_ref.lock().unwrap_or_else(|e| e.into_inner());
+                lg.insert(
+                    0,
+                    MockHitLog {
+                        time: now_hms(),
+                        method,
+                        path: req_path,
+                        status: 204,
+                        matched_name: "CORS Preflight".to_string(),
+                    },
+                );
+                if lg.len() > 80 {
+                    lg.truncate(80);
+                }
                 return;
             }
 

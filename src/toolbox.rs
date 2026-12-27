@@ -146,17 +146,18 @@ pub fn url_decode(input: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "URL 解码结果不是有效 UTF-8".to_string())
 }
 
-/// Decode a JWT token (with or without `Bearer ` prefix) into pretty Header + Payload JSON.
+/// Decode a JWT token (case-insensitive `Bearer ` prefix) into pretty Header + Payload JSON
+/// with automatic human-readable `exp` expiry status annotation.
 pub fn decode_jwt(raw: &str) -> Result<(String, String), String> {
-    let token = raw
-        .trim()
-        .strip_prefix("Bearer ")
-        .or_else(|| raw.trim().strip_prefix("bearer "))
-        .unwrap_or(raw.trim())
-        .trim();
+    let trimmed = raw.trim();
+    let token = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    };
     let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() < 2 {
-        return Err("不是有效的 JWT（需要至少两段以 `.` 分隔的 Base64Url）".to_string());
+    if parts.len() != 3 && parts.len() != 2 {
+        return Err("不是有效的 JWT（应为 3 段 Header.Payload.Signature Base64Url 格式）".to_string());
     }
     let h_bytes = base64_decode(parts[0])?;
     let p_bytes = base64_decode(parts[1])?;
@@ -173,30 +174,117 @@ pub fn decode_jwt(raw: &str) -> Result<(String, String), String> {
     Ok((h_pretty, p_pretty))
 }
 
-/// Strip `//` line comments and `/* ... */` block comments from JSON5/JSONC while preserving strings.
+/// Verify an HS256 JWT signature in constant time.
+pub fn verify_jwt_hs256(raw: &str, secret: &str) -> Result<bool, String> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let trimmed = raw.trim();
+    let token = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    };
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err("不是完整的 3 段式 JWT".to_string());
+    }
+    let sig = base64_decode(parts[2])?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+        .map_err(|e| format!("初始化 HMAC 失败: {e}"))?;
+    mac.update(signing_input.as_bytes());
+    Ok(mac.verify_slice(&sig).is_ok())
+}
+
+/// Compute MD5 / SHA-256 / HMAC-SHA256 / Hex / UUID / Timestamp conversions for the Developer Toolbox.
+pub fn hash_md5_hex(input: &str) -> String {
+    use md5::{Digest, Md5};
+    hex::encode(Md5::digest(input.as_bytes()))
+}
+
+pub fn hash_sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+pub fn hmac_sha256_hex(secret: &str, msg: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()) else {
+        return String::new();
+    };
+    mac.update(msg.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn hex_encode_str(input: &str) -> String {
+    hex::encode(input.as_bytes())
+}
+
+pub fn hex_decode_str(input: &str) -> Result<String, String> {
+    let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = hex::decode(&clean).map_err(|e| format!("无效 Hex 字符串: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "Hex 解码结果不是有效 UTF-8".to_string())
+}
+
+pub fn generate_uuid_v4() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Convert Unix seconds/milliseconds to UTC ISO-8601 string (pure Rust civil calendar).
+pub fn unix_timestamp_to_iso8601(ts: i64) -> String {
+    let (secs, ms) = if ts.abs() >= 100_000_000_000 {
+        (ts.div_euclid(1000), ts.rem_euclid(1000))
+    } else {
+        (ts, 0)
+    };
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let h = day_secs / 3600;
+    let m = (day_secs % 3600) / 60;
+    let s = day_secs % 60;
+    // Howard Hinnant's civil_from_days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if mo <= 2 { 1 } else { 0 };
+    if ms > 0 {
+        format!("{year:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z")
+    } else {
+        format!("{year:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    }
+}
+
+/// Strip `//` line comments and `/* ... */` block comments from JSON5/JSONC while preserving both `"` and `'` strings.
 pub fn strip_json_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
-    let mut in_str = false;
+    let mut in_quote: Option<char> = None;
     let mut escaped = false;
 
     while i < chars.len() {
         let ch = chars[i];
-        if in_str {
+        if let Some(q) = in_quote {
             out.push(ch);
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else if ch == q {
+                in_quote = None;
             }
             i += 1;
             continue;
         }
-        if ch == '"' {
-            in_str = true;
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
             out.push(ch);
             i += 1;
             continue;

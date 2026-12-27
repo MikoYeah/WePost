@@ -144,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)]
     fn clamp_utf16_range_normalizes_and_clamps_cjk_and_emoji() {
         // UTF-16 lengths: 'a'(1) + '中'(1) + '😀'(2) + '文'(1) + 'z'(1) = 6
         let s = "a中😀文z";

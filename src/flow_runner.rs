@@ -532,6 +532,125 @@ pub async fn execute_flow_cancellable(
     (results, live_env.vars)
 }
 
+/// Parse CSV or JSON-array data rows for data-driven Flow / Collection iterations.
+pub fn parse_data_driven_rows(raw: &str) -> Result<Vec<HashMap<String, String>>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![HashMap::new()]);
+    }
+    if trimmed.starts_with('[') {
+        let arr: Vec<serde_json::Value> =
+            serde_json::from_str(trimmed).map_err(|e| format!("解析 JSON 数据集失败: {e}"))?;
+        let mut rows = Vec::with_capacity(arr.len());
+        for item in arr {
+            let mut map = HashMap::new();
+            if let Some(obj) = item.as_object() {
+                for (k, v) in obj {
+                    let s = match v {
+                        serde_json::Value::String(st) => st.clone(),
+                        other => other.to_string(),
+                    };
+                    map.insert(k.clone(), s);
+                }
+            }
+            rows.push(map);
+        }
+        return Ok(if rows.is_empty() { vec![HashMap::new()] } else { rows });
+    }
+    // RFC 4180 lightweight CSV parsing (handles quoted fields)
+    let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return Ok(vec![HashMap::new()]);
+    };
+    let headers: Vec<String> = split_csv_line(header_line)
+        .into_iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    let mut rows = Vec::new();
+    for line in lines {
+        let cols = split_csv_line(line);
+        let mut map = HashMap::new();
+        for (i, h) in headers.iter().enumerate() {
+            if !h.is_empty() {
+                map.insert(h.clone(), cols.get(i).cloned().unwrap_or_default());
+            }
+        }
+        rows.push(map);
+    }
+    Ok(if rows.is_empty() { vec![HashMap::new()] } else { rows })
+}
+
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Export Flow execution results as a JUnit XML report for CI systems.
+pub fn export_flow_junit_xml(suite_name: &str, results: &[FlowStepResult]) -> String {
+    let failures = results.iter().filter(|r| !r.passed && !r.skipped).count();
+    let skipped = results.iter().filter(|r| r.skipped).count();
+    let total_sec: f64 = results.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0;
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.3}\">\n",
+        esc(suite_name),
+        results.len(),
+        failures,
+        skipped,
+        total_sec
+    );
+    for r in results {
+        xml.push_str(&format!(
+            "  <testcase name=\"#{} {} [{}]\" time=\"{:.3}\"",
+            r.iteration,
+            esc(&r.req_name),
+            esc(&r.method),
+            r.duration_ms as f64 / 1000.0
+        ));
+        if r.skipped {
+            xml.push_str(">\n    <skipped />\n  </testcase>\n");
+        } else if r.passed {
+            xml.push_str(" />\n");
+        } else {
+            xml.push_str(&format!(
+                ">\n    <failure message=\"{}\" />\n  </testcase>\n",
+                esc(r.error.as_deref().unwrap_or("Failed"))
+            ));
+        }
+    }
+    xml.push_str("</testsuite>\n");
+    xml
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

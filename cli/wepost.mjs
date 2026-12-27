@@ -49,14 +49,20 @@ ${C.bold}Options:${C.reset}
 }
 
 function parseArgs(argv) {
-  const args = { cmd: '', target: '', env: '', data: '', reporter: 'text', output: '', timeout: 30000 };
+  const args = { cmd: '', target: '', env: '', data: '', reporter: 'text', output: '', timeout: 30000, vars: {} };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') {
       args.help = true;
+    } else if (a === '--workspace') {
+      args.target = argv[++i] || '';
     } else if (a === '--env') {
       args.env = argv[++i] || '';
+    } else if (a === '--var') {
+      const pair = argv[++i] || '';
+      const eq = pair.indexOf('=');
+      if (eq > 0) args.vars[pair.slice(0, eq).trim()] = pair.slice(eq + 1);
     } else if (a === '--data') {
       args.data = argv[++i] || '';
     } else if (a === '--reporter') {
@@ -64,14 +70,33 @@ function parseArgs(argv) {
     } else if (a === '--output') {
       args.output = argv[++i] || '';
     } else if (a === '--timeout') {
-      args.timeout = Number(argv[++i]) || 30000;
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n <= 0) {
+        throw new Error('Invalid --timeout value; expected positive integer milliseconds');
+      }
+      args.timeout = n;
     } else {
       rest.push(a);
     }
   }
   args.cmd = rest[0] || '';
-  args.target = rest[1] || '.';
+  if (!args.target) args.target = rest[1] || '.';
   return args;
+}
+
+function redactUrlForReport(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.password) u.password = 'REDACTED';
+    for (const [k] of [...u.searchParams.entries()]) {
+      if (/token|secret|key|pass|auth|sig/i.test(k)) {
+        u.searchParams.set(k, '{{REDACTED}}');
+      }
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 function resolveTemplate(str, vars) {
@@ -472,8 +497,17 @@ async function main() {
   const allResults = [];
   logProgress(`${C.bold}WePost CLI${C.reset} · Running ${wepostFiles.length} request(s) × ${dataRows.length} iteration(s)\n`);
 
+  // Inject CI secret overrides via WEPOST_VAR_* env vars and --var flags
+  const ciEnvVars = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith('WEPOST_VAR_') && v !== undefined) {
+      ciEnvVars[k.slice('WEPOST_VAR_'.length)] = v;
+    }
+  }
+  const mergedBaseEnv = { ...baseEnv, ...ciEnvVars, ...args.vars };
+
   for (let iter = 0; iter < dataRows.length; iter++) {
-    const vars = { ...baseEnv, ...dataRows[iter] };
+    const vars = { ...mergedBaseEnv, ...dataRows[iter] };
     if (dataRows.length > 1) {
       logProgress(`${C.cyan}── Iteration #${iter + 1}${C.reset}`);
     }
@@ -543,18 +577,23 @@ async function main() {
           vars
         );
         const failedAssertions = assertions.filter((a) => !a.passed);
-        const passed = resp.status < 400 && failedAssertions.length === 0;
+        const hasExplicitStatusAssert = req.assertions.some((a) =>
+          String(a.expression || '').trim().toLowerCase() === 'res.status'
+        );
+        const passed = hasExplicitStatusAssert
+          ? failedAssertions.length === 0
+          : resp.status < 400 && failedAssertions.length === 0;
 
         allResults.push({
           iteration: iter + 1,
           name: req.name,
           method: req.method,
-          url,
+          url: redactUrlForReport(url),
           status: resp.status,
           durationMs,
           assertions,
           passed,
-          error: failedAssertions.map((a) => a.error).join('; ') || (resp.status >= 400 ? `HTTP ${resp.status}` : undefined),
+          error: failedAssertions.map((a) => a.error).join('; ') || (!hasExplicitStatusAssert && resp.status >= 400 ? `HTTP ${resp.status}` : undefined),
         });
 
         const badge = passed ? `${C.green}PASS${C.reset}` : `${C.red}FAIL${C.reset}`;
@@ -588,6 +627,8 @@ async function main() {
       args.reporter === 'junit'
         ? buildJunitXml(allResults)
         : JSON.stringify({ summary: { total: allResults.length, passed: passedCount, failed: failedCount }, results: allResults }, null, 2);
+    const outDir = path.dirname(path.resolve(args.output));
+    fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(args.output, outContent, 'utf8');
     logProgress(`${C.dim}Report written to ${args.output}${C.reset}`);
   } else if (args.reporter === 'json') {

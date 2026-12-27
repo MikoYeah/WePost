@@ -1,4 +1,4 @@
-use crate::http_engine::execute_request;
+use crate::http_engine::execute_request_with_options;
 use crate::model::{
     new_id, AppData, KVItem, TreeNode, WatermarkPluginPreset, WorkspaceRecord,
 };
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -19,6 +19,57 @@ const MAX_MCP_CONCURRENCY: usize = 32;
 const MAX_MCP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MCP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CACHED_BODY_BYTES: usize = 256 * 1024;
+const MAX_MCP_RETURN_BODY_BYTES: usize = 64 * 1024;
+
+static MCP_RMW_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static MCP_TOKEN_CACHE: OnceLock<String> = OnceLock::new();
+
+fn mcp_rmw_lock() -> &'static tokio::sync::Mutex<()> {
+    MCP_RMW_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Returns the active Bearer token for the embedded HTTP MCP server.
+/// Priority: `WEPOST_MCP_TOKEN` env var -> persisted `app_data_dir()/mcp.token` (0o600) -> auto-generated 256-bit hex token.
+pub fn mcp_auth_token() -> String {
+    if let Ok(env_tok) = std::env::var("WEPOST_MCP_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    MCP_TOKEN_CACHE
+        .get_or_init(|| {
+            let path = crate::storage::app_data_dir().join("mcp.token");
+            if let Ok(existing) = std::fs::read_to_string(&path) {
+                let t = existing.trim();
+                if t.len() >= 32 {
+                    return t.to_string();
+                }
+            }
+            let generated = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(&path) {
+                use std::io::Write;
+                let _ = f.write_all(generated.as_bytes());
+                let _ = f.sync_all();
+            }
+            generated
+        })
+        .clone()
+}
 
 /// Snapshot of the latest HTTP / JRPC / gRPC response for a request, shared live with external AI via MCP.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -602,32 +653,43 @@ pub async fn run_mcp_http_server(
                 return;
             }
 
-            if let Some(host) = host_hdr.as_deref()
-                && !is_loopback_authority(host)
-            {
-                write_http_response(
-                    &mut stream,
-                    "403 Forbidden",
-                    "",
-                    r#"{"error":"Forbidden Host header"}"#,
-                )
-                .await;
-                return;
-            }
-
-            let cors_header = match origin_hdr.as_deref() {
-                Some(orig) if is_loopback_origin(orig) => {
-                    format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n")
-                }
-                Some(_) => {
+            // Strict Host header validation (required to block DNS rebinding & HTTP/1.0 Host omission)
+            match host_hdr.as_deref() {
+                Some(host) if is_loopback_authority(host) => {}
+                _ => {
                     write_http_response(
                         &mut stream,
                         "403 Forbidden",
                         "",
-                        r#"{"error":"Forbidden cross-origin request"}"#,
+                        r#"{"error":"Missing or forbidden Host header"}"#,
                     )
                     .await;
                     return;
+                }
+            }
+
+            // Reject browser cross-origin requests by default (prevents arbitrary localhost web pages from calling MCP).
+            // Only explicitly allow origins listed in WEPOST_MCP_ALLOW_ORIGINS.
+            let cors_header = match origin_hdr.as_deref() {
+                Some(orig) => {
+                    let allowed_list = std::env::var("WEPOST_MCP_ALLOW_ORIGINS").unwrap_or_default();
+                    let explicitly_allowed = is_loopback_origin(orig)
+                        && allowed_list
+                            .split(',')
+                            .map(str::trim)
+                            .any(|a| !a.is_empty() && a.eq_ignore_ascii_case(orig));
+                    if explicitly_allowed {
+                        format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n")
+                    } else {
+                        write_http_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "",
+                            r#"{"error":"Forbidden cross-origin request to local MCP server"}"#,
+                        )
+                        .await;
+                        return;
+                    }
                 }
                 None => String::new(),
             };
@@ -641,34 +703,36 @@ pub async fn run_mcp_http_server(
                 return;
             }
 
-            if let Ok(expected) = std::env::var("WEPOST_MCP_TOKEN") {
-                let expected = expected.trim();
-                if !expected.is_empty() {
-                    let expected_bytes = expected.as_bytes();
-                    let bearer_ok = auth_hdr
-                        .as_deref()
-                        .and_then(|v| {
-                            let t = v.trim();
-                            if t.to_ascii_lowercase().starts_with("bearer ") {
-                                Some(t[7..].trim())
-                            } else {
-                                None
-                            }
-                        })
-                        .is_some_and(|t| constant_time_eq(t.as_bytes(), expected_bytes));
-                    let header_ok = token_hdr
-                        .as_deref()
-                        .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected_bytes));
-                    if !bearer_ok && !header_ok {
-                        write_http_response(
-                            &mut stream,
-                            "401 Unauthorized",
-                            &cors_header,
-                            r#"{"error":"Unauthorized: invalid MCP token"}"#,
-                        )
-                        .await;
-                        return;
-                    }
+            // Require Bearer / X-WePost-Token authentication by default unless WEPOST_MCP_ALLOW_UNAUTH=1
+            let allow_unauth = std::env::var("WEPOST_MCP_ALLOW_UNAUTH")
+                .ok()
+                .is_some_and(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"));
+            if !allow_unauth {
+                let expected = mcp_auth_token();
+                let expected_bytes = expected.as_bytes();
+                let bearer_ok = auth_hdr
+                    .as_deref()
+                    .and_then(|v| {
+                        let t = v.trim();
+                        if t.to_ascii_lowercase().starts_with("bearer ") {
+                            Some(t[7..].trim())
+                        } else {
+                            None
+                        }
+                    })
+                    .is_some_and(|t| constant_time_eq(t.as_bytes(), expected_bytes));
+                let header_ok = token_hdr
+                    .as_deref()
+                    .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected_bytes));
+                if !bearer_ok && !header_ok {
+                    write_http_response(
+                        &mut stream,
+                        "401 Unauthorized",
+                        &cors_header,
+                        r#"{"error":"Unauthorized: provide Authorization: Bearer <token> or X-WePost-Token"}"#,
+                    )
+                    .await;
+                    return;
                 }
             }
 
@@ -996,7 +1060,11 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
             "result": {
                 "protocolVersion": "2024-11-05",
                 "serverInfo": { "name": "WePost", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "tools": {} }
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
+                }
             }
         })),
         "tools/list" => JsonRpcOutcome::Response(json!({
@@ -1006,11 +1074,142 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
                 "tools": mcp_tools_schema()
             }
         })),
+        "resources/list" => JsonRpcOutcome::Response(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": "wepost://workspace/overview",
+                        "name": "Active Workspace Overview",
+                        "description": "Collections, folders, endpoints and environments in the active WePost workspace",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "wepost://workspace/field-notes",
+                        "name": "Workspace Shared Field Dictionary",
+                        "description": "Shared JSON response field comments across the active workspace",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "wepost://workspace/environments",
+                        "name": "Workspace Environments (Redacted)",
+                        "description": "Environments and variables with sensitive keys redacted",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }
+        })),
+        "resources/read" => {
+            let uri = req
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let data = tokio::task::spawn_blocking(load_app_data)
+                .await
+                .unwrap_or_default();
+            let ws_idx = find_active_ws_idx(&data, bridge);
+            let content = match (uri, ws_idx.and_then(|i| data.workspaces.get(i))) {
+                ("wepost://workspace/overview", Some(ws)) => json!({
+                    "workspaceId": ws.id,
+                    "name": ws.name,
+                    "requestCount": ws.nodes.iter().filter(|n| n.is_request()).count(),
+                    "folderCount": ws.nodes.iter().filter(|n| !n.is_request()).count(),
+                    "activeEnvId": ws.active_env_id,
+                    "environments": ws.envs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()
+                })
+                .to_string(),
+                ("wepost://workspace/field-notes", Some(ws)) => {
+                    serde_json::to_string_pretty(&ws.shared_field_notes).unwrap_or_else(|_| "{}".into())
+                }
+                ("wepost://workspace/environments", Some(ws)) => {
+                    let envs: Vec<Value> = ws
+                        .envs
+                        .iter()
+                        .map(|e| json!({ "id": e.id, "name": e.name, "vars": redact_env_vars(&e.vars) }))
+                        .collect();
+                    serde_json::to_string_pretty(&envs).unwrap_or_else(|_| "[]".into())
+                }
+                _ => {
+                    return JsonRpcOutcome::Response(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("Unknown resource URI: {uri}") }
+                    }));
+                }
+            };
+            JsonRpcOutcome::Response(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": content
+                    }]
+                }
+            }))
+        }
+        "prompts/list" => JsonRpcOutcome::Response(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": [
+                    {
+                        "name": "generate_assertions",
+                        "description": "Generate Rhai post-response assertions for the active WePost request based on its latest response"
+                    },
+                    {
+                        "name": "document_response_fields",
+                        "description": "Infer Chinese/English field descriptions from the active response JSON and save via update_field_notes"
+                    },
+                    {
+                        "name": "debug_failed_request",
+                        "description": "Inspect the active request config, environment, and latest response/error to diagnose failures"
+                    }
+                ]
+            }
+        })),
+        "prompts/get" => {
+            let pname = req
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let text = match pname {
+                "generate_assertions" => "Call get_active_context and get_last_response, then write thorough Rhai assertions (assertStatus, assertJsonPath) using set_request_scripts.",
+                "document_response_fields" => "Call get_last_response, inspect every JSON field in the response body, and call update_field_notes with concise descriptions.",
+                "debug_failed_request" => "Call get_active_context, get_request, and get_last_response to diagnose the root cause of the failure and suggest a fix.",
+                _ => {
+                    return JsonRpcOutcome::Response(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("Unknown prompt: {pname}") }
+                    }));
+                }
+            };
+            JsonRpcOutcome::Response(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "messages": [{
+                        "role": "user",
+                        "content": { "type": "text", "text": text }
+                    }]
+                }
+            }))
+        }
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(Value::Null);
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let mut data = load_app_data();
+
+            // Serialize read-modify-write tool calls and offload blocking disk I/O off Tokio workers
+            let _rmw_guard = mcp_rmw_lock().lock().await;
+            let mut data = tokio::task::spawn_blocking(load_app_data)
+                .await
+                .unwrap_or_default();
             let ws_idx = find_active_ws_idx(&data, bridge);
 
             let (text_out, is_error) = execute_mcp_tool(tool, &args, &mut data, ws_idx, bridge).await;
@@ -1249,12 +1448,15 @@ async fn execute_mcp_tool(
                         )
                         .await
                     } else {
-                        execute_request(
+                        execute_request_with_options(
                             node,
                             env,
                             data.proxy_mode.clone(),
                             data.proxy_config.clone(),
                             &data.cookies,
+                            data.timeout_secs,
+                            data.verify_ssl,
+                            None,
                         )
                         .await
                     };
@@ -1264,6 +1466,24 @@ async fn execute_mcp_tool(
                         .unwrap_or(0);
                     match res {
                         Ok(r) => {
+                            let (ret_body, body_truncated) =
+                                if r.formatted_body.len() > MAX_MCP_RETURN_BODY_BYTES {
+                                    let mut cut = MAX_MCP_RETURN_BODY_BYTES;
+                                    while cut > 0 && !r.formatted_body.is_char_boundary(cut) {
+                                        cut -= 1;
+                                    }
+                                    (
+                                        format!(
+                                            "{}\n/* [MCP truncated at {} bytes of {}] */",
+                                            &r.formatted_body[..cut],
+                                            cut,
+                                            r.formatted_body.len()
+                                        ),
+                                        true,
+                                    )
+                                } else {
+                                    (r.formatted_body.clone(), false)
+                                };
                             let snap = CachedResponseSnapshot {
                                 req_id: rid.clone(),
                                 req_name,
@@ -1292,8 +1512,9 @@ async fn execute_mcp_tool(
                                     "statusText": r.status_text,
                                     "durationMs": r.duration_ms,
                                     "sizeBytes": r.size_bytes,
+                                    "truncated": body_truncated,
                                     "headers": redact_response_headers(&r.headers),
-                                    "body": r.formatted_body
+                                    "body": ret_body
                                 }))
                                 .unwrap_or_default(),
                                 false,

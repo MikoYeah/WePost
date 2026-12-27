@@ -1037,15 +1037,24 @@ fn build_reqwest_client(
     proxy_mode: &str,
     proxy_config: &ProxyConfig,
     proxy_url_opt: Option<&str>,
-    clamped_timeout: u64,
     verify_ssl: bool,
     pool_max_idle: usize,
 ) -> Result<reqwest::Client, String> {
     let mut client_builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(!verify_ssl)
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(clamped_timeout))
         .pool_max_idle_per_host(pool_max_idle);
+
+    // Optional enterprise custom CA certificate via WEPOST_CA_CERT_PEM
+    if let Ok(ca_path) = std::env::var("WEPOST_CA_CERT_PEM") {
+        let p = ca_path.trim();
+        if !p.is_empty()
+            && let Ok(pem) = std::fs::read(p)
+            && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
+        {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+    }
 
     if proxy_mode == "direct" {
         client_builder = client_builder.no_proxy();
@@ -1066,6 +1075,129 @@ fn build_reqwest_client(
     client_builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+/// Generates a RFC 7636 PKCE (code_verifier, S256 code_challenge) pair for OAuth 2.0 Authorization Code flow.
+pub fn generate_pkce_pair() -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let mut raw = Vec::with_capacity(48);
+    raw.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    raw.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    raw.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let verifier = crate::toolbox::base64_encode(&raw)
+        .replace('+', "-")
+        .replace('/', "_")
+        .replace('=', "");
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = crate::toolbox::base64_encode(&digest)
+        .replace('+', "-")
+        .replace('/', "_")
+        .replace('=', "");
+    (verifier, challenge)
+}
+
+/// Formats current UTC time as AWS SigV4 `x-amz-date` (`YYYYMMDDTHHMMSSZ`).
+pub fn utc_now_amz_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let hh = day_secs / 3600;
+    let mm = (day_secs % 3600) / 60;
+    let ss = day_secs % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+/// Computes AWS Signature Version 4 `Authorization` + `x-amz-date` headers.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_aws_sigv4_headers(
+    method: &str,
+    url: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    service: &str,
+    payload: &[u8],
+    amz_date: &str,
+) -> Result<Vec<(String, String)>, String> {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    type HmacSha256 = Hmac<Sha256>;
+
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("无效 URL: {e}"))?;
+    let host = parsed.host_str().ok_or_else(|| "URL 缺少主机名".to_string())?;
+    let host_header = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    let canonical_uri = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let mut q_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (url_encode_component(&k), url_encode_component(&v)))
+        .collect();
+    q_pairs.sort();
+    let canonical_query = q_pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let payload_hash = hex::encode(Sha256::digest(payload));
+    let canonical_headers = format!("host:{host_header}\nx-amz-date:{amz_date}\n");
+    let signed_headers = "host;x-amz-date";
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        canonical_uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers,
+        payload_hash
+    );
+
+    let date_stamp = amz_date.get(..8).unwrap_or(amz_date);
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+
+    let hmac_sign = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+        m.update(data);
+        m.finalize().into_bytes().to_vec()
+    };
+    let k_date = hmac_sign(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sign(&k_date, region.as_bytes());
+    let k_service = hmac_sign(&k_region, service.as_bytes());
+    let k_signing = hmac_sign(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sign(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    Ok(vec![
+        ("x-amz-date".to_string(), amz_date.to_string()),
+        ("x-amz-content-sha256".to_string(), payload_hash),
+        ("Authorization".to_string(), authorization),
+    ])
 }
 
 async fn fetch_oauth2_token(
@@ -1151,7 +1283,7 @@ pub async fn execute_request(
     proxy_config: ProxyConfig,
     cookies: &[CookieRecord],
 ) -> Result<HttpResponseData, String> {
-    execute_request_with_options(node, env, proxy_mode, proxy_config, cookies, 30, false, None)
+    execute_request_with_options(node, env, proxy_mode, proxy_config, cookies, 30, true, None)
         .await
 }
 
@@ -1182,10 +1314,11 @@ pub async fn execute_request_with_options(
     let clamped_timeout = timeout_secs.clamp(5, 300);
     let (proxy_used_label, proxy_url_opt) = proxy_label_and_url(&proxy_mode, &proxy_config)?;
 
-    // Check CLIENT_POOL before constructing ClientBuilder (keyed on clamped timeout + hashed proxy creds)
+    // Check CLIENT_POOL without coupling timeout so keep-alive connections are reused across timeouts.
     let cred_hash = sha256_hex(&[&proxy_config.username, &proxy_config.password]);
+    let ca_env = std::env::var("WEPOST_CA_CERT_PEM").unwrap_or_default();
     let pool_key = format!(
-        "{proxy_mode}|{}|{}|{}|{}|{}|{verify_ssl}|{clamped_timeout}",
+        "{proxy_mode}|{}|{}|{}|{}|{}|{verify_ssl}|{ca_env}",
         proxy_config.scheme.trim(),
         proxy_config.host.trim(),
         proxy_config.port.trim(),
@@ -1194,14 +1327,22 @@ pub async fn execute_request_with_options(
     );
     static CLIENT_POOL: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
     let pool = CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let client = if let Some(cached) = pool.lock().ok().and_then(|m| m.get(&pool_key).cloned()) {
+    let client = if proxy_mode == "auto" {
+        // Auto system proxy may switch dynamically (VPN/Wi-Fi); reuse pooled client only for direct/manual
+        build_reqwest_client(
+            &proxy_mode,
+            &proxy_config,
+            proxy_url_opt.as_deref(),
+            verify_ssl,
+            16,
+        )?
+    } else if let Some(cached) = pool.lock().ok().and_then(|m| m.get(&pool_key).cloned()) {
         cached
     } else {
         let built = build_reqwest_client(
             &proxy_mode,
             &proxy_config,
             proxy_url_opt.as_deref(),
-            clamped_timeout,
             verify_ssl,
             16,
         )?;
@@ -1217,7 +1358,9 @@ pub async fn execute_request_with_options(
     let body_type = node.body_type_str();
     let is_form_data = !is_gql && body_type == "form-data";
 
-    let mut req_builder = client.request(method.clone(), &url_with_params);
+    let mut req_builder = client
+        .request(method.clone(), &url_with_params)
+        .timeout(Duration::from_secs(clamped_timeout));
     let mut sent_headers: Vec<(String, String)> = Vec::new();
     let mut has_ct = false;
     let mut has_auth_hdr = false;
@@ -1335,6 +1478,7 @@ pub async fn execute_request_with_options(
 
     let mut request_body_bytes = 0usize;
     let mut request_body_preview: Option<String> = None;
+    let mut sigv4_payload: Vec<u8> = Vec::new();
     if is_gql {
         let query = resolve_template(node.body_str(), &vars);
         let vars_raw = node
@@ -1351,6 +1495,7 @@ pub async fn execute_request_with_options(
         }
         request_body_bytes = payload.len();
         request_body_preview = Some(payload.chars().take(4096).collect());
+        sigv4_payload = payload.as_bytes().to_vec();
         req_builder = req_builder.body(payload);
     } else if body_type != "none" {
         if body_type == "urlencoded" {
@@ -1375,6 +1520,7 @@ pub async fn execute_request_with_options(
             let joined = encoded.join("&");
             request_body_bytes = joined.len();
             request_body_preview = Some(joined.chars().take(4096).collect());
+            sigv4_payload = joined.as_bytes().to_vec();
             req_builder = req_builder.body(joined);
         } else if body_type == "form-data" {
             let boundary = format!("----WePostBoundary{}", crate::model::new_id().replace('-', ""));
@@ -1415,6 +1561,7 @@ pub async fn execute_request_with_options(
             req_builder = req_builder.header("Content-Type", ct_val);
             request_body_bytes = multipart_bytes.len();
             request_body_preview = Some(format!("[multipart/form-data · {} 字节]", multipart_bytes.len()));
+            sigv4_payload = multipart_bytes.clone();
             req_builder = req_builder.body(multipart_bytes);
         } else {
             let raw_body = resolve_template(node.body_str(), &vars);
@@ -1431,29 +1578,64 @@ pub async fn execute_request_with_options(
             if !body.is_empty() {
                 request_body_preview = Some(body.chars().take(4096).collect());
             }
+            sigv4_payload = body.as_bytes().to_vec();
             req_builder = req_builder.body(body);
         }
     }
 
-    let prepare_ms = total_start.elapsed().as_millis() as u64;
-    let mut dns_ms: Option<u64> = None;
-    // Only run manual DNS probe in direct mode (never leak host lookups when using auto/manual proxy)
-    if proxy_mode == "direct"
-        && let Ok(parsed) = reqwest::Url::parse(&url_with_params)
-        && let Some(host) = parsed.host_str()
-        && host.parse::<std::net::IpAddr>().is_err()
+    // Apply AWS SigV4 after body bytes are finalized so payload SHA-256 matches the wire payload.
+    if let Some(auth) = &node.auth
+        && auth.auth_type == "awsv4"
+        && !has_auth_hdr
     {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let dns_start = Instant::now();
-        if let Ok(Ok(_)) = tokio::time::timeout(
-            Duration::from_millis(1200),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        {
-            dns_ms = Some(dns_start.elapsed().as_millis() as u64);
+        let access_key = resolve_template(auth.aws_access_key.as_deref().unwrap_or(""), &vars);
+        let secret_key = resolve_template(auth.aws_secret_key.as_deref().unwrap_or(""), &vars);
+        let session_tok = resolve_template(auth.aws_session_token.as_deref().unwrap_or(""), &vars);
+        let region_raw = resolve_template(auth.aws_region.as_deref().unwrap_or(""), &vars);
+        let service_raw = resolve_template(auth.aws_service.as_deref().unwrap_or(""), &vars);
+        let region = if region_raw.trim().is_empty() {
+            "us-east-1"
+        } else {
+            region_raw.trim()
+        };
+        let service = if service_raw.trim().is_empty() {
+            "execute-api"
+        } else {
+            service_raw.trim()
+        };
+        if !access_key.trim().is_empty() && !secret_key.trim().is_empty() {
+            let amz_date = utc_now_amz_date();
+            let sig_headers = compute_aws_sigv4_headers(
+                method.as_str(),
+                &url_with_params,
+                access_key.trim(),
+                secret_key.trim(),
+                region,
+                service,
+                &sigv4_payload,
+                &amz_date,
+            )?;
+            for (hk, hv) in sig_headers {
+                let display_val = if hk.eq_ignore_ascii_case("authorization") {
+                    redact_secret(&hv)
+                } else {
+                    hv.clone()
+                };
+                sent_headers.push((hk.clone(), display_val));
+                req_builder = req_builder.header(hk, hv);
+            }
+            if !session_tok.trim().is_empty() {
+                sent_headers.push((
+                    "x-amz-security-token".to_string(),
+                    redact_secret(session_tok.trim()),
+                ));
+                req_builder = req_builder.header("x-amz-security-token", session_tok.trim());
+            }
         }
     }
+
+    let prepare_ms = total_start.elapsed().as_millis() as u64;
+    let dns_ms: Option<u64> = None;
 
     let send_start = Instant::now();
     let mut resp = req_builder
@@ -1703,11 +1885,11 @@ pub fn build_curl_command(node: &TreeNode, env: Option<&EnvConfig>) -> String {
     let resolve = |s: &str| resolve_template(s, &vars);
     let esc_sq = |s: &str| s.replace('\'', "'\\''");
     let final_url = build_final_url(node, &vars).unwrap_or_else(|_| resolve(node.url_str()));
-    let method_upper = node.method_str().to_uppercase();
+    let method_upper = sanitize_http_method(&node.method_str().to_uppercase());
     let body_type = node.body_type_str();
     let is_form_data = body_type == "form-data";
 
-    let mut parts = vec![format!("curl -X {}", method_upper)];
+    let mut parts = vec![format!("curl -X '{}'", esc_sq(&method_upper))];
     parts.push(format!("'{}'", esc_sq(&final_url)));
 
     let mut has_auth = false;
@@ -1822,7 +2004,6 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
         proxy = proxy.basic_auth(&proxy_config.username, &proxy_config.password);
     }
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
         .no_proxy()
         .proxy(proxy)
         .connect_timeout(Duration::from_secs(6))
@@ -1920,12 +2101,42 @@ fn is_trusted_release_url(url: &str) -> bool {
         || url.starts_with("https://release-assets.githubusercontent.com/")
 }
 
+fn sanitize_http_method(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if cleaned.is_empty() {
+        "GET".to_string()
+    } else {
+        cleaned.to_ascii_uppercase()
+    }
+}
+
 fn sanitize_release_filename(filename: &str) -> Result<String, String> {
     let safe = std::path::Path::new(filename)
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .ok_or_else(|| "无效的安装包文件名".to_string())?;
+    if !safe
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("安全拦截：安装包文件名包含非法字符".to_string());
+    }
+    let lc = safe.to_ascii_lowercase();
+    let allowed_ext = lc.ends_with(".dmg")
+        || lc.ends_with(".exe")
+        || lc.ends_with(".msi")
+        || lc.ends_with(".deb")
+        || lc.ends_with(".appimage")
+        || lc.ends_with(".tar.gz")
+        || lc.ends_with(".zip");
+    if !allowed_ext {
+        return Err("安全拦截：不支持的安装包扩展名".to_string());
+    }
     Ok(safe.to_string())
 }
 
@@ -2023,14 +2234,13 @@ set -e
 DMG="$1"
 TARGET="$2"
 PARENT_PID="$3"
-MNT="/tmp/wepost_upd_$$"
-mkdir -p "$MNT"
+MNT="$(mktemp -d "${TMPDIR:-/tmp}/wepost_upd_XXXXXX")"
 cleanup() {
   hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || true
   rmdir "$MNT" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   kill -0 "$PARENT_PID" 2>/dev/null || break
   sleep 0.2
 done
@@ -2045,11 +2255,19 @@ if [ -z "$SRC_APP" ]; then
 fi
 DEST_DIR="$(dirname "$TARGET")"
 if [ -w "$DEST_DIR" ] || ([ -e "$TARGET" ] && [ -w "$TARGET" ]); then
-  rm -rf "$TARGET.new"
+  rm -rf "$TARGET.new" "$TARGET.bak"
   ditto "$SRC_APP" "$TARGET.new"
-  rm -rf "$TARGET"
-  mv "$TARGET.new" "$TARGET"
-  xattr -cr "$TARGET" >/dev/null 2>&1 || true
+  if [ -e "$TARGET" ]; then
+    mv "$TARGET" "$TARGET.bak"
+  fi
+  if mv "$TARGET.new" "$TARGET"; then
+    rm -rf "$TARGET.bak"
+  else
+    [ -e "$TARGET.bak" ] && mv "$TARGET.bak" "$TARGET"
+    cleanup
+    open "$DMG"
+    exit 1
+  fi
   cleanup
   open -n "$TARGET"
 else
@@ -2079,9 +2297,16 @@ fi
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()
+        // Invoke installer directly (no cmd.exe shell parsing); pass /S for silent update & auto-relaunch.
+        let mut cmd = std::process::Command::new(path);
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            cmd.arg("/S");
+        }
+        cmd.spawn()
             .map_err(|e| format!("启动安装程序失败: {e}"))?;
         return Ok(true);
     }
@@ -2107,7 +2332,17 @@ pub async fn download_release_asset(
     }
     let safe_filename = sanitize_release_filename(filename)?;
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("更新下载重定向次数过多")
+        } else if is_trusted_release_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("安全拦截：更新包重定向到非信任域名")
+        }
+    });
     let client = reqwest::Client::builder()
+        .redirect(redirect_policy)
         .timeout(Duration::from_secs(300))
         .user_agent(format!("WePost/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -2124,6 +2359,31 @@ pub async fn download_release_asset(
         total.store(len, Ordering::Relaxed);
     }
 
+    // Attempt to fetch sibling SHA256SUMS.txt from the same release for cryptographic integrity verification
+    let expected_sha256: Option<String> = if let Some(slash) = url.rfind('/') {
+        let sums_url = format!("{}/SHA256SUMS.txt", &url[..slash]);
+        if is_trusted_release_url(&sums_url)
+            && let Ok(sresp) = client.get(&sums_url).timeout(Duration::from_secs(10)).send().await
+            && sresp.status().is_success()
+            && let Ok(text) = sresp.text().await
+        {
+            text.lines().find_map(|line| {
+                let mut it = line.split_whitespace();
+                let hash = it.next()?;
+                let fname = it.next()?.trim_start_matches('*');
+                if fname == safe_filename && hash.len() == 64 {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
     let path = dir.join(&safe_filename);
     let part_path = dir.join(format!("{safe_filename}.part"));
@@ -2131,16 +2391,19 @@ pub async fn download_release_asset(
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
     let dir_bg = dir.clone();
     let part_bg = part_path.clone();
-    let writer_handle = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use sha2::{Digest, Sha256};
         let _ = std::fs::create_dir_all(&dir_bg);
         let mut file = std::fs::File::create(&part_bg)
             .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+        let mut hasher = Sha256::new();
         while let Some(buf) = chunk_rx.blocking_recv() {
+            hasher.update(&buf);
             file.write_all(&buf)
                 .map_err(|e| format!("写入安装包失败: {e}"))?;
         }
         file.flush().map_err(|e| format!("写入安装包失败: {e}"))?;
-        Ok(())
+        Ok(hex::encode(hasher.finalize()))
     });
 
     let mut stream = resp.bytes_stream();
@@ -2172,10 +2435,22 @@ pub async fn download_release_asset(
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part_rm)).await;
         return Err(err);
     }
-    if let Err(err) = write_res {
+    let actual_sha256 = match write_res {
+        Ok(h) => h,
+        Err(err) => {
+            let part_rm = part_path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part_rm)).await;
+            return Err(err);
+        }
+    };
+    if let Some(expected) = expected_sha256
+        && actual_sha256 != expected
+    {
         let part_rm = part_path.clone();
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part_rm)).await;
-        return Err(err);
+        return Err(format!(
+            "安全拦截：安装包 SHA-256 校验失败（期望 {expected}，实际 {actual_sha256}）"
+        ));
     }
 
     let part_mv = part_path.clone();
@@ -2273,8 +2548,7 @@ pub async fn run_load_benchmark(
         &proxy_mode,
         &proxy_config,
         proxy_url_opt.as_deref(),
-        30,
-        false,
+        true,
         conc,
     ) else {
         return empty_fail();
@@ -2490,21 +2764,29 @@ pub async fn run_load_benchmark(
         }));
     }
 
-    let mut latencies = Vec::with_capacity(total);
+    let mut ok_latencies = Vec::with_capacity(total);
+    let mut all_latencies = Vec::with_capacity(total);
     let mut ok = 0usize;
     let mut fail = 0usize;
     for h in handles {
         if let Ok((is_ok, ms)) = h.await {
             if is_ok {
                 ok += 1;
+                ok_latencies.push(ms);
             } else {
                 fail += 1;
             }
-            latencies.push(ms);
+            all_latencies.push(ms);
         } else {
             fail += 1;
         }
     }
+    // Use successful request latencies when available so fast error rejects don't distort p50/p95/p99
+    let mut latencies = if ok_latencies.is_empty() {
+        all_latencies
+    } else {
+        ok_latencies
+    };
     let total_ms = started.elapsed().as_millis().max(1) as u64;
     latencies.sort_unstable();
     let min_ms = *latencies.first().unwrap_or(&0);
@@ -2684,7 +2966,12 @@ mod tests {
         assert!(is_trusted_release_url("https://release-assets.githubusercontent.com/file"));
         assert!(!is_trusted_release_url("https://evil.example.com/WePost.dmg"));
 
-        assert_eq!(sanitize_release_filename("../../etc/passwd").unwrap(), "passwd");
+        assert_eq!(
+            sanitize_release_filename("../../WePost-3.0.8-macos-arm64.dmg").unwrap(),
+            "WePost-3.0.8-macos-arm64.dmg"
+        );
+        assert!(sanitize_release_filename("../../etc/passwd").is_err());
+        assert!(sanitize_release_filename("evil&cmd.exe").is_err());
         assert!(sanitize_release_filename("..").is_err());
 
         let x64_only = vec![serde_json::json!({

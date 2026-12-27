@@ -142,6 +142,7 @@ impl AiStreamAccumulator {
 
     fn record_event(&mut self, elapsed_ms: u64, kind: &str, preview: String) {
         self.metrics.chunk_count += 1;
+        let is_critical_tail = matches!(kind, "usage" | "done" | "tool");
         if self.metrics.events.len() < MAX_RECORDED_EVENTS {
             let trimmed: String = preview.chars().take(180).collect();
             self.metrics.events.push(AiSseEventItem {
@@ -150,6 +151,17 @@ impl AiStreamAccumulator {
                 kind: kind.to_string(),
                 preview: trimmed,
             });
+        } else if is_critical_tail {
+            // Preserve tail usage/done/tool frames even after hitting the 600-event cap
+            let trimmed: String = preview.chars().take(180).collect();
+            if let Some(last_slot) = self.metrics.events.last_mut() {
+                *last_slot = AiSseEventItem {
+                    seq: self.metrics.chunk_count,
+                    elapsed_ms,
+                    kind: kind.to_string(),
+                    preview: trimmed,
+                };
+            }
         }
     }
 
@@ -649,7 +661,160 @@ impl AiStreamAccumulator {
         {
             self.metrics.cached_tokens = Some(cached);
         }
+        self.metrics.estimated_cost_usd = estimate_llm_cost_usd(
+            self.metrics
+                .model
+                .as_deref()
+                .or(self.metrics.requested_model.as_deref()),
+            self.metrics.prompt_tokens,
+            self.metrics.completion_tokens,
+            self.metrics.cached_tokens,
+        );
     }
+}
+
+/// Estimates USD cost per completion using approximate public per-1M token list pricing.
+pub fn estimate_llm_cost_usd(
+    model: Option<&str>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+) -> Option<f64> {
+    let m = model?.to_ascii_lowercase();
+    let (in_per_m, out_per_m, cache_discount): (f64, f64, f64) =
+        if m.contains("gpt-4o-mini") || m.contains("gpt-4.1-mini") {
+            (0.15, 0.60, 0.50)
+        } else if m.contains("gpt-4o") || m.contains("gpt-4.1") {
+            (2.50, 10.00, 0.50)
+        } else if m.contains("o3-mini") || m.contains("o4-mini") {
+            (1.10, 4.40, 0.50)
+        } else if m.contains("claude-3-5-haiku") || m.contains("claude-haiku") {
+            (0.80, 4.00, 0.10)
+        } else if m.contains("claude-3-5-sonnet")
+            || m.contains("claude-3-7-sonnet")
+            || m.contains("claude-sonnet-4")
+        {
+            (3.00, 15.00, 0.10)
+        } else if m.contains("claude-opus") {
+            (15.00, 75.00, 0.10)
+        } else if m.contains("gemini-2.5-flash") || m.contains("gemini-2.0-flash") {
+            (0.15, 0.60, 0.25)
+        } else if m.contains("gemini-2.5-pro") || m.contains("gemini-1.5-pro") {
+            (1.25, 10.00, 0.25)
+        } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+            (0.55, 2.19, 0.25)
+        } else if m.contains("deepseek-chat") || m.contains("deepseek-v3") {
+            (0.27, 1.10, 0.25)
+        } else if m.contains("qwen-max") {
+            (1.60, 6.40, 0.50)
+        } else if m.contains("qwen-plus") || m.contains("qwen-turbo") {
+            (0.40, 1.20, 0.50)
+        } else {
+            return None;
+        };
+
+    let p = prompt_tokens.unwrap_or(0) as f64;
+    let cached = (cached_tokens.unwrap_or(0) as f64).min(p);
+    let uncached = (p - cached).max(0.0);
+    let c = completion_tokens.unwrap_or(0) as f64;
+    let usd = (uncached * in_per_m + cached * in_per_m * cache_discount + c * out_per_m) / 1_000_000.0;
+    Some(usd)
+}
+
+/// Multi-model / multi-prompt parallel Evaluation Matrix runner (AI-Native Eval Matrix).
+#[derive(Debug, Clone)]
+pub struct EvalMatrixTarget {
+    pub label: String,
+    pub model_name: String,
+    pub node: crate::model::TreeNode,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvalMatrixRow {
+    pub label: String,
+    pub model: String,
+    pub status: u16,
+    pub duration_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
+    pub total_tokens: Option<u64>,
+    pub estimated_cost_usd: Option<f64>,
+    pub content: String,
+    pub error: Option<String>,
+}
+
+/// Runs the same prompt concurrently against multiple LLM targets and collects side-by-side latency/token/cost metrics.
+pub async fn run_eval_matrix(
+    targets: Vec<EvalMatrixTarget>,
+    env: Option<crate::model::EnvConfig>,
+    proxy_mode: String,
+    proxy_config: crate::model::ProxyConfig,
+    cookies: Vec<crate::model::CookieRecord>,
+    timeout_secs: u64,
+    verify_ssl: bool,
+) -> Vec<EvalMatrixRow> {
+    let mut handles = Vec::with_capacity(targets.len());
+    for t in targets {
+        let env_c = env.clone();
+        let pm = proxy_mode.clone();
+        let pc = proxy_config.clone();
+        let ck = cookies.clone();
+        handles.push(tokio::spawn(async move {
+            let res = crate::http_engine::execute_request_with_options(
+                t.node,
+                env_c,
+                pm,
+                pc,
+                &ck,
+                timeout_secs,
+                verify_ssl,
+                None,
+            )
+            .await;
+            match res {
+                Ok(resp) => {
+                    let ai = resp.ai_metrics.as_ref();
+                    let content = ai
+                        .map(|m| m.content_text.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| resp.formatted_body.clone());
+                    EvalMatrixRow {
+                        label: t.label,
+                        model: ai
+                            .and_then(|m| m.model.clone())
+                            .unwrap_or(t.model_name),
+                        status: resp.status,
+                        duration_ms: resp.duration_ms,
+                        ttft_ms: ai.and_then(|m| m.ttft_ms),
+                        tokens_per_sec: ai.and_then(|m| m.tokens_per_sec),
+                        total_tokens: ai.and_then(|m| m.total_tokens),
+                        estimated_cost_usd: ai.and_then(|m| m.estimated_cost_usd),
+                        content,
+                        error: None,
+                    }
+                }
+                Err(e) => EvalMatrixRow {
+                    label: t.label,
+                    model: t.model_name,
+                    status: 0,
+                    duration_ms: 0,
+                    ttft_ms: None,
+                    tokens_per_sec: None,
+                    total_tokens: None,
+                    estimated_cost_usd: None,
+                    content: String::new(),
+                    error: Some(e),
+                },
+            }
+        }));
+    }
+    let mut rows = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            rows.push(r);
+        }
+    }
+    rows
 }
 
 /// Safe prefix byte length leaving up to `keep_tail` chars buffered for cross-chunk tag matching.

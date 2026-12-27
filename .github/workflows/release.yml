@@ -1,4 +1,4 @@
-name: Release WePost Installers (Windows NSIS & Linux DEB)
+name: Release WePost Installers (macOS, Windows, Linux & CLI)
 
 on:
   push:
@@ -7,32 +7,165 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-14
+          - arch: x64
+            target: x86_64-apple-darwin
+            runner: macos-14
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package, sign, and notarize macOS .app & .dmg
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.1.0"; fi
+          mkdir -p dist/stage/WePost.app/Contents/MacOS dist/stage/WePost.app/Contents/Resources
+          cp "target/${{ matrix.target }}/release/WePost" dist/stage/WePost.app/Contents/MacOS/WePost
+          chmod 755 dist/stage/WePost.app/Contents/MacOS/WePost
+          cp LICENSE dist/stage/WePost.app/Contents/Resources/LICENSE
+          if [ -f assets/icons/icon.icns ]; then
+            cp assets/icons/icon.icns dist/stage/WePost.app/Contents/Resources/icon.icns
+          fi
+          cat > dist/stage/WePost.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>WePost</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundleIdentifier</key><string>com.wepost.gpui</string>
+            <key>CFBundleName</key><string>WePost</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Import Developer ID certificate into a temporary build keychain when configured
+          if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/wepost-build.keychain-db"
+            KEYCHAIN_PWD="$(uuidgen)"
+            CERT_PATH="$RUNNER_TEMP/wepost-cert.p12"
+            echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+            codesign --force --deep --options runtime --entitlements packaging/entitlements.plist \
+              --timestamp --sign "$APPLE_SIGNING_IDENTITY" dist/stage/WePost.app
+            codesign --verify --deep --strict --verbose=2 dist/stage/WePost.app
+
+            if [ -f "target/${{ matrix.target }}/release/wepost-cli" ]; then
+              codesign --force --options runtime --timestamp \
+                --sign "$APPLE_SIGNING_IDENTITY" "target/${{ matrix.target }}/release/wepost-cli"
+            fi
+          fi
+
+          DMG_PATH="dist/WePost-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          ln -s /Applications dist/stage/Applications
+          hdiutil create -volname "WePost ${VERSION}" -srcfolder dist/stage -ov -format UDZO "$DMG_PATH"
+          rm -rf dist/stage
+
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+              xcrun notarytool submit "$DMG_PATH" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+              xcrun stapler validate "$DMG_PATH"
+              spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
+            fi
+          fi
+
+          if [ -f "target/${{ matrix.target }}/release/wepost-cli" ]; then
+            tar -czf "dist/wepost-cli-${VERSION}-macos-${{ matrix.arch }}.tar.gz" -C "target/${{ matrix.target }}/release" wepost-cli
+          fi
+      - name: Cleanup temporary macOS signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/wepost-cert.p12"
+          if [ -f "$RUNNER_TEMP/wepost-build.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/wepost-build.keychain-db" || true
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wepost-macos-${{ matrix.arch }}
+          path: dist/*
+
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Build release binaries
+        run: cargo build --release --locked
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis -y --no-progress
-      - name: Build Windows NSIS Installer (.exe)
+      - name: Build & sign Windows NSIS Installer (.exe)
         shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
-          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "3.0.8" }
+          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "3.1.0" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $pfxPath = $null
+          $signtool = $null
+          if ($env:WINDOWS_CERT_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "wepost-codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\release\WePost.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign WePost.exe" }
+            if (Test-Path "target\release\wepost-cli.exe") {
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\release\wepost-cli.exe"
+              if ($LASTEXITCODE -ne 0) { throw "Failed to sign wepost-cli.exe" }
+            }
+          }
+
           $nsi = @"
           !include "MUI2.nsh"
           Name "WePost $version"
           OutFile "dist\WePost-$version-windows-x64-setup.exe"
-          InstallDir "`$PROGRAMFILES64\WePost"
-          RequestExecutionLevel admin
+          InstallDir "`$LOCALAPPDATA\Programs\WePost"
+          RequestExecutionLevel user
           !define MUI_ICON "assets\icons\icon.ico"
           !define MUI_UNICON "assets\icons\icon.ico"
           !insertmacro MUI_PAGE_DIRECTORY
@@ -41,19 +174,36 @@ jobs:
           !insertmacro MUI_UNPAGE_INSTFILES
           !insertmacro MUI_LANGUAGE "SimpChinese"
           !insertmacro MUI_LANGUAGE "English"
+          Function .onInit
+            ; Wait up to 8s for running WePost.exe to exit cleanly during auto-update
+            StrCpy `$0 0
+          wait_loop:
+            nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq WePost.exe" | find /I "WePost.exe"'
+            Pop `$1
+            Pop `$2
+            IntCmp `$1 0 still_running wait_done wait_done
+          still_running:
+            Sleep 400
+            IntOp `$0 `$0 + 1
+            IntCmp `$0 20 wait_done wait_loop wait_done
+          wait_done:
+          FunctionEnd
           Section "WePost"
             SetOutPath "`$INSTDIR"
             File "target\release\WePost.exe"
             File "assets\icons\icon.ico"
+            File "LICENSE"
             WriteUninstaller "`$INSTDIR\Uninstall.exe"
             CreateDirectory "`$SMPROGRAMS\WePost"
             CreateShortcut "`$SMPROGRAMS\WePost\WePost.lnk" "`$INSTDIR\WePost.exe" "" "`$INSTDIR\icon.ico"
             CreateShortcut "`$SMPROGRAMS\WePost\Uninstall WePost.lnk" "`$INSTDIR\Uninstall.exe"
             CreateShortcut "`$DESKTOP\WePost.lnk" "`$INSTDIR\WePost.exe" "" "`$INSTDIR\icon.ico"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayName" "WePost"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayVersion" "$version"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "Publisher" "MikoYeah"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "UninstallString" "`$INSTDIR\Uninstall.exe"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayName" "WePost"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "DisplayVersion" "$version"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "Publisher" "MikoYeah"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost" "UninstallString" "`$INSTDIR\Uninstall.exe"
+            IfSilent 0 +2
+              Exec '"`$INSTDIR\WePost.exe"'
           SectionEnd
           Section "Uninstall"
             Delete "`$DESKTOP\WePost.lnk"
@@ -62,26 +212,43 @@ jobs:
             RMDir "`$SMPROGRAMS\WePost"
             Delete "`$INSTDIR\WePost.exe"
             Delete "`$INSTDIR\icon.ico"
+            Delete "`$INSTDIR\LICENSE"
             Delete "`$INSTDIR\Uninstall.exe"
             RMDir "`$INSTDIR"
-            DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost"
+            DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WePost"
           SectionEnd
           "@
           Set-Content -Path "installer.nsi" -Value $nsi -Encoding UTF8
           $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
           if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
           & $makensis installer.nsi
-      - uses: actions/upload-artifact@v4
+          $setupExe = "dist\WePost-$version-windows-x64-setup.exe"
+          if ($pfxPath -and $signtool) {
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setupExe
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign setup installer" }
+            & $signtool verify /pa /v $setupExe
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed" }
+          }
+          if (Test-Path "target\release\wepost-cli.exe") {
+            Compress-Archive -Path "target\release\wepost-cli.exe","LICENSE" -DestinationPath "dist\wepost-cli-$version-windows-x64.zip" -Force
+          }
+      - name: Cleanup temporary Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "wepost-codesign.pfx"
+          if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wepost-windows-x64-setup
-          path: dist/*-setup.exe
+          path: dist/*
 
   build-linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - name: Install GPUI Linux system libraries
         run: |
           sudo apt-get update
@@ -89,25 +256,46 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
             libvulkan-dev pkg-config dpkg-dev
-      - name: Build release binary
-        run: cargo build --release
-      - name: Package Linux .deb installer
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Package Linux .deb installer (with shlibdeps)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.0.8"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.1.0"; fi
           PKG="dist/wepost_${VERSION}_amd64"
-          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/128x128/apps"
+          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" \
+            "$PKG/usr/share/doc/wepost" \
+            "$PKG/usr/share/icons/hicolor/32x32/apps" \
+            "$PKG/usr/share/icons/hicolor/128x128/apps" \
+            "$PKG/usr/share/icons/hicolor/256x256/apps"
           cp target/release/WePost "$PKG/usr/bin/wepost"
           chmod 755 "$PKG/usr/bin/wepost"
-          if [ -f "assets/icons/128x128.png" ]; then
-            cp assets/icons/128x128.png "$PKG/usr/share/icons/hicolor/128x128/apps/wepost.png"
-          fi
+          cp LICENSE "$PKG/usr/share/doc/wepost/copyright"
+          [ -f "assets/icons/32x32.png" ] && cp assets/icons/32x32.png "$PKG/usr/share/icons/hicolor/32x32/apps/wepost.png"
+          [ -f "assets/icons/128x128.png" ] && cp assets/icons/128x128.png "$PKG/usr/share/icons/hicolor/128x128/apps/wepost.png"
+          [ -f "assets/icons/128x128@2x.png" ] && cp assets/icons/128x128@2x.png "$PKG/usr/share/icons/hicolor/256x256/apps/wepost.png"
+
+          mkdir -p debian
+          cat > debian/control <<EOF
+          Source: wepost
+          Package: wepost
+          Architecture: amd64
+          EOF
+          SHLIBS=$(dpkg-shlibdeps -O "$PKG/usr/bin/wepost" 2>/dev/null | sed 's/^shlibs:Depends=//')
+          rm -rf debian
+          EXTRA_DEPS="libvulkan1 | vulkan-icd, xdg-utils, unzip"
+          ALL_DEPS="${SHLIBS:+${SHLIBS}, }${EXTRA_DEPS}"
+          INSTALLED_KB=$(du -sk "$PKG" | awk '{print $1}')
+
           cat > "$PKG/DEBIAN/control" <<EOF
           Package: wepost
           Version: ${VERSION}
           Section: devel
           Priority: optional
           Architecture: amd64
+          Installed-Size: ${INSTALLED_KB}
+          Depends: ${ALL_DEPS}
+          Recommends: fonts-noto-cjk, mesa-vulkan-drivers
           Maintainer: MikoYeah <zhizhi8899678@gmail.com>
           Description: WePost — High-performance Pure Rust + GPUI native API client
           EOF
@@ -119,25 +307,64 @@ jobs:
           Icon=wepost
           Terminal=false
           Type=Application
+          StartupWMClass=WePost
           Categories=Development;Network;
           EOF
-          dpkg-deb --build "$PKG" "dist/WePost-${VERSION}-linux-amd64.deb"
-      - uses: actions/upload-artifact@v4
+          dpkg-deb --root-owner-group --build "$PKG" "dist/WePost-${VERSION}-linux-amd64.deb"
+          rm -rf "$PKG"
+          if [ -f "target/release/wepost-cli" ]; then
+            tar -czf "dist/wepost-cli-${VERSION}-linux-amd64.tar.gz" -C target/release wepost-cli
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wepost-linux-amd64-deb
-          path: dist/*.deb
+          path: dist/*
+
+  build-java-rpc-plugin:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Build Java RPC Fat JAR
+        working-directory: plugins/java-rpc
+        run: |
+          mvn -B package
+          mkdir -p ../../dist
+          cp target/wepost-plugin-java-rpc.jar ../../dist/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wepost-plugin-java-rpc
+          path: dist/wepost-plugin-java-rpc.jar
 
   publish-release:
-    needs: [build-windows, build-linux]
+    needs: [build-macos, build-windows, build-linux, build-java-rpc-plugin]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
         with:
           path: release-assets
           merge-multiple: true
-      - name: Upload Windows & Linux installers to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          rm -rf stage
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: release-assets/*
+      - name: Upload Release Assets to GitHub Release
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
         with:
           generate_release_notes: true
           files: release-assets/*

@@ -4603,6 +4603,7 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -6139,26 +6140,38 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wepost"
-version = "3.0.8"
+version = "3.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "bytes",
  "dirs",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "gpui",
  "gpui_platform",
+ "h2",
  "hex",
  "hmac 0.12.1",
+ "http",
  "md-5 0.10.6",
  "reqwest",
  "rfd",
  "rhai",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "tracing",
+ "unicode-segmentation",
  "uuid",
+ "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]

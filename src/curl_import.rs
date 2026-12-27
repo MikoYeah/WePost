@@ -1,23 +1,100 @@
 use crate::model::{new_id, AuthConfig, KVItem, TreeNode};
 use std::collections::HashMap;
 
-/// Tokenize a POSIX shell command line supporting single quotes, double quotes
-/// (preserving `\n`, `\t`, etc. inside double quotes for JSON payloads),
-/// POSIX `$'...'` ANSI-C strings, backslash escapes, and `\` line continuations.
+/// Unified detector for cURL commands (case-insensitive, supports `$ curl`, `curl.exe`, multiline).
+pub fn looks_like_curl(raw: &str) -> bool {
+    let mut s = raw.trim_start();
+    if let Some(rest) = s.strip_prefix('$') {
+        s = rest.trim_start();
+    }
+    let lower = s.to_ascii_lowercase();
+    for prefix in ["curl.exe", "curl"] {
+        if let Some(after) = lower.strip_prefix(prefix) {
+            return after.is_empty() || after.starts_with(|c: char| c.is_whitespace());
+        }
+    }
+    false
+}
+
+/// Normalize Windows cmd (`^\n`, `^"`) and PowerShell (`` `\n ``) Copy-as-cURL syntax before POSIX tokenization.
+fn preprocess_windows_curl(input: &str) -> String {
+    let mut s = input.trim_start().to_string();
+    if let Some(rest) = s.strip_prefix('$') {
+        s = rest.trim_start().to_string();
+    }
+    // Strip PowerShell backtick line continuations
+    let s = s.replace("`\r\n", " ").replace("`\n", " ");
+    // Detect Windows cmd Copy-as-cURL (`^\r\n`, `^\n`, or `^"` escaping)
+    let is_cmd_curl = s.contains("^\r\n") || s.contains("^\n") || s.contains("^\"");
+    if !is_cmd_curl {
+        return s;
+    }
+    let normalized = s.replace("^\r\n", " ").replace("^\n", " ");
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = String::with_capacity(normalized.len());
+    let mut i = 0;
+    while i < chars.len() {
+        // Chrome DevTools "Copy as cURL (cmd)" escapes inner quotes as `^\^"` or `\^"`
+        if i + 3 < chars.len()
+            && chars[i] == '^'
+            && chars[i + 1] == '\\'
+            && chars[i + 2] == '^'
+            && chars[i + 3] == '"'
+        {
+            out.push('\\');
+            out.push('"');
+            i += 4;
+        } else if i + 2 < chars.len()
+            && chars[i] == '\\'
+            && chars[i + 1] == '^'
+            && chars[i + 2] == '"'
+        {
+            out.push('\\');
+            out.push('"');
+            i += 3;
+        } else if chars[i] == '^' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '"' {
+                out.push('"');
+            } else if next == '^' {
+                out.push('^');
+            } else {
+                out.push(next);
+            }
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Tokenize a shell command line supporting POSIX quotes, `$'...'` ANSI-C strings (UTF-8 safe),
+/// backslash escapes, and Windows cmd (`^`) / PowerShell (`` ` ``) line continuations.
 fn shell_split(input: &str) -> Vec<String> {
-    let chars: Vec<char> = input.chars().collect();
+    let normalized = preprocess_windows_curl(input);
+    let chars: Vec<char> = normalized.chars().collect();
     let len = chars.len();
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut has_token = false;
     let mut i = 0usize;
 
+    let flush_raw_bytes = |raw_bytes: &mut Vec<u8>, dst: &mut String| {
+        if !raw_bytes.is_empty() {
+            dst.push_str(&String::from_utf8_lossy(raw_bytes));
+            raw_bytes.clear();
+        }
+    };
+
     while i < len {
         let ch = chars[i];
-        // POSIX ANSI-C quoting `$'...'`
+        // POSIX ANSI-C quoting `$'...'` with UTF-8 multi-byte preservation for `\xHH` & octal sequences
         if ch == '$' && i + 1 < len && chars[i + 1] == '\'' {
             has_token = true;
             i += 2;
+            let mut pending_bytes: Vec<u8> = Vec::new();
             while i < len {
                 let c = chars[i];
                 if c == '\'' {
@@ -28,46 +105,57 @@ fn shell_split(input: &str) -> Vec<String> {
                     i += 1;
                     match chars[i] {
                         'n' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\n');
                             i += 1;
                         }
                         'r' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\r');
                             i += 1;
                         }
                         't' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\t');
                             i += 1;
                         }
                         '\'' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\'');
                             i += 1;
                         }
                         '"' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('"');
                             i += 1;
                         }
                         '\\' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\\');
                             i += 1;
                         }
                         'a' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\x07');
                             i += 1;
                         }
                         'b' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\x08');
                             i += 1;
                         }
                         'f' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\x0C');
                             i += 1;
                         }
                         'v' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\x0B');
                             i += 1;
                         }
                         'e' | 'E' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\x1B');
                             i += 1;
                         }
@@ -83,10 +171,11 @@ fn shell_split(input: &str) -> Vec<String> {
                                 }
                             }
                             if let Ok(byte) = u8::from_str_radix(&hex_str, 16) {
-                                cur.push(byte as char);
+                                pending_bytes.push(byte);
                             }
                         }
                         'u' | 'U' => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             let max_digits = if chars[i] == 'u' { 4 } else { 8 };
                             i += 1;
                             let mut hex_str = String::new();
@@ -115,20 +204,23 @@ fn shell_split(input: &str) -> Vec<String> {
                                 }
                             }
                             if let Ok(byte) = u8::from_str_radix(&oct, 8) {
-                                cur.push(byte as char);
+                                pending_bytes.push(byte);
                             }
                         }
                         other => {
+                            flush_raw_bytes(&mut pending_bytes, &mut cur);
                             cur.push('\\');
                             cur.push(other);
                             i += 1;
                         }
                     }
                 } else {
+                    flush_raw_bytes(&mut pending_bytes, &mut cur);
                     cur.push(c);
                     i += 1;
                 }
             }
+            flush_raw_bytes(&mut pending_bytes, &mut cur);
             continue;
         }
 

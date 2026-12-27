@@ -1,368 +1,62 @@
+//! Pure-Rust native dynamic gRPC engine built directly on `h2` + `tokio-rustls` + `grpc_proto`.
+//! Zero external `grpcurl` or `protoc` binaries required. Supports:
+//! - Plaintext HTTP/2 (`h2c`) and TLS (`ALPN: h2`) with certificate verification control
+//! - `.proto` local schema parsing (including relative imports, nested messages, maps, enums)
+//! - Live gRPC Server Reflection (`grpc.reflection.v1` + automatic `v1alpha` fallback)
+//! - Unary, Client Streaming (concatenated JSON objects), and Server Streaming responses
+//! - Schemaless raw Protobuf wire decoding fallback when reflection and `.proto` are unavailable
+
+use crate::grpc_proto::{
+    decode_grpc_frames, decode_varint, decode_wire_to_json, encode_grpc_frame,
+    encode_json_to_wire, encode_string_field, grpc_status_name, parse_file_descriptor_proto,
+    parse_proto_to_schema, read_length_delimited, skip_wire_field, ProtoSchema,
+    MAX_GRPC_FRAME_BYTES,
+};
 use crate::model::{AuthConfig, HttpResponseData, RequestTimeline};
+use bytes::{Buf, Bytes};
+use http::header::{HeaderName, HeaderValue};
 use std::collections::HashMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 
 #[derive(Debug, Clone)]
 pub struct GrpcMethodDef {
-    #[allow(dead_code)]
     pub service: String,
-    #[allow(dead_code)]
     pub method: String,
     pub full_name: String, // e.g. "pkg.UserService/GetUser"
-    #[allow(dead_code)]
     pub request_type: String,
-    #[allow(dead_code)]
     pub response_type: String,
     pub sample_json: String,
 }
 
-#[derive(Debug, Clone)]
-struct ProtoField {
-    name: String,
-    field_type: String,
-    repeated: bool,
-    is_map: bool,
-    map_value_type: Option<String>,
-}
-
-/// Strip `/* ... */` block comments and `// ...` line comments while preserving string literals.
-fn strip_proto_comments(content: &str) -> String {
-    let bytes = content.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0;
-    let mut in_str: Option<u8> = None;
-    let mut esc = false;
-
-    while i < n {
-        let b = bytes[i];
-        if let Some(q) = in_str {
-            let ch = content[i..].chars().next().unwrap();
-            out.push(ch);
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == q {
-                in_str = None;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_str = Some(b);
-            out.push(b as char);
-            i += 1;
-        } else if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            if i + 1 < n {
-                i += 2;
-            } else {
-                break;
-            }
-        } else if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            let ch = content[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn parse_proto_field(line: &str) -> Option<ProtoField> {
-    if !line.contains('=') || !line.ends_with(';') {
-        return None;
-    }
-    let left = line.split('=').next()?.trim();
-    if left.is_empty()
-        || left.starts_with("option ")
-        || left.starts_with("reserved ")
-        || left.starts_with("syntax ")
-        || left.starts_with("import ")
-    {
-        return None;
-    }
-    // Handle `map<K, V> field_name`
-    if let Some(rest) = left.strip_prefix("map")
-        && let Some(lt) = rest.find('<')
-        && rest[..lt].trim().is_empty()
-        && let Some(gt_rel) = rest[lt + 1..].find('>')
-    {
-        let map_inner = &rest[lt + 1..lt + 1 + gt_rel];
-        let after_gt = rest[lt + 1 + gt_rel + 1..].trim();
-        let fname = after_gt.split_whitespace().next()?.trim().to_string();
-        let val_type = map_inner
-            .split(',')
-            .nth(1)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| "string".to_string());
-        if !fname.is_empty() {
-            return Some(ProtoField {
-                name: fname,
-                field_type: "map".to_string(),
-                repeated: false,
-                is_map: true,
-                map_value_type: Some(val_type),
-            });
-        }
-    }
-
-    let raw_tokens: Vec<&str> = left.split_whitespace().collect();
-    let repeated = raw_tokens.contains(&"repeated");
-    let tokens: Vec<&str> = raw_tokens
-        .into_iter()
-        .filter(|t| !matches!(*t, "optional" | "repeated" | "required"))
-        .collect();
-    if tokens.len() >= 2 {
-        Some(ProtoField {
-            name: tokens[1].to_string(),
-            field_type: tokens[0].to_string(),
-            repeated,
-            is_map: false,
-            map_value_type: None,
-        })
-    } else {
-        None
-    }
-}
-
-/// Pure-Rust `.proto` parser: extracts package, services, rpc methods, and message fields
-/// (supporting block comments, nested messages, `map<K, V>`, and `repeated` fields)
-/// to auto-generate JSON request templates with zero external tooling.
+/// Pure-Rust `.proto` parser returning discovered RPC methods with sample JSON templates.
 pub fn parse_proto_content(content: &str) -> Vec<GrpcMethodDef> {
-    let cleaned = strip_proto_comments(content);
-    let mut package = String::new();
-    let mut messages: HashMap<String, Vec<ProtoField>> = HashMap::new();
-    let mut rpcs: Vec<(String, String, String, String)> = Vec::new(); // (svc, method, req, resp)
+    let schema = parse_proto_to_schema(content, None);
+    schema_to_method_defs(&schema)
+}
 
-    #[derive(Debug, Clone)]
-    enum Scope {
-        Service(String),
-        Message(String),
-        Oneof,
-        Other,
-    }
-
-    let mut stack: Vec<Scope> = Vec::new();
-    let mut pending_scope: Option<Scope> = None;
-
-    let current_message = |stack: &[Scope]| -> Option<String> {
-        for s in stack.iter().rev() {
-            match s {
-                Scope::Message(m) => return Some(m.clone()),
-                Scope::Oneof => continue,
-                Scope::Service(_) | Scope::Other => return None,
-            }
-        }
-        None
-    };
-
-    let current_service = |stack: &[Scope]| -> Option<String> {
-        for s in stack.iter().rev() {
-            if let Scope::Service(svc) = s {
-                return Some(svc.clone());
-            }
-        }
-        None
-    };
-
-    for raw_line in cleaned.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("package ") {
-            package = rest.trim_end_matches(';').trim().to_string();
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("service ") {
-            let name = rest
-                .split(|c: char| c.is_whitespace() || c == '{')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !name.is_empty() {
-                pending_scope = Some(Scope::Service(name));
-            }
-        } else if let Some(rest) = line.strip_prefix("message ") {
-            let name = rest
-                .split(|c: char| c.is_whitespace() || c == '{')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !name.is_empty() {
-                let qualified = if let Some(parent_msg) = current_message(&stack) {
-                    format!("{parent_msg}.{name}")
-                } else {
-                    name.clone()
-                };
-                messages.entry(qualified.clone()).or_default();
-                pending_scope = Some(Scope::Message(qualified));
-            }
-        } else if line.starts_with("oneof ") {
-            pending_scope = Some(Scope::Oneof);
-        } else if line.starts_with("enum ") || line.starts_with("extend ") {
-            pending_scope = Some(Scope::Other);
-        } else if let Some(svc) = current_service(&stack) {
-            if let Some(rest) = line.strip_prefix("rpc ")
-                && let Some((mname, after_m)) = rest.split_once('(')
-            {
-                let method_name = mname.trim().to_string();
-                if let Some((req_t, after_req)) = after_m.split_once(')') {
-                    let req_type = req_t.replace("stream ", "").trim().to_string();
-                    let resp_type = after_req
-                        .split_once('(')
-                        .and_then(|(_, r)| r.split_once(')'))
-                        .map(|(rt, _)| rt.replace("stream ", "").trim().to_string())
-                        .unwrap_or_default();
-                    if !method_name.is_empty() {
-                        rpcs.push((svc, method_name, req_type, resp_type));
-                    }
-                }
-            }
-        } else if let Some(msg) = current_message(&stack)
-            && !line.starts_with('}')
-            && let Some(field) = parse_proto_field(line)
-        {
-            messages.entry(msg).or_default().push(field);
-        }
-
-        for ch in line.chars() {
-            if ch == '{' {
-                let sc = pending_scope.take().unwrap_or(Scope::Other);
-                stack.push(sc);
-            } else if ch == '}' {
-                stack.pop();
-                pending_scope = None;
-            }
-        }
-    }
-
-    rpcs.into_iter()
-        .map(|(svc, method, req_t, resp_t)| {
-            let full_svc = if package.is_empty() {
-                svc.clone()
+pub fn schema_to_method_defs(schema: &ProtoSchema) -> Vec<GrpcMethodDef> {
+    schema
+        .methods
+        .iter()
+        .map(|m| {
+            let sample = if schema.resolve_message(&m.input_type).is_some() {
+                schema.build_sample_json(&m.input_type)
             } else {
-                format!("{package}.{svc}")
+                "{\n  \n}".to_string()
             };
-            let full_name = format!("{full_svc}/{method}");
-            let sample_json = build_sample_json(&req_t, &messages);
             GrpcMethodDef {
-                service: full_svc,
-                method,
-                full_name,
-                request_type: req_t,
-                response_type: resp_t,
-                sample_json,
+                service: m.service.clone(),
+                method: m.method.clone(),
+                full_name: m.full_name.clone(),
+                request_type: m.input_type.clone(),
+                response_type: m.output_type.clone(),
+                sample_json: sample,
             }
         })
         .collect()
-}
-
-fn sample_value_for_type(
-    ftype: &str,
-    enclosing_msg: Option<&str>,
-    messages: &HashMap<String, Vec<ProtoField>>,
-    depth: usize,
-) -> serde_json::Value {
-    match ftype {
-        "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64" | "fixed32" | "fixed64"
-        | "sfixed32" | "sfixed64" => serde_json::json!(0),
-        "float" | "double" => serde_json::json!(0.0),
-        "bool" => serde_json::json!(false),
-        "string" | "bytes" => serde_json::json!(""),
-        other => {
-            if depth >= 4 {
-                return serde_json::json!({});
-            }
-            // Try nested `Enclosing.Type` first, then top-level `Type`, then suffix match
-            let resolved_name = enclosing_msg
-                .map(|enc| format!("{enc}.{other}"))
-                .filter(|k| messages.contains_key(k))
-                .or_else(|| {
-                    if messages.contains_key(other) {
-                        Some(other.to_string())
-                    } else {
-                        let short = other.rsplit('.').next().unwrap_or(other);
-                        if messages.contains_key(short) {
-                            Some(short.to_string())
-                        } else {
-                            None
-                        }
-                    }
-                });
-            if let Some(msg_key) = resolved_name {
-                build_sample_value(&msg_key, messages, depth + 1)
-            } else {
-                serde_json::json!({})
-            }
-        }
-    }
-}
-
-fn build_sample_value(
-    msg_name: &str,
-    messages: &HashMap<String, Vec<ProtoField>>,
-    depth: usize,
-) -> serde_json::Value {
-    let Some(fields) = messages.get(msg_name) else {
-        return serde_json::json!({});
-    };
-    let mut map = serde_json::Map::new();
-    for f in fields {
-        let val = if f.is_map {
-            let v_sample = sample_value_for_type(
-                f.map_value_type.as_deref().unwrap_or("string"),
-                Some(msg_name),
-                messages,
-                depth,
-            );
-            let mut m = serde_json::Map::new();
-            m.insert("key".to_string(), v_sample);
-            serde_json::Value::Object(m)
-        } else {
-            let single = sample_value_for_type(&f.field_type, Some(msg_name), messages, depth);
-            if f.repeated {
-                serde_json::Value::Array(vec![single])
-            } else {
-                single
-            }
-        };
-        map.insert(f.name.clone(), val);
-    }
-    serde_json::Value::Object(map)
-}
-
-fn build_sample_json(
-    msg_name: &str,
-    messages: &HashMap<String, Vec<ProtoField>>,
-) -> String {
-    let resolved = if messages.contains_key(msg_name) {
-        Some(msg_name)
-    } else {
-        let short = msg_name.rsplit('.').next().unwrap_or(msg_name);
-        messages.contains_key(short).then_some(short)
-    };
-    let Some(key) = resolved else {
-        return "{\n  \n}".to_string();
-    };
-    let val = build_sample_value(key, messages, 0);
-    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn strip_target_path(rest: &str) -> String {
@@ -379,17 +73,31 @@ fn strip_target_path(rest: &str) -> String {
 pub fn normalize_grpc_target(raw_url: &str, force_plaintext: bool) -> (String, bool) {
     let trimmed = raw_url.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("grpcs://") {
+    if lower.starts_with("grpcs://") || lower.starts_with("https://") {
         (strip_target_path(&trimmed[8..]), true)
-    } else if lower.starts_with("https://") {
-        (strip_target_path(&trimmed[8..]), true)
-    } else if lower.starts_with("grpc://") {
-        (strip_target_path(&trimmed[7..]), false)
-    } else if lower.starts_with("http://") {
+    } else if lower.starts_with("grpc://") || lower.starts_with("http://") {
         (strip_target_path(&trimmed[7..]), false)
     } else {
         (strip_target_path(trimmed), !force_plaintext)
     }
+}
+
+fn split_host_and_port(target: &str, use_tls: bool) -> (String, u16) {
+    if let Some(rest) = target.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(if use_tls { 443 } else { 50051 });
+        return (host.to_string(), port);
+    }
+    if let Some((host, port_s)) = target.rsplit_once(':')
+        && let Ok(port) = port_s.parse::<u16>()
+    {
+        return (host.to_string(), port);
+    }
+    (target.to_string(), if use_tls { 443 } else { 50051 })
 }
 
 /// Append gRPC metadata headers derived from `AuthConfig` (Bearer / Basic / API Key),
@@ -433,7 +141,7 @@ pub fn apply_grpc_auth_headers(
     }
 }
 
-/// Pretty-print single JSON or concatenated multi-object streaming JSON from `grpcurl`.
+/// Pretty-print single JSON or concatenated multi-object streaming JSON.
 fn format_grpc_json_output(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -462,65 +170,475 @@ fn format_grpc_json_output(body: &str) -> String {
     }
 }
 
-/// Discover services & methods from a live gRPC server via Server Reflection (`grpcurl`).
-pub fn reflect_grpc_services(raw_url: &str, plaintext: bool) -> Result<Vec<String>, String> {
+// ---------------------------------------------------------------------------
+// Native HTTP/2 Connection (h2c + rustls TLS with ALPN `h2`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct NoVerifyCert;
+
+impl rustls::client::danger::ServerCertVerifier for NoVerifyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+fn build_tls_client_config(verify_ssl: bool) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = if verify_ssl {
+        let root_store =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring TLS protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    } else {
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring TLS protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifyCert))
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg
+}
+
+async fn connect_h2(
+    target: &str,
+    use_tls: bool,
+    verify_ssl: bool,
+) -> Result<(h2::client::SendRequest<Bytes>, String), String> {
+    let (host, port) = split_host_and_port(target, use_tls);
+    if host.is_empty() {
+        return Err("gRPC 主机名为空".to_string());
+    }
+    let addr = format!("{host}:{port}");
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接 gRPC 服务超时: {addr}"))?
+        .map_err(|e| format!("连接 gRPC 服务失败 ({addr}): {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    if use_tls {
+        let tls_cfg = Arc::new(build_tls_client_config(verify_ssl));
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let server_name = rustls_pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| format!("无效 TLS 主机名: {host}"))?;
+        let tls_stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| format!("gRPC TLS 握手超时: {host}"))?
+        .map_err(|e| format!("gRPC TLS 握手失败 ({host}): {e}"))?;
+
+        let (send_req, conn) = h2::client::handshake(tls_stream)
+            .await
+            .map_err(|e| format!("HTTP/2 TLS 握手失败: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok((send_req, authority))
+    } else {
+        let (send_req, conn) = h2::client::handshake(tcp)
+            .await
+            .map_err(|e| format!("HTTP/2 h2c 握手失败: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok((send_req, authority))
+    }
+}
+
+struct RawGrpcResponse {
+    frames: Vec<Vec<u8>>,
+    grpc_status: i32,
+    grpc_message: String,
+    headers: Vec<(String, String)>,
+}
+
+fn percent_decode_grpc_msg(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(hex_b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+async fn send_h2_grpc_call(
+    client: &mut h2::client::SendRequest<Bytes>,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    custom_headers: &[(String, String)],
+    req_frames: Vec<Bytes>,
+) -> Result<RawGrpcResponse, String> {
+    let mut ready_client = client
+        .clone()
+        .ready()
+        .await
+        .map_err(|e| format!("HTTP/2 连接不可用: {e}"))?;
+    let uri = format!("{scheme}://{authority}{path}");
+    let mut req_builder = http::Request::builder()
+        .method("POST")
+        .uri(&uri)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("grpc-accept-encoding", "identity,gzip")
+        .header("user-agent", concat!("WePost-gRPC/", env!("CARGO_PKG_VERSION")));
+
+    for (k, v) in custom_headers {
+        let kl = k.trim().to_ascii_lowercase();
+        if matches!(
+            kl.as_str(),
+            "host" | "content-type" | "content-length" | "te" | "connection" | ":method" | ":path"
+        ) || kl.is_empty()
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(kl.as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            req_builder = req_builder.header(hn, hv);
+        }
+    }
+
+    let request = req_builder
+        .body(())
+        .map_err(|e| format!("构造 gRPC HTTP/2 请求失败: {e}"))?;
+    let (resp_fut, mut send_stream) = ready_client
+        .send_request(request, req_frames.is_empty())
+        .map_err(|e| format!("发送 gRPC 请求失败: {e}"))?;
+
+    let total_frames = req_frames.len();
+    for (idx, frame) in req_frames.into_iter().enumerate() {
+        let is_last = idx + 1 == total_frames;
+        send_stream
+            .send_data(frame, is_last)
+            .map_err(|e| format!("发送 gRPC 请求帧失败: {e}"))?;
+    }
+
+    let response = tokio::time::timeout(Duration::from_secs(30), resp_fut)
+        .await
+        .map_err(|_| "等待 gRPC 响应超时 (30s)".to_string())?
+        .map_err(|e| format!("接收 gRPC 响应头失败: {e}"))?;
+
+    let mut resp_headers: Vec<(String, String)> = Vec::new();
+    let mut grpc_status: Option<i32> = None;
+    let mut grpc_message = String::new();
+    for (k, v) in response.headers() {
+        let val_s = String::from_utf8_lossy(v.as_bytes()).to_string();
+        if k.as_str() == "grpc-status" {
+            grpc_status = val_s.trim().parse::<i32>().ok();
+        } else if k.as_str() == "grpc-message" {
+            grpc_message = percent_decode_grpc_msg(&val_s);
+        }
+        resp_headers.push((k.as_str().to_string(), val_s));
+    }
+
+    let mut body_stream = response.into_body();
+    let mut raw_buf: Vec<u8> = Vec::new();
+    while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(30), body_stream.data())
+        .await
+        .map_err(|_| "读取 gRPC 响应流超时 (30s)".to_string())?
+    {
+        let chunk = chunk_res.map_err(|e| format!("读取 gRPC 响应帧失败: {e}"))?;
+        let chunk_len = chunk.len();
+        if raw_buf.len().saturating_add(chunk_len) > MAX_GRPC_FRAME_BYTES {
+            return Err("gRPC 响应总大小超过 16MB 安全上限".to_string());
+        }
+        raw_buf.extend_from_slice(chunk.chunk());
+        let _ = body_stream.flow_control().release_capacity(chunk_len);
+    }
+
+    if let Ok(Some(trailers)) = body_stream.trailers().await {
+        for (k, v) in trailers.iter() {
+            let val_s = String::from_utf8_lossy(v.as_bytes()).to_string();
+            if k.as_str() == "grpc-status" {
+                grpc_status = val_s.trim().parse::<i32>().ok();
+            } else if k.as_str() == "grpc-message" {
+                grpc_message = percent_decode_grpc_msg(&val_s);
+            }
+            resp_headers.push((format!("trailer:{k}"), val_s));
+        }
+    }
+
+    let frames = decode_grpc_frames(&raw_buf, MAX_GRPC_FRAME_BYTES)?;
+    Ok(RawGrpcResponse {
+        frames,
+        grpc_status: grpc_status.unwrap_or(0),
+        grpc_message,
+        headers: resp_headers,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Native gRPC Server Reflection (`v1` + automatic `v1alpha` fallback)
+// ---------------------------------------------------------------------------
+
+const REFLECTION_V1_PATH: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+const REFLECTION_V1ALPHA_PATH: &str =
+    "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
+
+fn encode_reflection_list_services() -> Bytes {
+    // ServerReflectionRequest.list_services = field 7 (string)
+    let mut msg = Vec::new();
+    encode_string_field(7, "*", &mut msg);
+    Bytes::from(encode_grpc_frame(&msg))
+}
+
+fn encode_reflection_file_containing_symbol(symbol: &str) -> Bytes {
+    // ServerReflectionRequest.file_containing_symbol = field 4 (string)
+    let mut msg = Vec::new();
+    encode_string_field(4, symbol, &mut msg);
+    Bytes::from(encode_grpc_frame(&msg))
+}
+
+fn parse_reflection_services(frame: &[u8]) -> Result<Vec<String>, String> {
+    let mut services = Vec::new();
+    let mut pos = 0usize;
+    while pos < frame.len() {
+        let tag = decode_varint(frame, &mut pos)?;
+        match (tag >> 3, tag & 0x7) {
+            (6, 2) => {
+                // list_services_response = field 6
+                let lb = read_length_delimited(frame, &mut pos)?;
+                let mut lp = 0usize;
+                while lp < lb.len() {
+                    let lt = decode_varint(lb, &mut lp)?;
+                    match (lt >> 3, lt & 0x7) {
+                        (1, 2) => {
+                            // service = field 1 (ServiceResponse { name = 1 })
+                            let sb = read_length_delimited(lb, &mut lp)?;
+                            let mut sp = 0usize;
+                            while sp < sb.len() {
+                                let st = decode_varint(sb, &mut sp)?;
+                                match (st >> 3, st & 0x7) {
+                                    (1, 2) => {
+                                        let name = String::from_utf8_lossy(
+                                            read_length_delimited(sb, &mut sp)?,
+                                        )
+                                        .to_string();
+                                        if !name.is_empty()
+                                            && !name.starts_with("grpc.reflection.")
+                                        {
+                                            services.push(name);
+                                        }
+                                    }
+                                    _ => skip_wire_field(sb, &mut sp, st & 0x7)?,
+                                }
+                            }
+                        }
+                        _ => skip_wire_field(lb, &mut lp, lt & 0x7)?,
+                    }
+                }
+            }
+            _ => skip_wire_field(frame, &mut pos, tag & 0x7)?,
+        }
+    }
+    Ok(services)
+}
+
+fn parse_reflection_file_descriptors(frame: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut fds = Vec::new();
+    let mut pos = 0usize;
+    while pos < frame.len() {
+        let tag = decode_varint(frame, &mut pos)?;
+        match (tag >> 3, tag & 0x7) {
+            (4, 2) => {
+                // file_descriptor_response = field 4
+                let rb = read_length_delimited(frame, &mut pos)?;
+                let mut rp = 0usize;
+                while rp < rb.len() {
+                    let rt = decode_varint(rb, &mut rp)?;
+                    match (rt >> 3, rt & 0x7) {
+                        (1, 2) => fds.push(read_length_delimited(rb, &mut rp)?.to_vec()),
+                        _ => skip_wire_field(rb, &mut rp, rt & 0x7)?,
+                    }
+                }
+            }
+            _ => skip_wire_field(frame, &mut pos, tag & 0x7)?,
+        }
+    }
+    Ok(fds)
+}
+
+async fn reflection_call_with_fallback(
+    client: &mut h2::client::SendRequest<Bytes>,
+    scheme: &str,
+    authority: &str,
+    frame: Bytes,
+) -> Result<RawGrpcResponse, String> {
+    let resp = send_h2_grpc_call(
+        client,
+        scheme,
+        authority,
+        REFLECTION_V1_PATH,
+        &[],
+        vec![frame.clone()],
+    )
+    .await?;
+    if resp.grpc_status == 12 {
+        return send_h2_grpc_call(
+            client,
+            scheme,
+            authority,
+            REFLECTION_V1ALPHA_PATH,
+            &[],
+            vec![frame],
+        )
+        .await;
+    }
+    Ok(resp)
+}
+
+async fn fetch_schema_for_symbol(
+    client: &mut h2::client::SendRequest<Bytes>,
+    scheme: &str,
+    authority: &str,
+    symbol: &str,
+    schema: &mut ProtoSchema,
+) -> Result<(), String> {
+    let resp = reflection_call_with_fallback(
+        client,
+        scheme,
+        authority,
+        encode_reflection_file_containing_symbol(symbol),
+    )
+    .await?;
+    if resp.grpc_status != 0 {
+        return Err(format!(
+            "gRPC 反射获取 Descriptor 失败: {} ({})",
+            grpc_status_name(resp.grpc_status),
+            resp.grpc_message
+        ));
+    }
+    for frame in &resp.frames {
+        for fd_bytes in parse_reflection_file_descriptors(frame)? {
+            let _ = parse_file_descriptor_proto(&fd_bytes, schema);
+        }
+    }
+    Ok(())
+}
+
+/// Pure-Rust native Server Reflection discovering services, methods, and sample JSON payloads.
+pub async fn reflect_grpc_services_async(
+    raw_url: &str,
+    plaintext: bool,
+    verify_ssl: bool,
+) -> Result<Vec<GrpcMethodDef>, String> {
     let (target, use_tls) = normalize_grpc_target(raw_url, plaintext);
     if target.is_empty() {
         return Err("请先输入 gRPC 服务地址（例如 localhost:50051）".to_string());
     }
-    let mut cmd = Command::new("grpcurl");
-    cmd.args(["-connect-timeout", "10", "-max-time", "15"]);
-    if !use_tls {
-        cmd.arg("-plaintext");
-    }
-    cmd.arg(&target).arg("list");
-    let out = cmd.output().map_err(|_| {
-        "未检测到 grpcurl（可运行 `brew install grpcurl` 启用实时 Server Reflection，或直接点击「加载 .proto」本地解析）"
-            .to_string()
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("gRPC 反射探测失败: {stderr}"));
-    }
-    let services: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("grpc.reflection."))
-        .map(str::to_string)
-        .collect();
+    let scheme = if use_tls { "https" } else { "http" };
+    let (mut client, authority) = connect_h2(&target, use_tls, verify_ssl).await?;
 
-    let mut full_methods: Vec<String> = Vec::new();
-    for svc in &services {
-        let mut mcmd = Command::new("grpcurl");
-        mcmd.args(["-connect-timeout", "10", "-max-time", "15"]);
-        if !use_tls {
-            mcmd.arg("-plaintext");
-        }
-        if let Ok(mout) = mcmd.arg(&target).arg("list").arg(svc).output()
-            && mout.status.success()
-        {
-            for line in String::from_utf8_lossy(&mout.stdout).lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    // Convert "pkg.Svc.Method" -> "pkg.Svc/Method"
-                    if let Some(dot) = t.rfind('.') {
-                        full_methods.push(format!("{}/{}", &t[..dot], &t[dot + 1..]));
-                    } else {
-                        full_methods.push(t.to_string());
-                    }
-                }
-            }
-        }
+    let list_resp =
+        reflection_call_with_fallback(&mut client, scheme, &authority, encode_reflection_list_services())
+            .await?;
+    if list_resp.grpc_status != 0 {
+        return Err(format!(
+            "gRPC Server Reflection 失败 [{}]: {}",
+            grpc_status_name(list_resp.grpc_status),
+            list_resp.grpc_message
+        ));
     }
-    if full_methods.is_empty() {
-        Ok(services)
+
+    let mut services = Vec::new();
+    for frame in &list_resp.frames {
+        services.extend(parse_reflection_services(frame)?);
+    }
+    let mut schema = ProtoSchema::default();
+    for svc in &services {
+        let _ = fetch_schema_for_symbol(&mut client, scheme, &authority, svc, &mut schema).await;
+    }
+
+    let methods = schema_to_method_defs(&schema);
+    if !methods.is_empty() {
+        Ok(methods)
     } else {
-        Ok(full_methods)
+        Ok(services
+            .into_iter()
+            .map(|svc| GrpcMethodDef {
+                full_name: svc.clone(),
+                service: svc,
+                method: String::new(),
+                request_type: String::new(),
+                response_type: String::new(),
+                sample_json: "{\n  \n}".to_string(),
+            })
+            .collect())
     }
 }
 
-/// Execute a gRPC unary/streaming call using `grpcurl` (supporting Server Reflection or `.proto` file)
-/// with timeouts, stdin payload passing (`-d @`), metadata headers, and formatted JSON output.
+/// Sync wrapper kept for backwards compatibility (uses pure-Rust native HTTP/2, zero `grpcurl`).
+pub fn reflect_grpc_services(raw_url: &str, plaintext: bool) -> Result<Vec<String>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化 Tokio 运行时失败: {e}"))?;
+    let defs = rt.block_on(reflect_grpc_services_async(raw_url, plaintext, true))?;
+    Ok(defs.into_iter().map(|d| d.full_name).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Native gRPC Call Execution (Unary, Client/Server Streaming)
+// ---------------------------------------------------------------------------
+
 pub async fn execute_grpc_request(
     raw_url: String,
     service_method: String,
@@ -529,7 +647,7 @@ pub async fn execute_grpc_request(
     headers: Vec<(String, String)>,
     body_json: String,
 ) -> Result<HttpResponseData, String> {
-    execute_grpc_request_with_auth(
+    execute_grpc_request_with_options(
         raw_url,
         service_method,
         proto_path,
@@ -538,13 +656,38 @@ pub async fn execute_grpc_request(
         body_json,
         None,
         HashMap::new(),
+        true,
     )
     .await
 }
 
-/// Execute a gRPC call with optional `AuthConfig` metadata headers resolved against `vars`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_grpc_request_with_auth(
+    raw_url: String,
+    service_method: String,
+    proto_path: Option<String>,
+    plaintext: bool,
+    headers: Vec<(String, String)>,
+    body_json: String,
+    auth: Option<AuthConfig>,
+    vars: HashMap<String, String>,
+) -> Result<HttpResponseData, String> {
+    execute_grpc_request_with_options(
+        raw_url,
+        service_method,
+        proto_path,
+        plaintext,
+        headers,
+        body_json,
+        auth,
+        vars,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_grpc_request_with_options(
     raw_url: String,
     service_method: String,
     proto_path: Option<String>,
@@ -553,6 +696,7 @@ pub async fn execute_grpc_request_with_auth(
     body_json: String,
     auth: Option<AuthConfig>,
     vars: HashMap<String, String>,
+    verify_ssl: bool,
 ) -> Result<HttpResponseData, String> {
     let start = Instant::now();
     let (target, use_tls) = normalize_grpc_target(&raw_url, plaintext);
@@ -560,78 +704,115 @@ pub async fn execute_grpc_request_with_auth(
         return Err("请填写 gRPC 服务地址（如 localhost:50051）".to_string());
     }
     let method_clean = service_method.trim().trim_start_matches('/').to_string();
-    if method_clean.is_empty() {
-        return Err("请填写或选择 gRPC 服务方法（如 pkg.UserService/GetUser）".to_string());
-    }
+    let Some((svc_name, _)) = method_clean.split_once('/') else {
+        return Err("请填写完整 gRPC 服务方法（如 pkg.UserService/GetUser）".to_string());
+    };
 
     apply_grpc_auth_headers(auth.as_ref(), &vars, &mut headers);
 
-    let payload = if body_json.trim().is_empty() {
+    let scheme = if use_tls { "https" } else { "http" };
+    let (mut client, authority) = connect_h2(&target, use_tls, verify_ssl).await?;
+
+    // 1. Load ProtoSchema from local `.proto` OR via live Server Reflection (best-effort)
+    let mut schema = ProtoSchema::default();
+    let mut schema_source = "schemaless";
+    if let Some(pp) = proto_path.as_deref()
+        && !pp.trim().is_empty()
+    {
+        let p = Path::new(pp.trim());
+        let content = std::fs::read_to_string(p)
+            .map_err(|e| format!("读取 .proto 文件失败 ({}): {e}", p.display()))?;
+        schema = parse_proto_to_schema(&content, p.parent());
+        schema_source = "local .proto";
+    } else if fetch_schema_for_symbol(&mut client, scheme, &authority, svc_name, &mut schema)
+        .await
+        .is_ok()
+    {
+        schema_source = "Server Reflection";
+    }
+
+    let method_def = schema.find_method(&method_clean).cloned();
+
+    // 2. Parse request JSON payload (supports single object or concatenated streaming objects)
+    let payload_trimmed = if body_json.trim().is_empty() {
         "{}".to_string()
     } else {
-        body_json.clone()
+        body_json.trim().to_string()
+    };
+    let json_items: Vec<serde_json::Value> = {
+        let mut items = Vec::new();
+        let stream =
+            serde_json::Deserializer::from_str(&payload_trimmed).into_iter::<serde_json::Value>();
+        for item in stream {
+            items.push(item.map_err(|e| format!("gRPC 请求体不是合法 JSON: {e}"))?);
+        }
+        if items.is_empty() {
+            vec![serde_json::json!({})]
+        } else if items.len() == 1
+            && method_def.as_ref().is_some_and(|m| m.client_streaming)
+            && let Some(arr) = items[0].as_array()
+        {
+            arr.clone()
+        } else {
+            items
+        }
     };
 
-    let target_c = target.clone();
-    let method_c = method_clean.clone();
-    let headers_c = headers.clone();
-    let payload_c = payload.clone();
-
-    let output = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new("grpcurl");
-        cmd.args(["-connect-timeout", "10", "-max-time", "30"]);
-        if !use_tls {
-            cmd.arg("-plaintext");
-        }
-        if let Some(pp) = proto_path {
-            let p = pp.trim();
-            if !p.is_empty() {
-                if let Some(parent) = std::path::Path::new(p).parent() {
-                    cmd.arg("-import-path").arg(parent);
-                }
-                cmd.arg("-proto").arg(p);
-            }
-        }
-        for (k, v) in &headers_c {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        // Pass payload via stdin (`-d @`) to avoid ARG_MAX limits and `ps` exposure
-        cmd.arg("-d").arg("@");
-        cmd.arg(&target_c).arg(&method_c);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload_c.as_bytes());
-        }
-        child.wait_with_output()
-    })
-    .await
-    .map_err(|e| format!("gRPC 执行线程异常: {e}"))?;
-
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let out = output.map_err(|_| {
-        "未找到 grpcurl 命令，无法发起动态 Protobuf 调用（请先运行 `brew install grpcurl`）"
-            .to_string()
-    })?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
-    let (status, status_text, body) = if out.status.success() {
-        (200u16, "gRPC OK".to_string(), stdout)
-    } else {
-        let msg = if stderr.trim().is_empty() {
-            stdout
+    let mut req_frames = Vec::with_capacity(json_items.len());
+    for item in &json_items {
+        let wire = if let Some(ref md) = method_def {
+            encode_json_to_wire(item, &md.input_type, &schema)?
         } else {
-            stderr
+            Vec::new()
         };
-        (500u16, "gRPC Error".to_string(), msg)
+        req_frames.push(Bytes::from(encode_grpc_frame(&wire)));
+    }
+
+    let path = format!("/{method_clean}");
+    let raw_resp = send_h2_grpc_call(
+        &mut client,
+        scheme,
+        &authority,
+        &path,
+        &headers,
+        req_frames,
+    )
+    .await?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    // 3. Decode Unary or Server-Streaming response frames
+    let out_type = method_def.as_ref().map(|m| m.output_type.as_str());
+    let mut decoded_msgs: Vec<serde_json::Value> = Vec::with_capacity(raw_resp.frames.len());
+    for frame in &raw_resp.frames {
+        decoded_msgs.push(decode_wire_to_json(frame, out_type, &schema)?);
+    }
+
+    let (status, status_text, body) = if raw_resp.grpc_status == 0 {
+        let txt = match decoded_msgs.len() {
+            0 => "{}".to_string(),
+            1 => serde_json::to_string_pretty(&decoded_msgs[0]).unwrap_or_default(),
+            _ => decoded_msgs
+                .iter()
+                .filter_map(|v| serde_json::to_string_pretty(v).ok())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        (200u16, "gRPC OK".to_string(), txt)
+    } else {
+        let sname = grpc_status_name(raw_resp.grpc_status);
+        let err_json = serde_json::json!({
+            "grpc_status": raw_resp.grpc_status,
+            "grpc_code": sname,
+            "message": raw_resp.grpc_message,
+        });
+        (
+            500u16,
+            format!("gRPC {sname} ({})", raw_resp.grpc_status),
+            serde_json::to_string_pretty(&err_json).unwrap_or_default(),
+        )
     };
 
     let formatted_body = format_grpc_json_output(&body);
-
     let size_bytes = body.len();
     let final_url = format!(
         "{}://{}/{}",
@@ -639,20 +820,37 @@ pub async fn execute_grpc_request_with_auth(
         target,
         method_clean
     );
+
+    let mut resp_headers = vec![
+        (
+            "x-grpc-engine".to_string(),
+            "WePost Native HTTP/2 (Pure Rust)".to_string(),
+        ),
+        ("x-grpc-schema".to_string(), schema_source.to_string()),
+        ("x-grpc-target".to_string(), target.clone()),
+        ("x-grpc-method".to_string(), method_clean.clone()),
+        (
+            "x-grpc-frames".to_string(),
+            decoded_msgs.len().to_string(),
+        ),
+        (
+            "x-grpc-tls".to_string(),
+            if use_tls {
+                "TLS (ALPN h2)"
+            } else {
+                "Plaintext (h2c)"
+            }
+            .to_string(),
+        ),
+    ];
+    resp_headers.extend(raw_resp.headers);
+
     Ok(HttpResponseData {
         status,
         status_text,
         duration_ms: elapsed_ms,
         size_bytes,
-        headers: vec![
-            ("x-protocol".to_string(), "gRPC (HTTP/2)".to_string()),
-            ("x-grpc-target".to_string(), target.clone()),
-            ("x-grpc-method".to_string(), method_clean.clone()),
-            (
-                "x-grpc-tls".to_string(),
-                if use_tls { "TLS" } else { "Plaintext (h2c)" }.to_string(),
-            ),
-        ],
+        headers: resp_headers,
         body,
         formatted_body,
         content_type: "application/json".to_string(),
@@ -665,17 +863,17 @@ pub async fn execute_grpc_request_with_auth(
             generation_ms: None,
             download_ms: 0,
             total_ms: elapsed_ms,
-            http_version: "HTTP/2 (gRPC)".to_string(),
+            http_version: "HTTP/2 (Native gRPC)".to_string(),
             remote_addr: Some(target),
-            proxy_used: "Direct (gRPC)".to_string(),
+            proxy_used: "Direct (Native h2)".to_string(),
             tls: use_tls,
             final_url: final_url.clone(),
             redirected: false,
             request_method: "GRPC".to_string(),
             request_url: final_url,
             request_headers: headers,
-            request_body_preview: Some(payload.chars().take(4096).collect()),
-            request_body_bytes: payload.len(),
+            request_body_preview: Some(payload_trimmed.chars().take(4096).collect()),
+            request_body_bytes: payload_trimmed.len(),
             response_headers_bytes: 128,
         }),
         ai_metrics: None,
@@ -690,6 +888,62 @@ pub async fn execute_grpc_request_with_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc_proto::{encode_bytes_field, encode_varint};
+
+    fn build_demo_file_descriptor_proto() -> Vec<u8> {
+        // Minimal google.protobuf.FileDescriptorProto for:
+        // package demo.v1;
+        // message EchoReq { string text = 1; int32 count = 2; }
+        // service EchoService {
+        //   rpc Echo (EchoReq) returns (EchoReq);
+        //   rpc Stream (EchoReq) returns (stream EchoReq);
+        // }
+        let mut f_text = Vec::new();
+        encode_string_field(1, "text", &mut f_text);
+        encode_varint(3 << 3, &mut f_text);
+        encode_varint(1, &mut f_text);
+        encode_varint(4 << 3, &mut f_text);
+        encode_varint(1, &mut f_text);
+        encode_varint(5 << 3, &mut f_text);
+        encode_varint(9, &mut f_text); // TYPE_STRING
+
+        let mut f_count = Vec::new();
+        encode_string_field(1, "count", &mut f_count);
+        encode_varint(3 << 3, &mut f_count);
+        encode_varint(2, &mut f_count);
+        encode_varint(4 << 3, &mut f_count);
+        encode_varint(1, &mut f_count);
+        encode_varint(5 << 3, &mut f_count);
+        encode_varint(5, &mut f_count); // TYPE_INT32
+
+        let mut msg = Vec::new();
+        encode_string_field(1, "EchoReq", &mut msg);
+        encode_bytes_field(2, &f_text, &mut msg);
+        encode_bytes_field(2, &f_count, &mut msg);
+
+        let mut m_echo = Vec::new();
+        encode_string_field(1, "Echo", &mut m_echo);
+        encode_string_field(2, ".demo.v1.EchoReq", &mut m_echo);
+        encode_string_field(3, ".demo.v1.EchoReq", &mut m_echo);
+
+        let mut m_stream = Vec::new();
+        encode_string_field(1, "Stream", &mut m_stream);
+        encode_string_field(2, ".demo.v1.EchoReq", &mut m_stream);
+        encode_string_field(3, ".demo.v1.EchoReq", &mut m_stream);
+        encode_varint(6 << 3, &mut m_stream);
+        encode_varint(1, &mut m_stream); // server_streaming = true
+
+        let mut svc = Vec::new();
+        encode_string_field(1, "EchoService", &mut svc);
+        encode_bytes_field(2, &m_echo, &mut svc);
+        encode_bytes_field(2, &m_stream, &mut svc);
+
+        let mut fd = Vec::new();
+        encode_string_field(2, "demo.v1", &mut fd);
+        encode_bytes_field(4, &msg, &mut fd);
+        encode_bytes_field(6, &svc, &mut fd);
+        fd
+    }
 
     #[test]
     fn parses_proto_services_nested_maps_repeated_and_block_comments() {
@@ -728,8 +982,48 @@ mod tests {
         assert_eq!(v["tags"], serde_json::json!([""]));
         assert_eq!(v["weights"], serde_json::json!({"key": 0}));
         assert_eq!(v["filter"]["status"], "");
-        // Nested field `status` must NOT leak onto outer message
         assert!(v.get("status").is_none());
+    }
+
+    #[test]
+    fn proto_wire_codec_roundtrips_complex_types() {
+        let proto = r#"
+            syntax = "proto3";
+            package test.v1;
+            enum Role {
+                USER = 0;
+                ADMIN = 2;
+            }
+            message Profile {
+                string bio = 1;
+            }
+            message User {
+                int32 id = 1;
+                sint64 delta = 2;
+                string name = 3;
+                bool active = 4;
+                Role role = 5;
+                Profile profile = 6;
+                repeated string tags = 7;
+                map<string, int32> scores = 8;
+                bytes raw = 9;
+            }
+        "#;
+        let schema = parse_proto_to_schema(proto, None);
+        let input = serde_json::json!({
+            "id": 42,
+            "delta": -98765,
+            "name": "WePost 中文",
+            "active": true,
+            "role": "ADMIN",
+            "profile": { "bio": "Native Rust gRPC" },
+            "tags": ["fast", "native"],
+            "scores": { "math": 100, "rust": 99 },
+            "raw": "aGVsbG8="
+        });
+        let wire = encode_json_to_wire(&input, "test.v1.User", &schema).unwrap();
+        let decoded = decode_wire_to_json(&wire, Some("test.v1.User"), &schema).unwrap();
+        assert_eq!(decoded, input);
     }
 
     #[test]
@@ -738,7 +1032,6 @@ mod tests {
             normalize_grpc_target("grpc://127.0.0.1:50051/pkg.Svc/Method", false),
             ("127.0.0.1:50051".to_string(), false)
         );
-        // Explicit TLS scheme overrides force_plaintext=true
         assert_eq!(
             normalize_grpc_target("grpcs://api.example.com:443/v1", true),
             ("api.example.com:443".to_string(), true)
@@ -747,7 +1040,6 @@ mod tests {
             normalize_grpc_target("https://api.example.com:443/", true),
             ("api.example.com:443".to_string(), true)
         );
-        // Schemeless respects force_plaintext
         assert_eq!(
             normalize_grpc_target("localhost:50051/foo", true),
             ("localhost:50051".to_string(), false)
@@ -780,9 +1072,138 @@ mod tests {
         apply_grpc_auth_headers(Some(&auth), &vars, &mut hdrs);
         assert_eq!(hdrs.len(), 1);
         assert_eq!(hdrs[0], ("authorization".into(), "Bearer secret123".into()));
-
-        // Existing Authorization header must not be duplicated
         apply_grpc_auth_headers(Some(&auth), &vars, &mut hdrs);
         assert_eq!(hdrs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_h2c_reflection_unary_and_server_streaming_roundtrip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fd_bytes = build_demo_file_descriptor_proto();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let fd_clone = fd_bytes.clone();
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(socket).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let path = req.uri().path().to_string();
+                        let auth_hdr = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut body = req.into_body();
+                        let mut req_bytes = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let len = chunk.len();
+                            req_bytes.extend_from_slice(&chunk);
+                            let _ = body.flow_control().release_capacity(len);
+                        }
+                        let frames = decode_grpc_frames(&req_bytes, 1024 * 1024).unwrap_or_default();
+                        let first_msg = frames.first().cloned().unwrap_or_default();
+
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+
+                        match path.as_str() {
+                            REFLECTION_V1_PATH => {
+                                // Distinguish list_services (field 7) vs file_containing_symbol (field 4)
+                                let mut p = 0usize;
+                                let tag = decode_varint(&first_msg, &mut p).unwrap_or(0);
+                                let mut out = Vec::new();
+                                if (tag >> 3) == 7 {
+                                    let mut sr = Vec::new();
+                                    encode_string_field(1, "demo.v1.EchoService", &mut sr);
+                                    let mut lr = Vec::new();
+                                    encode_bytes_field(1, &sr, &mut lr);
+                                    encode_bytes_field(6, &lr, &mut out);
+                                } else {
+                                    let mut fdr = Vec::new();
+                                    encode_bytes_field(1, &fd_clone, &mut fdr);
+                                    encode_bytes_field(4, &fdr, &mut out);
+                                }
+                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&out)), false);
+                            }
+                            "/demo.v1.EchoService/Echo" => {
+                                assert_eq!(auth_hdr, "Bearer tok-native");
+                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
+                            }
+                            "/demo.v1.EchoService/Stream" => {
+                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
+                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
+                            }
+                            _ => {}
+                        }
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().unwrap());
+                        let _ = send.send_trailers(trailers);
+                    }
+                });
+            }
+        });
+
+        let url = format!("grpc://{addr}");
+        // 1. Live native Server Reflection discovers methods & generates sample JSON
+        let discovered = reflect_grpc_services_async(&url, true, false).await.unwrap();
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered.iter().any(|m| m.full_name == "demo.v1.EchoService/Echo"));
+
+        // 2. Unary typed call WITHOUT local `.proto` file (auto-fetched via Reflection)
+        let auth = AuthConfig {
+            auth_type: "bearer".into(),
+            token: Some("tok-native".into()),
+            ..Default::default()
+        };
+        let unary_resp = execute_grpc_request_with_options(
+            url.clone(),
+            "demo.v1.EchoService/Echo".into(),
+            None,
+            true,
+            Vec::new(),
+            r#"{"text":"hello h2","count":7}"#.into(),
+            Some(auth),
+            HashMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unary_resp.status, 200);
+        let uv: serde_json::Value = serde_json::from_str(&unary_resp.body).unwrap();
+        assert_eq!(uv["text"], "hello h2");
+        assert_eq!(uv["count"], 7);
+
+        // 3. Server Streaming returns 2 decoded JSON frames
+        let stream_resp = execute_grpc_request_with_options(
+            url,
+            "demo.v1.EchoService/Stream".into(),
+            None,
+            true,
+            Vec::new(),
+            r#"{"text":"chunk","count":2}"#.into(),
+            None,
+            HashMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream_resp.status, 200);
+        assert!(stream_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-grpc-frames" && v == "2"));
+
+        server_task.abort();
     }
 }

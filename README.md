@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/MikoYeah/WePost?style=flat-square&color=6366f1)](https://github.com/MikoYeah/WePost/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/MikoYeah/WePost/ci.yml?style=flat-square&label=CI)](https://github.com/MikoYeah/WePost/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg?style=flat-square)](LICENSE)
 
 ---
 
@@ -86,4 +86,4 @@ cargo test
 
 ## 📄 开源协议
 
-[MIT License](LICENSE)
+WePost 自 2026-12-18 起采用 [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE) 开源协议（2026-12-18 之前的历史版本继续适用原 MIT 协议），并提供商业双许可授权（详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CLA.md](CLA.md)）。

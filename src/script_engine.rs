@@ -1,11 +1,11 @@
 use crate::model::{HttpResponseData, KVItem};
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
-use rhai::{Dynamic, Engine, Scope};
+use rhai::{Dynamic, Engine, Scope, AST};
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -14,7 +14,36 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_SCRIPT_LOGS: usize = 500;
 const MAX_SCRIPT_ASSERTIONS: usize = 200;
 const MAX_SCRIPT_HEADERS: usize = 100;
+const MAX_FFI_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AST_CACHE_ENTRIES: usize = 128;
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+static AST_CACHE: OnceLock<Mutex<HashMap<String, AST>>> = OnceLock::new();
+static COMPILER_ENGINE: OnceLock<Engine> = OnceLock::new();
+
+fn compile_cached_ast(normalized_script: &str) -> Result<AST, String> {
+    let cache = AST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(ast) = map.get(normalized_script)
+    {
+        return Ok(ast.clone());
+    }
+    let compiler = COMPILER_ENGINE.get_or_init(|| {
+        let mut e = Engine::new();
+        e.set_max_expr_depths(64, 32);
+        e
+    });
+    let ast = compiler
+        .compile(normalized_script)
+        .map_err(|e| format!("{e}"))?;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_AST_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(normalized_script.to_string(), ast.clone());
+    }
+    Ok(ast)
+}
 
 #[derive(Debug, Clone)]
 pub struct AssertionResult {
@@ -50,6 +79,20 @@ fn sanitize_header_part(s: &str) -> String {
     s.chars()
         .filter(|&c| c != '\r' && c != '\n' && c != '\0')
         .collect()
+}
+
+/// Evaluate a JSONPath expression via the unified `crate::jsonpath` engine
+/// (supporting quoted keys, negative indices, slices, wildcards, `$..key`, and RFC 9535 filters).
+pub fn eval_json_path_owned(root: &Value, path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    let normalized = if trimmed.starts_with('$') {
+        trimmed.to_string()
+    } else if trimmed.starts_with('[') || trimmed.starts_with('.') {
+        format!("${trimmed}")
+    } else {
+        format!("$.{trimmed}")
+    };
+    crate::jsonpath::eval_jsonpath_scalar(root, &normalized)
 }
 
 /// Evaluate a JSONPath like `$.data.token`, `$.items[0].id`, `$["a.b"]`, `$['a.b'].c`, or `data.token`.
@@ -130,6 +173,7 @@ pub fn eval_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+#[allow(dead_code)]
 fn value_to_plain_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -351,14 +395,13 @@ pub fn run_script(
         });
     }
 
-    // JSONPath & extract
+    // JSONPath & extract (unified onto crate::jsonpath with full wildcard/slice/recursive/filter support)
     {
         let j_ref = resp_json.clone();
         engine.register_fn("jsonPath", move |path: &str| -> String {
             j_ref
                 .as_deref()
-                .and_then(|root| eval_json_path(root, path))
-                .map(value_to_plain_string)
+                .and_then(|root| eval_json_path_owned(root, path))
                 .unwrap_or_default()
         });
     }
@@ -369,8 +412,7 @@ pub fn run_script(
         engine.register_fn("extract", move |var_name: &str, path: &str| -> String {
             let extracted = j_ref
                 .as_deref()
-                .and_then(|root| eval_json_path(root, path))
-                .map(value_to_plain_string);
+                .and_then(|root| eval_json_path_owned(root, path));
             match extracted {
                 Some(val) => {
                     if let Ok(mut m) = e_ref.lock() {
@@ -403,6 +445,16 @@ pub fn run_script(
             }
         });
     }
+    // Response header lookup helper
+    {
+        let hdrs: Vec<(String, String)> = resp.map(|r| r.headers.clone()).unwrap_or_default();
+        engine.register_fn("getHeader", move |name: &str| -> String {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        });
+    }
 
     // Assertions
     {
@@ -432,8 +484,7 @@ pub fn run_script(
             let exp_str = expected.to_string();
             let actual = j_ref
                 .as_deref()
-                .and_then(|root| eval_json_path(root, path))
-                .map(value_to_plain_string);
+                .and_then(|root| eval_json_path_owned(root, path));
             let passed = actual.as_deref() == Some(exp_str.as_str());
             if let Ok(mut st) = s_ref.lock() {
                 push_assertion(
@@ -492,19 +543,43 @@ pub fn run_script(
         });
     }
 
-    // Crypto, encoding, and utilities
-    engine.register_fn("md5", |s: &str| compute_md5(s));
-    engine.register_fn("sha256", |s: &str| compute_sha256(s));
+    // Crypto, encoding, and utilities (bounded against >4 MiB host-FFI amplification DoS)
+    engine.register_fn("md5", |s: &str| {
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            compute_md5(s)
+        }
+    });
+    engine.register_fn("sha256", |s: &str| {
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            compute_sha256(s)
+        }
+    });
     engine.register_fn("hmacSha256", |secret: &str, msg: &str| {
-        compute_hmac_sha256(secret, msg)
+        if secret.len() > MAX_FFI_INPUT_BYTES || msg.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            compute_hmac_sha256(secret, msg)
+        }
     });
     engine.register_fn("base64Encode", |s: &str| {
-        crate::toolbox::base64_encode(s.as_bytes())
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            crate::toolbox::base64_encode(s.as_bytes())
+        }
     });
     engine.register_fn("base64Decode", |s: &str| {
-        crate::toolbox::base64_decode(s)
-            .map(|b| String::from_utf8_lossy(&b).to_string())
-            .unwrap_or_default()
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            crate::toolbox::base64_decode(s)
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+                .unwrap_or_default()
+        }
     });
     engine.register_fn("timestamp", || -> String {
         SystemTime::now()
@@ -545,7 +620,13 @@ pub fn run_script(
     scope.push("duration", resp_time);
 
     let normalized = normalize_script_for_rhai(script);
-    if let Err(err) = engine.eval_with_scope::<Dynamic>(&mut scope, &normalized)
+    let exec_res = match compile_cached_ast(&normalized) {
+        Ok(ast) => engine
+            .eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
+            .map_err(|e| format!("{e}")),
+        Err(compile_err) => Err(compile_err),
+    };
+    if let Err(err) = exec_res
         && let Ok(mut st) = state.lock()
     {
         let msg = format!("[Error] 脚本执行错误: {err}");

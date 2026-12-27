@@ -1,21 +1,40 @@
-use crate::model::{AppData, EnvConfig, TreeNode, WorkspaceRecord};
-use std::collections::HashMap;
+use crate::model::{
+    AppData, CURRENT_SCHEMA_VERSION, EnvConfig, TreeNode, UiStateSnapshot, WorkspaceRecord,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_GIT_IMPORT_DEPTH: usize = 16;
 
 pub fn app_data_dir() -> PathBuf {
-    // Portable mode: if `wepost-portable` marker exists next to executable, store data locally
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-        && parent.join("wepost-portable").exists()
-    {
-        return parent.join("wepost-data");
+    // 1. Explicit enterprise / CI override via WEPOST_DATA_DIR
+    if let Ok(custom) = std::env::var("WEPOST_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    // 2. Portable mode: check next to executable (and outside `.app` bundle on macOS)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if parent.join("wepost-portable").exists() {
+                return parent.join("wepost-data");
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(app_bundle) = exe
+                .ancestors()
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+                && let Some(bundle_parent) = app_bundle.parent()
+                && bundle_parent.join("wepost-portable").exists()
+            {
+                return bundle_parent.join("wepost-data");
+            }
+        }
     }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -24,6 +43,83 @@ pub fn app_data_dir() -> PathBuf {
 
 pub fn data_file_path() -> PathBuf {
     app_data_dir().join("data.json")
+}
+
+pub fn ui_state_file_path() -> PathBuf {
+    app_data_dir().join("ui_state.json")
+}
+
+/// Cross-process advisory lock file with stale lock cleanup and bounded spin wait.
+struct CrossProcessFileLock {
+    path: PathBuf,
+    acquired: bool,
+}
+
+impl CrossProcessFileLock {
+    fn acquire(dir: &Path) -> Self {
+        let lock_path = dir.join(".wepost.lock");
+        let _ = fs::create_dir_all(dir);
+        for attempt in 0..40 {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Self {
+                        path: lock_path,
+                        acquired: true,
+                    };
+                }
+                Err(_) => {
+                    // Break stale lock older than 15 seconds (e.g. from previous crash)
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default() > Duration::from_secs(15)
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if attempt < 39 {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        Self {
+            path: lock_path,
+            acquired: false,
+        }
+    }
+}
+
+impl Drop for CrossProcessFileLock {
+    fn drop(&mut self) {
+        if self.acquired {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // On Windows, AV scanners or concurrent readers can transiently hold sharing locks.
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 fn write_file_atomic_secure(target: &Path, contents: &[u8]) -> Result<(), String> {
@@ -58,9 +154,13 @@ fn write_file_atomic_secure(target: &Path, contents: &[u8]) -> Result<(), String
     }
     drop(file);
 
-    if let Err(e) = fs::rename(&tmp, target) {
+    if let Err(e) = rename_with_retry(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed to commit {}: {e}", target.display()));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_file) = fs::File::open(dir) {
+        let _ = dir_file.sync_all();
     }
     Ok(())
 }
@@ -139,24 +239,76 @@ fn quarantine_corrupt_data_file(path: &Path) {
     }
 }
 
+static LAST_STORAGE_WARNINGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn push_storage_warning(msg: String) {
+    let lock = LAST_STORAGE_WARNINGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        if list.len() < 16 {
+            list.push(msg);
+        }
+    }
+}
+
+/// Drains startup/storage diagnostics (backup recovery, future schema version, vault issues) for UI banners.
+pub fn take_storage_warnings() -> Vec<String> {
+    let mut out = crate::vault::take_vault_warnings();
+    if let Some(err) = crate::vault::vault_health_error() {
+        out.insert(0, err);
+    }
+    let lock = LAST_STORAGE_WARNINGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        out.extend(list.drain(..));
+    }
+    out
+}
+
+/// Migrate `AppData` forward cleanly across schema versions and reconcile legacy dual fields.
+fn migrate_app_data(data: &mut AppData) -> bool {
+    let mut changed = false;
+    // Sync legacy `dark_mode` with `theme_mode` if user was on schema v1
+    if data.schema_version < CURRENT_SCHEMA_VERSION {
+        if data.theme_mode == "dark" {
+            data.dark_mode = true;
+        } else if data.theme_mode == "light" {
+            data.dark_mode = false;
+        }
+        data.schema_version = CURRENT_SCHEMA_VERSION;
+        changed = true;
+    }
+    changed
+}
+
 fn load_app_data_from_dir(dir: &Path) -> (AppData, bool) {
     let path = dir.join("data.json");
     if path.exists() {
         if let Some(parsed) = try_parse_app_data_file(&path) {
+            if parsed.schema_version > CURRENT_SCHEMA_VERSION {
+                push_storage_warning(format!(
+                    "检测到更新版本的数据格式 (schema v{} > v{})，请升级 WePost 以避免字段丢失",
+                    parsed.schema_version, CURRENT_SCHEMA_VERSION
+                ));
+            }
             return (parsed, false);
         }
         // Data file exists but failed to read/parse: quarantine it and recover from newest valid backup.
         quarantine_corrupt_data_file(&path);
         let backup_dir = dir.join("backups");
-        for (_, bpath) in list_backups_in_dir(&backup_dir) {
+        for (bname, bpath) in list_backups_in_dir(&backup_dir) {
             if let Some(recovered) = try_parse_app_data_file(&bpath) {
                 eprintln!(
                     "[WePost storage] Recovered AppData from backup {}",
                     bpath.display()
                 );
+                push_storage_warning(format!(
+                    "主数据文件 data.json 损坏已隔离，已自动从最近备份 `{bname}` 恢复工作区"
+                ));
                 return (recovered, true);
             }
         }
+        push_storage_warning(
+            "主数据文件 data.json 损坏且无可用备份，原文件已隔离为 data.json.corrupt.* 并初始化空白工作区".to_string(),
+        );
     }
     (AppData::default(), false)
 }
@@ -164,8 +316,39 @@ fn load_app_data_from_dir(dir: &Path) -> (AppData, bool) {
 pub fn load_app_data() -> AppData {
     let dir = app_data_dir();
     let (mut parsed, recovered_from_backup) = load_app_data_from_dir(&dir);
+
+    // Overlay lightweight ui_state.json if newer than data.json
+    let ui_path = dir.join("ui_state.json");
+    if ui_path.exists()
+        && let Ok(raw_ui) = fs::read_to_string(&ui_path)
+        && let Ok(ui) = serde_json::from_str::<UiStateSnapshot>(&raw_ui)
+    {
+        if !ui.active_workspace_id.is_empty()
+            && parsed
+                .workspaces
+                .iter()
+                .any(|w| w.id == ui.active_workspace_id)
+        {
+            parsed.active_workspace_id = ui.active_workspace_id;
+        }
+        parsed.open_tabs = ui.open_tabs;
+        parsed.active_req_id = ui.active_req_id;
+        parsed.expanded_ids = ui.expanded_ids;
+        parsed.has_saved_expanded = ui.has_saved_expanded;
+        if ui.sidebar_width >= 160.0 {
+            parsed.sidebar_width = ui.sidebar_width;
+        }
+        if (0.15..=0.85).contains(&ui.split_ratio) {
+            parsed.split_ratio = ui.split_ratio;
+        }
+    }
+
+    let migrated = migrate_app_data(&mut parsed);
     let backfilled = backfill_missing_plugin_fields(&mut parsed);
-    if recovered_from_backup || backfilled {
+    if (recovered_from_backup || backfilled || migrated)
+        && crate::vault::vault_health_error().is_none()
+        && parsed.schema_version <= CURRENT_SCHEMA_VERSION
+    {
         let _ = save_app_data(&parsed);
     }
     parsed
@@ -232,18 +415,43 @@ fn backfill_missing_plugin_fields(data: &mut AppData) -> bool {
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static COMMITTED_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically writes `data.json` via secure temp file (0600 on Unix + fsync) + rename,
+/// Atomically writes `data.json` via cross-process lock + secure temp file (0600 on Unix + fsync) + rename,
 /// and keeps rolling zero-padded snapshots in `backups/`.
 pub fn save_app_data(data: &AppData) -> Result<(), String> {
+    if let Some(vault_err) = crate::vault::vault_health_error() {
+        return Err(format!("已中止写入以防止密钥损坏覆写凭据: {vault_err}"));
+    }
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app_data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    let _proc_lock = CrossProcessFileLock::acquire(&dir);
+
     let secured = crate::vault::encrypt_app_data_for_disk(data);
     let json = serde_json::to_string_pretty(&secured)
         .map_err(|e| format!("Failed to serialize data: {e}"))?;
     let target = data_file_path();
     write_file_atomic_secure(&target, json.as_bytes())?;
+
+    // Keep ui_state.json in sync on full writes too
+    let ui_snap = UiStateSnapshot {
+        active_workspace_id: data.active_workspace_id.clone(),
+        open_tabs: data.open_tabs.clone(),
+        active_req_id: data.active_req_id.clone(),
+        expanded_ids: data.expanded_ids.clone(),
+        has_saved_expanded: data.has_saved_expanded,
+        sidebar_width: data.sidebar_width,
+        split_ratio: data.split_ratio,
+    };
+    if let Ok(ui_bytes) = serde_json::to_vec(&ui_snap) {
+        let _ = write_file_atomic_secure(&ui_state_file_path(), &ui_bytes);
+    }
+
+    // Bump committed seq so older queued async writes will never overwrite this sync write
+    let saver = async_saver();
+    let sync_seq = saver.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    COMMITTED_SEQ.fetch_max(sync_seq, Ordering::SeqCst);
 
     // Rolling backup (at most once every 5 minutes, keeping latest 10 snapshots)
     let backup_dir = dir.join("backups");
@@ -274,9 +482,20 @@ pub fn save_app_data(data: &AppData) -> Result<(), String> {
     Ok(())
 }
 
+/// Persists only the tiny `ui_state.json` snapshot (~1KB) without cloning or re-encrypting `AppData`.
+pub fn save_ui_state_async(snapshot: UiStateSnapshot) {
+    let saver = async_saver();
+    let mut guard = saver.pending_ui.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(snapshot);
+    saver.condvar.notify_one();
+}
+
 struct AsyncSaveState {
     pending: Mutex<Option<(u64, AppData)>>,
+    pending_ui: Mutex<Option<UiStateSnapshot>>,
+    flushing: AtomicBool,
     condvar: Condvar,
+    done_condvar: Condvar,
     seq: AtomicU64,
 }
 
@@ -286,41 +505,79 @@ fn async_saver() -> &'static Arc<AsyncSaveState> {
     ASYNC_SAVER.get_or_init(|| {
         let state = Arc::new(AsyncSaveState {
             pending: Mutex::new(None),
+            pending_ui: Mutex::new(None),
+            flushing: AtomicBool::new(false),
             condvar: Condvar::new(),
+            done_condvar: Condvar::new(),
             seq: AtomicU64::new(0),
         });
         let worker_state = Arc::clone(&state);
         let _ = std::thread::Builder::new()
             .name("wepost-storage-writer".to_string())
             .spawn(move || {
-                let mut last_written_seq: u64 = 0;
                 loop {
-                    let item = {
+                    // Wait until either full data or lightweight UI state is queued
+                    {
                         let mut guard = worker_state
                             .pending
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        while guard.is_none() {
+                        loop {
+                            let has_ui = worker_state
+                                .pending_ui
+                                .lock()
+                                .map(|g| g.is_some())
+                                .unwrap_or(false);
+                            if guard.is_some() || has_ui {
+                                break;
+                            }
                             guard = worker_state
                                 .condvar
                                 .wait(guard)
                                 .unwrap_or_else(|e| e.into_inner());
                         }
-                        guard.take()
-                    };
-                    if let Some((seq, data)) = item
-                        && seq > last_written_seq
-                    {
-                        let _ = save_app_data(&data);
-                        last_written_seq = seq;
+                        // Coalesce burst writes for 350ms unless an explicit flush is requested
+                        if !worker_state.flushing.load(Ordering::SeqCst) {
+                            let (g2, _) = worker_state
+                                .condvar
+                                .wait_timeout(guard, Duration::from_millis(350))
+                                .unwrap_or_else(|e| e.into_inner());
+                            drop(g2);
+                        }
                     }
+
+                    let item = worker_state
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((seq, data)) = item
+                        && seq > COMMITTED_SEQ.load(Ordering::SeqCst)
+                    {
+                        if let Err(e) = save_app_data(&data) {
+                            eprintln!("[WePost storage] Async save error: {e}");
+                        }
+                    }
+
+                    let ui_item = worker_state
+                        .pending_ui
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(ui) = ui_item
+                        && let Ok(bytes) = serde_json::to_vec(&ui)
+                    {
+                        let _ = write_file_atomic_secure(&ui_state_file_path(), &bytes);
+                    }
+
+                    worker_state.done_condvar.notify_all();
                 }
             });
         state
     })
 }
 
-/// Non-blocking background persistence via a single persistent writer thread.
+/// Non-blocking background persistence via a single persistent debounced writer thread.
 /// Rapid consecutive saves are coalesced and written strictly in monotonic order.
 pub fn save_app_data_async(data: AppData) {
     let saver = async_saver();
@@ -336,6 +593,36 @@ pub fn save_app_data_async(data: AppData) {
     saver.condvar.notify_one();
 }
 
+/// Synchronously flushes any queued background writes (used during clean window close / quit).
+pub fn flush_storage() {
+    let Some(saver) = ASYNC_SAVER.get() else {
+        return;
+    };
+    saver.flushing.store(true, Ordering::SeqCst);
+    saver.condvar.notify_one();
+    let pending_data = saver
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((seq, data)) = pending_data
+        && seq > COMMITTED_SEQ.load(Ordering::SeqCst)
+    {
+        let _ = save_app_data(&data);
+    }
+    let pending_ui = saver
+        .pending_ui
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(ui) = pending_ui
+        && let Ok(bytes) = serde_json::to_vec(&ui)
+    {
+        let _ = write_file_atomic_secure(&ui_state_file_path(), &bytes);
+    }
+    saver.flushing.store(false, Ordering::SeqCst);
+}
+
 fn is_template_placeholder(v: &str) -> bool {
     let t = v.trim();
     if let Some(inner) = t.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
@@ -345,7 +632,7 @@ fn is_template_placeholder(v: &str) -> bool {
     }
 }
 
-fn redact_value_for_export(v: &str) -> String {
+pub fn redact_value_for_export(v: &str) -> String {
     let t = v.trim();
     if t.is_empty() || is_template_placeholder(t) {
         v.to_string()
@@ -354,7 +641,39 @@ fn redact_value_for_export(v: &str) -> String {
     }
 }
 
-fn redact_node_for_export(node: &TreeNode) -> TreeNode {
+/// Redacts common inline hardcoded secrets (JWTs, sk-/ghp_/AKIA tokens, PEM blocks) in bodies/scripts.
+pub fn redact_text_secrets_for_export(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.contains("-----BEGIN") && raw.contains("PRIVATE KEY-----") {
+        return "{{REDACTED_PRIVATE_KEY}}".to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for token in raw.split_inclusive(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '=' | ')' | '}' | ']')
+    }) {
+        let trimmed = token.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '=' | ')' | '}' | ']')
+        });
+        let suffix = &token[trimmed.len()..];
+        let is_secret_tok = trimmed.starts_with("eyJhbGciOi")
+            || trimmed.starts_with("sk-proj-")
+            || trimmed.starts_with("sk-ant-")
+            || (trimmed.starts_with("sk-") && trimmed.len() >= 24)
+            || (trimmed.starts_with("ghp_") && trimmed.len() >= 24)
+            || (trimmed.starts_with("AKIA") && trimmed.len() == 20);
+        if is_secret_tok {
+            out.push_str("{{REDACTED}}");
+            out.push_str(suffix);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+pub fn redact_node_for_export(node: &TreeNode) -> TreeNode {
     let mut clean = node.clone();
     if let Some(auth) = clean.auth.as_mut() {
         if let Some(t) = auth.token.as_mut() {
@@ -369,13 +688,67 @@ fn redact_node_for_export(node: &TreeNode) -> TreeNode {
         if let Some(s) = auth.oauth2_client_secret.as_mut() {
             *s = redact_value_for_export(s);
         }
+        if let Some(s) = auth.aws_secret_key.as_mut() {
+            *s = redact_value_for_export(s);
+        }
+        if let Some(s) = auth.aws_session_token.as_mut() {
+            *s = redact_value_for_export(s);
+        }
+        if let Some(s) = auth.oauth2_pkce_verifier.as_mut() {
+            *s = redact_value_for_export(s);
+        }
     }
     for h in &mut clean.headers {
         if crate::vault::is_sensitive_header_name(&h.key) {
             h.value = redact_value_for_export(&h.value);
         }
     }
+    for p in &mut clean.params {
+        if crate::vault::is_sensitive_env_key(&p.key) {
+            p.value = redact_value_for_export(&p.value);
+        }
+    }
+    for p in &mut clean.form_params {
+        if crate::vault::is_sensitive_env_key(&p.key) {
+            p.value = redact_value_for_export(&p.value);
+        }
+    }
+    if let Some(b) = clean.body.as_mut() {
+        *b = redact_text_secrets_for_export(b);
+    }
+    if let Some(s) = clean.pre_script.as_mut() {
+        *s = redact_text_secrets_for_export(s);
+    }
+    if let Some(s) = clean.post_script.as_mut() {
+        *s = redact_text_secrets_for_export(s);
+    }
+    if let Some(ex) = clean.saved_example.as_mut() {
+        *ex = redact_text_secrets_for_export(ex);
+    }
     clean
+}
+
+/// Recursively converts JSON objects to sorted-key order for deterministic Git diffs.
+fn canonicalize_json_value(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, val)| (k, canonicalize_json_value(val)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(canonicalize_json_value).collect())
+        }
+        other => other,
+    }
+}
+
+fn to_deterministic_pretty_json<T: serde::Serialize>(val: &T) -> Result<String, String> {
+    let raw = serde_json::to_value(val).map_err(|e| e.to_string())?;
+    let canon = canonicalize_json_value(raw);
+    serde_json::to_string_pretty(&canon).map_err(|e| e.to_string())
 }
 
 fn redact_envs_for_export(envs: &[EnvConfig]) -> Vec<EnvConfig> {
@@ -414,14 +787,55 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
         .map_err(|e| format!("解析导出目录失败: {e}"))?;
 
     let safe_envs = redact_envs_for_export(&ws.envs);
-    let envs_json =
-        serde_json::to_string_pretty(&safe_envs).map_err(|e| format!("序列化环境失败: {e}"))?;
+    let envs_json = to_deterministic_pretty_json(&safe_envs)
+        .map_err(|e| format!("序列化环境失败: {e}"))?;
     fs::write(out_dir.join("environments.json"), envs_json)
         .map_err(|e| format!("写入 environments.json 失败: {e}"))?;
 
+    // Persist workspace shared field notes for team sync via Git
+    if !ws.shared_field_notes.is_empty() {
+        let notes_json = to_deterministic_pretty_json(&ws.shared_field_notes)
+            .map_err(|e| format!("序列化共享字段词典失败: {e}"))?;
+        fs::write(out_dir.join("shared_field_notes.json"), notes_json)
+            .map_err(|e| format!("写入 shared_field_notes.json 失败: {e}"))?;
+    }
+
     let mut count = 0usize;
     for node in &ws.nodes {
+        if node.is_draft == Some(true) {
+            continue;
+        }
         if !node.is_request() {
+            // Preserve folder/collection docs, auth, and scripts in `_folder.json`
+            if node.docs.is_some() || node.auth.is_some() || node.pre_script.is_some() || node.post_script.is_some() {
+                let mut parts = vec![sanitize_filename(&node.name)];
+                let mut cur_parent = node.parent_id.as_deref();
+                let mut guard = 0;
+                while let Some(pid) = cur_parent {
+                    guard += 1;
+                    if guard > 12 {
+                        break;
+                    }
+                    if let Some(p) = ws.nodes.iter().find(|n| n.id == pid) {
+                        parts.push(sanitize_filename(&p.name));
+                        cur_parent = p.parent_id.as_deref();
+                    } else {
+                        break;
+                    }
+                }
+                parts.reverse();
+                let mut folder = out_dir.to_path_buf();
+                for seg in parts {
+                    folder = folder.join(seg);
+                }
+                let _ = fs::create_dir_all(&folder);
+                if ensure_inside_dir(&canon_out, &folder).is_ok() {
+                    let safe_folder = redact_node_for_export(node);
+                    if let Ok(meta) = to_deterministic_pretty_json(&safe_folder) {
+                        let _ = fs::write(folder.join("_folder.json"), meta);
+                    }
+                }
+            }
             continue;
         }
         // Build safe folder path from ancestors
@@ -467,7 +881,7 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
         }
 
         let safe_node = redact_node_for_export(node);
-        let content = serde_json::to_string_pretty(&safe_node)
+        let content = to_deterministic_pretty_json(&safe_node)
             .map_err(|e| format!("序列化请求失败: {e}"))?;
         fs::write(folder.join(fname), content).map_err(|e| format!("写入文件失败: {e}"))?;
         count += 1;

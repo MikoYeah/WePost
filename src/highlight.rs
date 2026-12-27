@@ -44,7 +44,7 @@ struct SegmentHitData {
 struct LineHitData {
     origin: Point<Pixels>,
     line_height: Pixels,
-    text: String,
+    text: Arc<str>,
     wrapped: Option<WrappedLine>,
     shaped: Option<ShapedLine>,
     segments: Vec<SegmentHitData>,
@@ -1273,6 +1273,24 @@ pub fn render_highlighted_line_with_wrap(
         );
     }
 
+    // Safety guard: never wrap/tokenize multi-megabyte minified single lines in the non-virtualized
+    // segment path (avoids UI freezes on >64KB minified JSON/log lines).
+    const MAX_WRAP_LINE_BYTES: usize = 64 * 1024;
+    let effective_line: std::borrow::Cow<'_, str> = if line.len() > MAX_WRAP_LINE_BYTES {
+        let mut cut = MAX_WRAP_LINE_BYTES;
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        std::borrow::Cow::Owned(format!(
+            "{}  /* [WePost] 单行超长 ({} 字节)，已折叠预览以保护性能；请点击格式化或关闭软换行查看完整内容 */",
+            &line[..cut],
+            line.len()
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    };
+    let line = effective_line.as_ref();
+
     let (segments, hanging_indent_px) = wrap_code_line_segments(line, avail_w, font_size);
     if segments.len() <= 1 {
         return render_highlighted_line_with_hit_state(
@@ -1397,18 +1415,26 @@ pub fn render_highlighted_line_with_wrap(
 
     let seg_count = segments.len();
     let total_chars = line.chars().count();
-    let line_full_owned = line.to_string();
+    let line_full_arc: Arc<str> = Arc::from(line);
     let mut rows: Vec<AnyElement> = Vec::with_capacity(seg_count);
+    let mut hl_cursor = 0usize;
 
     for (seg_idx, (c_start, c_end, b_start, b_end)) in segments.into_iter().enumerate() {
         let seg_text = &line[b_start..b_end];
         let mut seg_hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-        for (r, style) in &full_highlights {
+        // Monotonic cursor keeps highlight slicing O(Segments + Tokens) instead of O(Segments * Tokens)
+        while hl_cursor < full_highlights.len() && full_highlights[hl_cursor].0.end <= b_start {
+            hl_cursor += 1;
+        }
+        let mut scan = hl_cursor;
+        while scan < full_highlights.len() && full_highlights[scan].0.start < b_end {
+            let (ref r, style) = full_highlights[scan];
             let lo = r.start.max(b_start);
             let hi = r.end.min(b_end);
             if lo < hi {
-                seg_hl.push(((lo - b_start)..(hi - b_start), *style));
+                seg_hl.push(((lo - b_start)..(hi - b_start), style));
             }
+            scan += 1;
         }
         let styled = if seg_text.is_empty() {
             StyledText::new(SharedString::from(" "))
@@ -1427,7 +1453,7 @@ pub fn render_highlighted_line_with_wrap(
 
         let seg_probe: Option<AnyElement> = hit_box.clone().map(|hb| {
             let seg_owned = seg_text.to_string();
-            let line_full = line_full_owned.clone();
+            let line_full = Arc::clone(&line_full_arc);
             canvas(
                 move |bounds, window, _| {
                     let style = window.text_style();
@@ -1444,7 +1470,7 @@ pub fn render_highlighted_line_with_wrap(
                         let data = g.get_or_insert_with(|| LineHitData {
                             origin: bounds.origin,
                             line_height: lh,
-                            text: line_full.clone(),
+                            text: Arc::clone(&line_full),
                             wrapped: None,
                             shaped: None,
                             segments: Vec::new(),
@@ -1452,7 +1478,7 @@ pub fn render_highlighted_line_with_wrap(
                         if seg_idx == 0 {
                             data.origin = bounds.origin;
                             data.line_height = lh;
-                            data.text = line_full.clone();
+                            data.text = Arc::clone(&line_full);
                             data.segments.clear();
                         }
                         data.segments.push(SegmentHitData {
@@ -1741,7 +1767,7 @@ pub fn render_highlighted_line_with_hit_state(
                     *g = Some(LineHitData {
                         origin: bounds.origin,
                         line_height,
-                        text: line_hit.clone(),
+                        text: Arc::from(line_hit.as_str()),
                         wrapped,
                         shaped,
                         segments: Vec::new(),
@@ -1776,7 +1802,7 @@ pub fn render_highlighted_line_with_hit_state(
                             if let Some(ref hb) = caret_hit_box
                                 && let Ok(g) = hb.inner.lock()
                                 && let Some(ref d) = *g
-                                && d.text == line_owned
+                                && d.text.as_ref() == line_owned.as_str()
                             {
                                 if let Some(ref w) = d.wrapped
                                     && let Some(pos) = w.position_for_index(byte_idx, d.line_height)

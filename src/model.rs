@@ -50,6 +50,20 @@ pub struct AuthConfig {
     pub oauth2_client_secret: Option<String>,
     #[serde(default)]
     pub oauth2_scope: Option<String>,
+    #[serde(default)]
+    pub oauth2_pkce_verifier: Option<String>,
+    #[serde(default)]
+    pub oauth2_pkce_challenge: Option<String>,
+    #[serde(default)]
+    pub aws_access_key: Option<String>,
+    #[serde(default)]
+    pub aws_secret_key: Option<String>,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
+    #[serde(default)]
+    pub aws_service: Option<String>,
 }
 
 fn default_auth_type() -> String {
@@ -233,6 +247,59 @@ pub struct WorkspaceRecord {
     pub shared_field_notes: HashMap<String, String>,
 }
 
+impl WorkspaceRecord {
+    /// Builds an O(1) lookup map from node ID to index inside `self.nodes`.
+    pub fn node_index_map(&self) -> HashMap<&str, usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect()
+    }
+
+    /// Returns true if moving `dragged_id` under `target_parent_id` would create a cycle.
+    pub fn would_create_cycle(&self, dragged_id: &str, target_parent_id: Option<&str>) -> bool {
+        let index = self.node_index_map();
+        let mut visited = std::collections::HashSet::new();
+        let mut cur = target_parent_id;
+        while let Some(pid) = cur {
+            if pid == dragged_id || !visited.insert(pid) {
+                return true;
+            }
+            cur = index
+                .get(pid)
+                .and_then(|&idx| self.nodes[idx].parent_id.as_deref());
+        }
+        false
+    }
+
+    /// O(N) BFS descendant collection (replaces O(N^2) repeated linear scans).
+    pub fn collect_descendant_ids(&self, root_id: &str) -> Vec<String> {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for n in &self.nodes {
+            if let Some(pid) = n.parent_id.as_deref() {
+                children.entry(pid).or_default().push(n.id.as_str());
+            }
+        }
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        seen.insert(root_id);
+        queue.push_back(root_id);
+        while let Some(curr) = queue.pop_front() {
+            result.push(curr.to_string());
+            if let Some(kids) = children.get(curr) {
+                for &k in kids {
+                    if seen.insert(k) {
+                        queue.push_back(k);
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
@@ -246,6 +313,15 @@ pub struct HistoryEntry {
     pub duration_ms: u64,
     pub size_bytes: usize,
     pub req_id: Option<String>,
+    /// Snapshot of request headers at send time (redacted) for accurate replay.
+    #[serde(default)]
+    pub request_headers: Vec<KVItem>,
+    /// Snapshot of request body at send time (capped) for replay & comparison.
+    #[serde(default)]
+    pub request_body: Option<String>,
+    /// Snapshot of response body at send time (capped at 64 KiB) for Response Diff.
+    #[serde(default)]
+    pub response_body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,9 +407,31 @@ pub struct ProxyProfile {
     pub config: ProxyConfig,
 }
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+/// Lightweight UI-only state persisted separately in `ui_state.json` to avoid cloning/re-encrypting
+/// the full `AppData` workspace payload on every tab switch, folder toggle, or pane resize.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiStateSnapshot {
+    pub active_workspace_id: String,
+    pub open_tabs: Vec<String>,
+    pub active_req_id: Option<String>,
+    pub expanded_ids: Vec<String>,
+    pub has_saved_expanded: bool,
+    pub sidebar_width: f32,
+    pub split_ratio: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppData {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub workspaces: Vec<WorkspaceRecord>,
     pub active_workspace_id: String,
     #[serde(default)]
@@ -630,6 +728,7 @@ impl Default for AppData {
         };
 
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             workspaces: vec![ws],
             active_workspace_id: "ws_default".to_string(),
             dark_mode: false,
@@ -738,6 +837,8 @@ pub struct AiStreamMetrics {
     pub cached_tokens: Option<u64>,
     pub tokens_per_sec: Option<f64>,
     pub is_tps_estimated: bool,
+    /// Estimated USD cost for this completion based on model pricing table (if known).
+    pub estimated_cost_usd: Option<f64>,
     pub finish_reason: Option<String>,
     pub reasoning_text: String,
     pub content_text: String,
@@ -767,10 +868,14 @@ pub struct HttpResponseData {
 impl HttpResponseData {
     pub fn with_caches(mut self) -> Self {
         const MAX_EAGER_JSON_BYTES: usize = 4 * 1024 * 1024;
-        self.cached_pretty_lines =
-            std::sync::Arc::new(self.formatted_body.lines().map(str::to_string).collect());
-        self.cached_raw_lines =
-            std::sync::Arc::new(self.body.lines().map(str::to_string).collect());
+        let raw_lines = std::sync::Arc::new(self.body.lines().map(str::to_string).collect::<Vec<_>>());
+        if self.formatted_body == self.body {
+            self.cached_pretty_lines = std::sync::Arc::clone(&raw_lines);
+        } else {
+            self.cached_pretty_lines =
+                std::sync::Arc::new(self.formatted_body.lines().map(str::to_string).collect());
+        }
+        self.cached_raw_lines = raw_lines;
         self.cached_json = if self.body.len() <= MAX_EAGER_JSON_BYTES {
             serde_json::from_str::<serde_json::Value>(self.body.trim())
                 .ok()
