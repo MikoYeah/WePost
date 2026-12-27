@@ -1,89 +1,187 @@
+<div align="center">
+
+<img src="assets/icons/icon.png" width="96" height="96" alt="WePost Logo" />
+
 # WePost
 
-> **极速、零账号、纯 Rust + GPUI 原生 GPU 渲染的全协议桌面 API 客户端**
->
-> Cold start in **~0.2s** · Memory **45–95 MB** · Binary **~9–14 MB** · **100% Local-First & Offline**
+**极速、零账号、纯 Rust + GPUI 原生 GPU 渲染的全协议 AI-Native 桌面 API 客户端**
 
-[![Release](https://img.shields.io/github/v/release/MikoYeah/WePost?style=flat-square&color=6366f1)](https://github.com/MikoYeah/WePost/releases)
+Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~11 MB** · **100% Local-First & Offline**
+
+[![Release](https://img.shields.io/github/v/release/MikoYeah/WePost?style=flat-square&color=3b82f6)](https://github.com/MikoYeah/WePost/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/MikoYeah/WePost/ci.yml?style=flat-square&label=CI)](https://github.com/MikoYeah/WePost/actions)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg?style=flat-square)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg?style=flat-square)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-6366f1.svg?style=flat-square)](https://github.com/MikoYeah/WePost/releases)
+
+[下载安装](#-下载与安装) · [核心对比](#-为什么选择-wepost) · [AI 与 MCP](#-ai-native-与双向-mcp-生态) · [原生 gRPC](#-全协议原生引擎) · [政企内网](#-国企--金融--封闭内网优势) · [CLI 自动化](#-原生-rust-wepost-cli)
+
+</div>
+
+---
+
+## 🖼️ 界面预览
+
+![WePost v3.1.0 Desktop Showcase](assets/showcase/hero-dark.png)
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="assets/showcase/ai-mcp-eval.png" alt="AI Multi-Model Eval Matrix" />
+      <p align="center"><sub>AI 多模型并发评测矩阵（TTFT / tok/s / USD 成本横评）</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/showcase/diff-auth-security.png" alt="Semantic JSON Diff & Auth" />
+      <p align="center"><sub>语义 JSON Diff · OAuth 2.0 PKCE & AWS SigV4 · 10 语言生成</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## ✨ 为什么选择 WePost？
 
-| 维度 | **WePost (Pure Rust · GPUI)** | Postman / Apifox | Bruno / Insomnia |
-| :--- | :--- | :--- | :--- |
-| **底层架构** | **纯 Rust + GPUI (GPU 原生渲染)** | Electron + WebView | Electron + WebView |
-| **冷启动速度** | **~0.2 秒** | 3 ~ 6 秒 | 1.5 ~ 4 秒 |
-| **内存占用** | **45 ~ 95 MB** | 500 MB ~ 1.8 GB | 200 ~ 900 MB |
-| **登录与隐私** | **零账号、零云端强绑定、100% 离线** | 强制登录 + 云同步 | 本地 / 部分强登 |
-| **企业内网协议** | **原生支持 JRPC 插件 (Fat JAR) + WSDL/SOAP** | 不支持 / 需手拼 | 不支持 |
-| **响应字段注释** | **行内 `// 注释` + 工作区共享词典 + 一键生成实体** | 仅 Apifox Schema | 不支持 |
+| 维度 | **WePost v3.1.0** | **Yaak** | **Bruno** | **Postman** | **Apifox** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **底层架构** | **Pure Rust + GPUI 0.3（GPU 原生）** | Tauri + WebView | Electron | Electron（重型） | Electron（重型） |
+| **冷启动 / 内存** | **~0.2s / 45–95 MB** | 优 / ~120–200 MB | 中 / ~200 MB+ | 慢 / 500 MB–1.8 GB | 慢 / 400 MB–1 GB+ |
+| **本地优先 & 隐私** | **零账号、100% 离线、默认脱敏** | 本地加密 + Git | 纯文件 `.bru` Git | 强绑定云端 | 偏云端协作 |
+| **协议覆盖** | **HTTP/GQL/WS/SSE/原生 gRPC/WSDL/Java RPC/MCP** | HTTP/GQL/WS/SSE/gRPC | HTTP/GQL/WS | HTTP/GQL/WS/gRPC/MQTT | HTTP/GQL/WS/gRPC/Dubbo |
+| **AI & Agent 生态** | **12 工具双向 MCP Server + MCP Client + Eval Matrix** | 基础/无 | 基础/无 | Postbot（云端付费） | 云端 AI 助手 |
+| **本地加密安全** | **`enc:v2` HKDF-SHA256 + AAD Vault** | 本地加密 | 依赖 `.env` / 商业版 | 云端托管争议 | 私有化部署 |
+| **离线自动化 CLI** | **单文件原生 Rust `wepost-cli` + Node CLI** | 插件为主 | Bru CLI（Node） | Newman（Node） | Apifox CLI（Node） |
 
 ---
 
-## 🚀 核心特性
+## 🏢 国企 / 金融 / 封闭内网优势
 
-### 1. 全协议调试引擎
-- **HTTP / HTTPS / HTTP2**：全局 Keep-Alive 连接池复用、自动 GBK / GB18030 / Shift-JIS 字符集解码、双向参数与 URL 同步、批量粘贴与批量编辑、Form-Data / URL-Encoded / JSON / XML / Text。
-- **WebSocket (`WS`)**：基于纯 Rust `tokio-tungstenite` (`rustls`)，支持 `ws://` / `wss://` 实时双向消息流与自定义握手请求头。
-- **SSE 流式响应 (`SSE`)**：实时事件流解析，适配 AI / LLM 流式输出调试。
-- **GraphQL (`GQL`)**：专属 Query / Mutation + Variables (JSON) 上下双区编辑器。
-- **gRPC (`GRPC`)**：纯 Rust 本地 `.proto` 文件解析自动生成 JSON 模板 + Server Reflection 反射探测 + 明文 h2c / TLS 切换。
-- **WSDL / SOAP**：一键解析 WSDL 服务定义并生成可调用 SOAP 请求集合。
-- **私有协议插件（JRPC 等）**：支持外部插件与独立 Fat JAR 加载，轻松调试 Java 内部 RPC 服务。
+在断网、强保密、存量协议复杂的封闭内网环境中，WePost 相比强制登录上云的 Postman 具备显著合规与效率优势：
 
-### 2. 高效联调与开发提效
-- **响应字段行内 `// 注释` + 工作区共享词典**：在「响应示例」中为字段填写一次中文备注，同工作区所有接口响应自动显示行内 `// 注释`。
-- **一键生成强类型实体模型**：结合响应 JSON 与已填字段注释，一键生成 **Java Entity (`@Data` + Javadoc)**、**TypeScript Interface**、**Go Struct**、**Rust Struct**。
-- **JSONPath 实时提取过滤**：支持 `$.data.list[*].name`、`$..id` 实时过滤并一键复制。
-- **7 种语言调用代码生成**：一键生成并复制 `cURL`、`Java (OkHttp)`、`Java (Hutool)`、`Python (requests)`、`JS (fetch)`、`Go (net/http)`、`Rust (reqwest)`。
-- **智能编辑器体验**：无边框带行号高亮、JSON 代码块折叠（`▸`/`▾`）、实时 JSON 语法校验、括号/引号自动补全、跨行鼠标拖选与 `Shift+方向键` 选区、触控板双指捏合缩放、`{{` 环境变量实时补全、URL 栏粘贴 `curl` 自动识别。
-- **Cookie 自动捕获与可视化管理**：按域名自动捕获 `Set-Cookie` 并随请求携带，状态栏直达管理。
+- **数据 100% 不出内网**：零账号体系、零云端同步、零遥测外联；支持自定义内网根证书 CA（`WEPOST_CA_CERT_PEM`）与便携模式（`WEPOST_DATA_DIR`）。
+- **Vault `enc:v2` 本地加密与默认脱敏**：采用 RFC 5869 HKDF-SHA256 独立加密/MAC 子密钥 + AAD 上下文绑定 + `Zeroizing` 内存清零；导出 Markdown / OpenAPI / Postman / Git 目录默认将密钥替换为 `{{REDACTED}}`。
+- **全屏防泄密动态水印**：支持自定义 SVG 与动态工作区/环境/时间戳水印，满足投屏评审、外包驻场联调的防截屏泄密要求。
+- **存量政企协议开箱即用**：内置 **SOAP / WSDL 导入**、**Java RPC 插件（含 JEP-290 风格反序列化白名单与 `--daemon` 常驻）**、**GBK / GB18030 自动解码**。
+- **断网 CI 单文件落地**：原生 Rust `wepost-cli` 无 Node.js/npm 运行时依赖，直接放入内网 Jenkins / GitLab Runner 即可执行回归并输出 JUnit XML。
 
-### 3. 自动化测试、压测、Mock 与安全
-- **前置 / 后置脚本（Rhai 沙箱）**：内置 `md5` / `sha256` / `hmacSha256` / `base64` / `jsonPath` / `assertStatus` / `extract`，带操作步数与内存上限安全防护。
-- **跨集合编排（Flow Runner）+ 并发压测 + 本地 Mock Server + 内置 MCP Server**。
-- **安全体检与合规**：JWT 过期实时预警、硬编码 Token/密码/API Key 一键安全体检、响应异常堆栈/密码泄露提示、W3C `traceparent` 自动注入、截屏脱敏模式、回收站可视化还原、便携绿色版（`wepost-portable`）。
-- **多格式导入导出**：支持 Postman v2.1 / OpenAPI 3.0 / cURL / WSDL / 原 Vela·WePost 数据一键导入，以及 Postman v2.1 / OpenAPI 3.0 / Markdown API 文档 / Git 友好目录导出。
+---
+
+## 🚀 v3.1.0 核心特性
+
+### 1. 全协议原生引擎
+- **Pure-Rust 原生动态 gRPC（零 `grpcurl` 依赖）**：基于 `h2` + `tokio-rustls`（ALPN `h2`）实现明文 `h2c` 与 TLS 调用；内置 `.proto` 解析器与 `FileDescriptorProto` 二进制解析器，支持 **Server Reflection（`v1` / `v1alpha` 自动回退）**、Unary、Client Streaming 与 Server Streaming 多帧响应解码，以及 16MB gzip 解压炸弹保护。
+- **HTTP / HTTPS / HTTP2**：全局 Keep-Alive 连接池复用、双向参数与 URL 同步、Form-Data / URL-Encoded / JSON / XML / Text、自动 `Set-Cookie` 捕获管理。
+- **WebSocket (`WS`) / SSE (`SSE`)**：纯 Rust `tokio-tungstenite` (`rustls`)，事件驱动 `async_channel` 唤醒 + 33ms 批合并渲染、30s Ping 心跳与优雅 Close 握手。
+- **GraphQL (`GQL`)**：Query / Mutation + Variables JSON 双区编辑器。
+- **WSDL / SOAP & Java RPC 插件**：一键解析 WSDL 生成请求集合；外部插件支持独立 Fat JAR 与 `pluginConfig` 透传。
+
+### 2. AI-Native 与双向 MCP 生态
+- **内置 MCP Server（12 个 AI 工具 · 双向实时同步 UI）**：
+  - 支持 Cursor / Claude / Antigravity / Cline 直接调用 `get_last_response`、`update_field_notes`、`set_request_scripts`、`upsert_request`、`execute_request`、`manage_env_vars` 等工具并实时同步到桌面界面，完整支持 `resources/list|read` 与 `prompts/list|get`。
+  - 默认启用 **256-bit 持久化 Bearer 鉴权**、严格回环 `Host` 校验（防 DNS Rebinding）与默认拒绝跨源 CORS（可通过 `WEPOST_MCP_ALLOW_ORIGINS` 按需放行）。
+  ```json
+  {
+    "mcpServers": {
+      "wepost": {
+        "url": "http://127.0.0.1:4524",
+        "headers": {
+          "Authorization": "Bearer <在设置页一键复制>"
+        }
+      }
+    }
+  }
+  ```
+- **原生 MCP Client 调试器（`PowerTab::McpClient`）**：一键填入本机 WePost MCP 或连接任意外部 HTTP MCP Server，发现 Tools / Resources / Prompts 并发起参数化实时调用。
+- **AI 流式观测与多模型并发评测矩阵（`PowerTab::AiEval`）**：支持 OpenAI / Anthropic / Gemini / Ollama 协议的 TTFT、tok/s、Thinking 推理链、ToolCall 追踪与 USD 成本估算；同一 Prompt 并发横评多个模型，横向对比延迟、吞吐与费用。
+
+### 3. 研发提效与企业级鉴权
+- **双响应语义 Diff（`RespTab::Diff`）**：将任意响应固定为基准（或对比已保存示例），支持「语义 JSON 变更卡片（ADD / DEL / CHG / TYPE）」与「Unified 文本行级 Diff」瞬切。
+- **OAuth 2.0 PKCE (S256) & AWS SigV4**：一键生成 RFC 7636 `code_verifier` / `code_challenge`；发送时自动对最终 URL 与请求体计算 `AWS4-HMAC-SHA256` 并注入签名头。
+- **RFC 9535 JSONPath**：支持过滤表达式 `[?(@.price >= 30 && @.inStock == true)]`、嵌套通配、递归查询及深度/命中数安全限流。
+- **响应字段注释字典 → 4 语言实体 + OpenAPI Schema 推断**：一次填写中文注释，全工作区自动展示行内 `// 注释`，并联动生成 **Java `@Data`**、**TypeScript Interface**、**Go Struct**、**Rust Struct**。
+- **10 语言代码生成（防命令注入）**：`cURL`、`Python requests`、`Python httpx`、`JS fetch`、`TS fetch`、`Go net/http`、`Rust reqwest`、`Java OkHttp`、`C# HttpClient` 以及专用 `WS`（`websocat`）/ `GRPC`（`grpcurl`）。
+- **全格式导入导出**：支持 **Postman v2.1**、**Apifox**、**Bruno**、**Insomnia**、**HAR 1.2**、**OpenAPI 3.0 JSON & YAML**、**Swagger 2.0**、**Windows cmd/PowerShell/POSIX cURL**；支持确定性排序 Git 目录双向协作导出与 Flow Runner **JUnit XML** 报告导出。
+- **工具箱升级**：内置 Base64、URL 编解码、JWT 解码与 **HS256 验签**、MD5 / SHA-256 / HMAC-SHA256、Hex、UUID v4、Unix ↔ ISO-8601。
+- **流畅桌面体验**：4 大主题预设（`Antigravity` / `Fluent` / `Linear` / `Bruno`）、CJK IME 组合输入下划线渲染、Windows `AltGr` 兼容、虚拟列表 + 64KB 超长行保护、轻量 `ui_state.json` 拆分落盘、350ms 防抖原子写入。
+
+---
+
+## ⚡ 原生 Rust `wepost-cli`
+
+零 Node.js 依赖的单文件 CI/CD 命令行工具：
+
+```bash
+# 运行集合并输出 JUnit XML 报告（支持环境变量注入）
+wepost-cli run ./my-api --env prod --var TOKEN=$API_TOKEN --reporter junit --output report.xml
+
+# 安全体检（检测硬编码密钥与泄露风险）
+wepost-cli audit ./my-api
+
+# 导出为 Postman / OpenAPI / Markdown / JSON（默认脱敏）
+wepost-cli export ./my-api --format openapi --output openapi.json
+
+# 语义级 JSON / 文本差异对比
+wepost-cli diff baseline.json latest.json
+
+# 探测外部 MCP Server
+wepost-cli mcp-probe http://127.0.0.1:4524 --token "$MCP_TOKEN"
+```
 
 ---
 
 ## 📦 下载与安装
 
-前往 [GitHub Releases](https://github.com/MikoYeah/WePost/releases) 下载对应平台安装包：
+前往 [GitHub Releases](https://github.com/MikoYeah/WePost/releases) 下载对应平台安装包（含 `SHA256SUMS.txt` 与 SLSA 构建溯源证明）：
 
-- **macOS (Apple Silicon)**：`WePost-x.x.x-macos-arm64.dmg`
-- **macOS (Intel)**：`WePost-x.x.x-macos-x64.dmg`
-- **Windows (x64 安装版)**：`WePost-x.x.x-windows-x64-setup.exe`
-- **Linux (Debian/Ubuntu 安装版)**：`WePost-x.x.x-linux-amd64.deb`
+- **macOS (Apple Silicon)**：`WePost-3.1.0-macos-arm64.dmg`
+- **macOS (Intel)**：`WePost-3.1.0-macos-x64.dmg`
+- **Windows (x64 免管理员安装版)**：`WePost-3.1.0-windows-x64-setup.exe`
+- **Linux (Debian/Ubuntu 22.04+)**：`WePost-3.1.0-linux-amd64.deb`
+- **CLI & 插件**：`wepost-cli-*`、`wepost-plugin-java-rpc.jar`
 
-> macOS 首次打开如提示「无法验证开发者」，在终端执行：
+> **Homebrew (macOS)**：见 [packaging/wepost.rb](packaging/wepost.rb)。  
+> macOS 如安装未公证预发布包时提示「无法验证开发者」，可执行：
 > ```bash
 > xattr -cr /Applications/WePost.app
 > ```
+> 正式双端签名与 Apple 公证配置指引见 [packaging/RELEASE_SIGNING.md](packaging/RELEASE_SIGNING.md)。
 
 ---
 
-## 🛠️ 从源码构建
+## 🏗️ 工程架构与源码构建
+
+```text
+src/
+├── lib.rs              # 零 GPUI 核心库 (libwepost)：复用给桌面端、CLI 与集成测试
+├── grpc_proto.rs       # 纯 Rust 动态 Protobuf wire / .proto / FileDescriptorProto 编解码
+├── grpc_engine.rs      # 原生 HTTP/2 (h2 + rustls) gRPC 与 Server Reflection 引擎
+├── mcp_server.rs       # 12 工具双向实时 MCP Server (Bearer + Host/CORS 防护)
+├── mcp_client.rs       # 原生 HTTP / Stdio MCP Client 调试引擎
+├── diff.rs             # 语义 JSON Diff & 有界 LCS 文本 Diff
+├── vault.rs / storage.rs  # enc:v2 HKDF+AAD 加密 Vault、原子落盘与确定性 Git 导出
+├── bin/wepost_cli.rs   # 原生 Rust CLI 二进制
+├── main.rs             # GPUI 桌面应用入口
+└── ui/                 # 模块化界面 (auth_panel / diff_view / mcp_eval_tabs / sidebar / power_modal / settings_modal / modals)
+```
 
 需要 Rust 1.85+（2024 Edition）：
 
 ```bash
 git clone https://github.com/MikoYeah/WePost.git
 cd WePost
+
+# 启动桌面端
 cargo run --release
-```
 
-运行单元测试：
+# 构建原生 CLI
+cargo build --release --bin wepost-cli
 
-```bash
-cargo test
+# 运行全部单元测试与端到端集成测试
+cargo test --locked
 ```
 
 ---
 
-## 📄 开源协议
+## 🔒 安全与开源协议
 
-WePost 自 2026-12-18 起采用 [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE) 开源协议（2026-12-18 之前的历史版本继续适用原 MIT 协议），并提供商业双许可授权（详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CLA.md](CLA.md)）。
+- 漏洞报告与安全策略请查阅 [SECURITY.md](SECURITY.md)。
+- WePost 自 2026-12-18 起采用 [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE) 开源协议（2026-12-18 之前的历史版本继续适用原 MIT 协议），并提供商业双许可授权（详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CLA.md](CLA.md)）。
