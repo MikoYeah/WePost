@@ -118,7 +118,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/wepost-build.keychain-db" ]; then
             security delete-keychain "$RUNNER_TEMP/wepost-build.keychain-db" || true
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wepost-macos-${{ matrix.arch }}
           path: dist/*
@@ -238,7 +238,7 @@ jobs:
         run: |
           $pfxPath = Join-Path $env:RUNNER_TEMP "wepost-codesign.pfx"
           if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wepost-windows-x64-setup
           path: dist/*
@@ -315,7 +315,7 @@ jobs:
           if [ -f "target/release/wepost-cli" ]; then
             tar -czf "dist/wepost-cli-${VERSION}-linux-amd64.tar.gz" -C target/release wepost-cli
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wepost-linux-amd64-deb
           path: dist/*
@@ -335,7 +335,7 @@ jobs:
           mvn -B package
           mkdir -p ../../dist
           cp target/wepost-plugin-java-rpc.jar ../../dist/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wepost-plugin-java-rpc
           path: dist/wepost-plugin-java-rpc.jar
