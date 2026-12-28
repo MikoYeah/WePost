@@ -1195,6 +1195,314 @@ pub fn render_markdown_single_line(raw: &str, theme: &AppTheme) -> AnyElement {
     render_inline_row(trimmed, theme, 12.5)
 }
 
+/// Lightweight, zero-dependency syntax highlighter for fenced Markdown code blocks
+/// (SQL, JSON, Rust, Java, JS/TS, Go, Python, Bash/cURL, YAML, XML/HTML).
+/// Returns strictly sorted, non-overlapping UTF-8 byte ranges suitable for `StyledText`.
+pub fn highlight_code_block(
+    code: &str,
+    lang: &str,
+    theme: &AppTheme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    if code.is_empty() {
+        return out;
+    }
+
+    let l = lang.trim().to_ascii_lowercase();
+    let is_sql = matches!(
+        l.as_str(),
+        "sql" | "mysql" | "postgres" | "postgresql" | "oracle" | "sqlite" | "plsql" | "tsql"
+    );
+    let is_json = matches!(l.as_str(), "json" | "jsonc" | "json5");
+    let is_shell = matches!(l.as_str(), "bash" | "sh" | "shell" | "zsh" | "curl");
+
+    let kw_col: Hsla = if theme.is_dark {
+        gpui::rgb(0xc084fc).into()
+    } else {
+        gpui::rgb(0x7c3aed).into()
+    };
+    let str_col: Hsla = if theme.is_dark {
+        gpui::rgb(0x34d399).into()
+    } else {
+        gpui::rgb(0x059669).into()
+    };
+    let num_col: Hsla = if theme.is_dark {
+        gpui::rgb(0xfbbf24).into()
+    } else {
+        gpui::rgb(0xd97706).into()
+    };
+    let key_col: Hsla = if theme.is_dark {
+        gpui::rgb(0x38bdf8).into()
+    } else {
+        gpui::rgb(0x0284c7).into()
+    };
+    let cmt_col = theme.text_muted;
+
+    let kw_style = HighlightStyle {
+        color: Some(kw_col),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let str_style = HighlightStyle {
+        color: Some(str_col),
+        ..Default::default()
+    };
+    let num_style = HighlightStyle {
+        color: Some(num_col),
+        ..Default::default()
+    };
+    let key_style = HighlightStyle {
+        color: Some(key_col),
+        ..Default::default()
+    };
+    let cmt_style = HighlightStyle {
+        color: Some(cmt_col),
+        font_style: Some(FontStyle::Italic),
+        ..Default::default()
+    };
+
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+
+        // Block comment /* ... */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push((start..i, cmt_style));
+            continue;
+        }
+
+        // Line comments: `--` (SQL), `//` (C-like/JSONC), `#` (shell/python/yaml)
+        let is_line_cmt = (is_sql && b == b'-' && i + 1 < n && bytes[i + 1] == b'-')
+            || (!is_sql && b == b'/' && i + 1 < n && bytes[i + 1] == b'/')
+            || (!is_sql && !is_json && b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()));
+        if is_line_cmt {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push((start..i, cmt_style));
+            continue;
+        }
+
+        // Quoted strings: '...', "...", `...`
+        if b == b'\'' || b == b'"' || (!is_sql && b == b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if is_sql && quote == b'\'' && i + 1 < n && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' && quote != b'`' {
+                    break;
+                }
+                i += 1;
+            }
+            let end = clamp_char_boundary(code, i);
+            let mut is_json_key = false;
+            if is_json && quote == b'"' {
+                let mut k = end;
+                while k < n && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                if k < n && bytes[k] == b':' {
+                    is_json_key = true;
+                }
+            }
+            out.push((start..end, if is_json_key { key_style } else { str_style }));
+            continue;
+        }
+
+        // Shell flags (--flag, -X)
+        if is_shell
+            && b == b'-'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && i + 1 < n
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'-')
+        {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+                i += 1;
+            }
+            out.push((start..i, key_style));
+            continue;
+        }
+
+        // Numbers (standalone)
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            i += 1;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            out.push((start..i, num_style));
+            continue;
+        }
+
+        // Identifiers / Keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &code[start..i];
+            let is_kw = if is_sql {
+                matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "SELECT"
+                        | "DISTINCT"
+                        | "FROM"
+                        | "WHERE"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "INNER"
+                        | "OUTER"
+                        | "FULL"
+                        | "CROSS"
+                        | "JOIN"
+                        | "ON"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "IN"
+                        | "IS"
+                        | "NULL"
+                        | "AS"
+                        | "ORDER"
+                        | "BY"
+                        | "GROUP"
+                        | "HAVING"
+                        | "LIMIT"
+                        | "OFFSET"
+                        | "INSERT"
+                        | "INTO"
+                        | "VALUES"
+                        | "UPDATE"
+                        | "SET"
+                        | "DELETE"
+                        | "CREATE"
+                        | "ALTER"
+                        | "DROP"
+                        | "TABLE"
+                        | "INDEX"
+                        | "VIEW"
+                        | "CONCURRENTLY"
+                        | "DESC"
+                        | "ASC"
+                        | "CASE"
+                        | "WHEN"
+                        | "THEN"
+                        | "ELSE"
+                        | "END"
+                        | "UNION"
+                        | "ALL"
+                        | "EXISTS"
+                        | "LIKE"
+                        | "ILIKE"
+                        | "BETWEEN"
+                        | "TRUE"
+                        | "FALSE"
+                        | "COUNT"
+                        | "SUM"
+                        | "AVG"
+                        | "MIN"
+                        | "MAX"
+                        | "COALESCE"
+                )
+            } else if is_json {
+                matches!(word, "true" | "false" | "null")
+            } else {
+                matches!(
+                    word,
+                    "fn" | "let"
+                        | "mut"
+                        | "pub"
+                        | "struct"
+                        | "enum"
+                        | "impl"
+                        | "trait"
+                        | "use"
+                        | "mod"
+                        | "match"
+                        | "if"
+                        | "else"
+                        | "for"
+                        | "while"
+                        | "loop"
+                        | "return"
+                        | "async"
+                        | "await"
+                        | "const"
+                        | "static"
+                        | "type"
+                        | "where"
+                        | "class"
+                        | "interface"
+                        | "public"
+                        | "private"
+                        | "protected"
+                        | "void"
+                        | "new"
+                        | "import"
+                        | "export"
+                        | "from"
+                        | "function"
+                        | "var"
+                        | "def"
+                        | "try"
+                        | "catch"
+                        | "throw"
+                        | "package"
+                        | "func"
+                        | "go"
+                        | "defer"
+                        | "true"
+                        | "false"
+                        | "null"
+                        | "None"
+                        | "True"
+                        | "False"
+                        | "curl"
+                        | "echo"
+                )
+            };
+            if is_kw {
+                out.push((start..i, kw_style));
+            }
+            continue;
+        }
+
+        let ch = code[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 /// Render a single raw Markdown line with lightweight syntax coloring for Source Mode.
 /// Never injects U+200B zero-width spaces so source lines remain exact.
 pub fn render_markdown_source_line(line: &str, theme: &AppTheme) -> AnyElement {
@@ -1386,5 +1694,24 @@ mod tests {
                 .iter()
                 .any(|(_, st)| st.background_color == Some(sel_bg))
         );
+    }
+
+    #[test]
+    fn highlight_code_block_handles_sql_json_and_utf8_safely() {
+        let theme = crate::theme::theme_for(false, "antigravity");
+        let sql =
+            "SELECT DISTINCT a.id FROM tbl a WHERE a.code = '替换成DXID' -- 注释\nAND a.num = 42;";
+        let spans = highlight_code_block(sql, "sql", &theme);
+        assert!(spans.len() >= 7);
+        let mut prev = 0;
+        for (r, _) in &spans {
+            assert!(r.start >= prev && r.start < r.end);
+            assert!(sql.is_char_boundary(r.start) && sql.is_char_boundary(r.end));
+            prev = r.end;
+        }
+
+        let json = r#"{"status": "ok", "count": 12, "active": true}"#;
+        let jspans = highlight_code_block(json, "json", &theme);
+        assert!(jspans.len() >= 6);
     }
 }

@@ -122,6 +122,7 @@ pub enum ActiveField {
     Body,
     Docs,
     DocsLine(usize),
+    FolderDocs(String),
     PluginService,
     PluginMethod,
     PluginParams,

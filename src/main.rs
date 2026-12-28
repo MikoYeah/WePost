@@ -53,7 +53,7 @@ use json_tree::{JsonNodeKind, flatten_json_tree};
 use jsonpath::eval_jsonpath_pretty;
 use markdown::{
     MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
-    parse_markdown_blocks, render_markdown, render_markdown_source_line, word_byte_bounds_at,
+    highlight_code_block, parse_markdown_blocks, render_markdown_source_line, word_byte_bounds_at,
 };
 use mcp_server::{CachedResponseSnapshot, McpBridge, McpUiMutation, run_mcp_http_server};
 use mock_server::{MockHitLog, MockRoute, build_mock_routes, run_mock_http_server};
@@ -4894,6 +4894,13 @@ impl WePostApp {
         self.ai_ctx_menu = None;
     }
 
+    fn push_selectable_block(&self, text: String) -> usize {
+        let mut cache = self.ai_blocks_cache.borrow_mut();
+        let idx = cache.len();
+        cache.push(text);
+        idx
+    }
+
     fn is_ai_rendered_view_active(&self) -> bool {
         if self.resp_tab != RespTab::Body
             || self.resp_raw_mode
@@ -5273,6 +5280,10 @@ impl WePostApp {
                 let lines = self.docs_lines();
                 Some(lines.get(*idx).cloned().unwrap_or_default())
             }
+            ActiveField::FolderDocs(fid) => self
+                .active_workspace()
+                .and_then(|ws| ws.nodes.iter().find(|n| &n.id == fid))
+                .map(|n| n.docs.clone().unwrap_or_default()),
             ActiveField::AuthToken => self
                 .active_request()
                 .and_then(|r| r.auth.as_ref())
@@ -5472,6 +5483,7 @@ impl WePostApp {
             field,
             ActiveField::Body
                 | ActiveField::Docs
+                | ActiveField::FolderDocs(_)
                 | ActiveField::PluginParams
                 | ActiveField::PreScript
                 | ActiveField::PostScript
@@ -5564,6 +5576,15 @@ impl WePostApp {
                     req.docs = Some(lines.join("\n"));
                     modified_req = true;
                 }
+            }
+            ActiveField::FolderDocs(fid) => {
+                if let Some(ws) = self.active_workspace_mut()
+                    && let Some(n) = ws.nodes.iter_mut().find(|n| n.id == fid)
+                {
+                    let s = n.docs.get_or_insert_with(String::new);
+                    f(s);
+                }
+                self.persist();
             }
             ActiveField::AuthToken => {
                 if let Some(req) = self.active_request_mut() {
@@ -6377,7 +6398,8 @@ impl WePostApp {
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
-            } else if self.is_ai_rendered_view_active() {
+            } else if self.selected_ai_text_string().is_some() || self.is_ai_rendered_view_active()
+            {
                 self.copy_selected_ai_text(cx);
             } else {
                 self.copy_selected_response_lines(cx);
@@ -6549,7 +6571,10 @@ impl WePostApp {
 
         if self.active_field == ActiveField::None {
             if cmd && ks.key.eq_ignore_ascii_case("a") {
-                if self.is_ai_rendered_view_active() {
+                if self.is_ai_rendered_view_active()
+                    || self.ai_sel_anchor.is_some()
+                    || (self.resp_tab != RespTab::Body && !self.ai_blocks_cache.borrow().is_empty())
+                {
                     self.select_all_ai_text();
                     cx.notify();
                     return;
@@ -6657,6 +6682,7 @@ impl WePostApp {
                         | ActiveField::GqlVars
                         | ActiveField::WsMessageInput
                         | ActiveField::Docs
+                        | ActiveField::FolderDocs(_)
                         | ActiveField::PluginParams
                         | ActiveField::WatermarkText
                         | ActiveField::WatermarkCustomSvg
@@ -6723,6 +6749,7 @@ impl WePostApp {
                         | ActiveField::GqlVars
                         | ActiveField::WsMessageInput
                         | ActiveField::Docs
+                        | ActiveField::FolderDocs(_)
                         | ActiveField::PluginParams
                         | ActiveField::WatermarkText
                         | ActiveField::WatermarkCustomSvg
@@ -6945,6 +6972,7 @@ impl WePostApp {
                     ActiveField::Body
                     | ActiveField::Docs
                     | ActiveField::DocsLine(_)
+                    | ActiveField::FolderDocs(_)
                     | ActiveField::PluginParams
                     | ActiveField::PreScript
                     | ActiveField::PostScript
@@ -10217,6 +10245,27 @@ impl WePostApp {
             })
     }
 
+    fn node_full_path(&self, node_id: &str) -> String {
+        let Some(ws) = self.active_workspace() else {
+            return String::new();
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur_id = Some(node_id.to_string());
+        let mut guard = 0usize;
+        while let Some(id) = cur_id
+            && guard < 64
+        {
+            guard += 1;
+            let Some(n) = ws.nodes.iter().find(|n| n.id == id) else {
+                break;
+            };
+            parts.push(n.name.clone());
+            cur_id = n.parent_id.clone();
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
     fn render_folder_pane(
         &self,
         theme: &AppTheme,
@@ -10265,22 +10314,31 @@ impl WePostApp {
 
         let fid_req = node.id.clone();
         let fid_fld = node.id.clone();
+        let fid_docs_edit = node.id.clone();
+        let fid_docs_empty = node.id.clone();
+        let fid_docs_box = node.id.clone();
         let fid_add_jar = node.id.clone();
         let fid_del_base = node.id.clone();
+        let folder_docs_text = node.docs.clone().unwrap_or_default();
+        let folder_docs_focused =
+            matches!(&self.active_field, ActiveField::FolderDocs(id) if id == &node.id);
 
         div()
             .id("folder-pane-scroll")
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .when(!theme.is_soft_style, |d| d.bg(theme.bg_surface))
-            .p(px(28.0))
+            .px(px(28.0))
+            .py(px(24.0))
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(
                 div()
-                    .max_w(px(720.0))
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -10411,7 +10469,239 @@ impl WePostApp {
             )
             .child(
                 div()
-                    .max_w(px(720.0))
+                    .w_full()
+                    .rounded(px(theme.radius_md))
+                    .bg(theme.bg_window)
+                    .border_1()
+                    .border_color(if folder_docs_focused {
+                        theme.border_focus
+                    } else {
+                        theme.border_hairline
+                    })
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(icon_svg("icons/file-text.svg", px(14.0), theme.accent))
+                                            .child(tr(lang, "目录文档", "Folder Documentation")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_muted)
+                                            .child(tr(
+                                                lang,
+                                                "支持 Markdown，用于记录模块架构、鉴权约定或接口变更说明",
+                                                "Markdown supported — document module architecture, auth conventions, or changelog",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p(px(2.0))
+                                    .rounded(px(theme.radius_sm))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("btn-folder-docs-preview")
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .rounded(px(5.0))
+                                            .bg(if self.docs_mode == DocsMode::Preview {
+                                                theme.bg_surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(if self.docs_mode == DocsMode::Preview {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if self.docs_mode == DocsMode::Preview {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(icon_svg("icons/eye.svg", px(11.5), theme.text_secondary))
+                                            .child(tr(lang, "预览", "Preview"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.docs_mode = DocsMode::Preview;
+                                                    if matches!(this.active_field, ActiveField::FolderDocs(_)) {
+                                                        this.active_field = ActiveField::None;
+                                                    }
+                                                    this.persist();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-folder-docs-edit")
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .rounded(px(5.0))
+                                            .bg(if self.docs_mode == DocsMode::Edit {
+                                                theme.bg_surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(if self.docs_mode == DocsMode::Edit {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if self.docs_mode == DocsMode::Edit {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(icon_svg("icons/pencil.svg", px(11.5), theme.text_secondary))
+                                            .child(tr(lang, "编辑", "Edit"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.docs_mode = DocsMode::Edit;
+                                                    window.focus(&this.focus_handle, cx);
+                                                    this.set_active_field(ActiveField::FolderDocs(
+                                                        fid_docs_edit.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(match self.docs_mode {
+                        DocsMode::Preview => {
+                            if folder_docs_text.trim().is_empty() {
+                                div()
+                                    .id("folder-docs-empty-cta")
+                                    .w_full()
+                                    .px(px(16.0))
+                                    .py(px(22.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.bg_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_muted)
+                                    .child(icon_svg("icons/pencil.svg", px(13.0), theme.text_muted))
+                                    .child(tr(
+                                        lang,
+                                        "暂无目录文档，点击此处或右上角「编辑」开始撰写 Markdown 说明…",
+                                        "No folder documentation yet — click here or 'Edit' to write Markdown…",
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.docs_mode = DocsMode::Edit;
+                                            window.focus(&this.focus_handle, cx);
+                                            this.set_active_field(ActiveField::FolderDocs(
+                                                fid_docs_empty.clone(),
+                                            ));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .px(px(18.0))
+                                    .py(px(16.0))
+                                    .child(self.render_selectable_markdown(
+                                        &folder_docs_text,
+                                        "fld-doc",
+                                        theme,
+                                        cx,
+                                    ))
+                                    .into_any_element()
+                            }
+                        }
+                        DocsMode::Edit => div()
+                            .id("folder-docs-editor")
+                            .w_full()
+                            .min_h(px(240.0))
+                            .px(px(16.0))
+                            .py(px(14.0))
+                            .bg(theme.bg_input)
+                            .cursor_text()
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.5))
+                            .line_height(px(21.0))
+                            .text_color(theme.text_primary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus_handle, cx);
+                                    this.set_active_field(ActiveField::FolderDocs(
+                                        fid_docs_box.clone(),
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.render_with_caret_or_placeholder(
+                                &folder_docs_text,
+                                tr(
+                                    lang,
+                                    "在此编写 Markdown 目录文档（支持标题、列表、表格、代码块，实时自动保存）...",
+                                    "Write Markdown folder documentation here (auto-saved)...",
+                                ),
+                                folder_docs_focused,
+                                theme,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
                     .p(px(16.0))
                     .rounded(px(theme.radius_md))
                     .bg(theme.bg_window)
@@ -12411,7 +12701,12 @@ impl WePostApp {
                                             .child("暂无接口文档，点击右上角「编辑」开始撰写")
                                             .into_any_element()
                                     } else {
-                                        render_markdown(&docs_text, theme)
+                                        self.render_selectable_markdown(
+                                            &docs_text,
+                                            "req-doc",
+                                            theme,
+                                            cx,
+                                        )
                                     }),
                             )
                             .into_any_element(),
@@ -14998,105 +15293,200 @@ impl WePostApp {
                             })
                             .into_any_element()
                     }
-                    RespTab::Headers => div()
-                        .id("resp-hdr-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .p(px(12.0))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(theme.bg_subtle)
-                                .text_size(px(11.0))
-                                .font_family(FONT_MONO)
-                                .text_color(theme.text_muted)
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(format!("Final URL: {}", res.final_url)),
-                        )
-                        .child(
-                            // Proper bordered Response Headers table
-                            div()
-                                .w_full()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(theme.border_hairline)
-                                .overflow_hidden()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .h(px(30.0))
-                                        .px(px(10.0))
-                                        .bg(theme.bg_subtle)
-                                        .border_b_1()
-                                        .border_color(theme.border_hairline)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_muted)
-                                        .child(div().w(px(180.0)).flex_shrink_0().child("响应头名"))
-                                        .child(div().flex_1().child("值（点击行复制）")),
-                                )
-                                .children(res.headers.into_iter().enumerate().map(|(i, (k, v))| {
-                                    let val_copy = v.clone();
-                                    let row_bg = if i % 2 == 1 {
-                                        theme.bg_window
-                                    } else {
-                                        gpui::transparent_black()
-                                    };
-                                    div()
-                                        .id(SharedString::from(format!("rh-{i}")))
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .bg(row_bg)
-                                        .border_b_1()
-                                        .border_color(theme.border_hairline)
-                                        .hover(|s| s.bg(theme.bg_hover))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(12.0))
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(11.5))
-                                        .child(
-                                            div()
-                                                .w(px(180.0))
-                                                .flex_shrink_0()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_secondary)
-                                                .whitespace_nowrap()
-                                                .truncate()
-                                                .child(k),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(theme.text_primary)
-                                                .child(v),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    val_copy.clone(),
-                                                ));
-                                                this.show_toast("已复制响应头值", cx);
-                                            }),
-                                        )
-                                })),
-                        )
-                        .into_any_element(),
+                    RespTab::Headers => {
+                        let final_url_str = res.final_url.clone();
+                        let final_url_copy = final_url_str.clone();
+                        let final_url_blk = self.push_selectable_block(final_url_str.clone());
+                        let final_url_el = self.render_selectable_ai_text(
+                            final_url_blk,
+                            final_url_str,
+                            &[],
+                            &[],
+                            11.5,
+                            1.55,
+                            theme.text_primary,
+                            FontWeight::NORMAL,
+                            true,
+                            theme,
+                            cx,
+                        );
+                        let mut hdr_rows: Vec<gpui::AnyElement> =
+                            Vec::with_capacity(res.headers.len());
+                        for (i, (k, v)) in res.headers.into_iter().enumerate() {
+                            let val_copy = v.clone();
+                            let row_bg = if i % 2 == 1 {
+                                theme.bg_window
+                            } else {
+                                gpui::transparent_black()
+                            };
+                            let k_blk = self.push_selectable_block(k.clone());
+                            let k_el = self.render_selectable_ai_text(
+                                k_blk,
+                                k,
+                                &[],
+                                &[],
+                                11.5,
+                                1.55,
+                                theme.text_secondary,
+                                FontWeight::SEMIBOLD,
+                                true,
+                                theme,
+                                cx,
+                            );
+                            let v_blk = self.push_selectable_block(v.clone());
+                            let v_el = self.render_selectable_ai_text(
+                                v_blk,
+                                v,
+                                &[],
+                                &[],
+                                11.5,
+                                1.55,
+                                theme.text_primary,
+                                FontWeight::NORMAL,
+                                true,
+                                theme,
+                                cx,
+                            );
+                            hdr_rows.push(
+                                div()
+                                    .id(SharedString::from(format!("rh-{i}")))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .bg(row_bg)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(12.0))
+                                    .child(div().w(px(180.0)).flex_shrink_0().child(k_el))
+                                    .child(div().flex_1().min_w_0().child(v_el))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("rh-copy-{i}")))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .hover(|s| s.bg(theme.bg_subtle))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(tip_fn("复制该响应头值", None, theme.is_dark))
+                                            .child(icon_svg(
+                                                "icons/copy.svg",
+                                                px(11.0),
+                                                theme.text_muted,
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(val_copy.clone()),
+                                                    );
+                                                    this.show_toast("已复制响应头值", cx);
+                                                }),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        div()
+                            .id("resp-hdr-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(12.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_muted)
+                                            .flex_shrink_0()
+                                            .mt(px(1.0))
+                                            .child("Final URL:"),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(final_url_el))
+                                    .child(
+                                        div()
+                                            .id("btn-copy-final-url")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(tip_fn("复制 Final URL", None, theme.is_dark))
+                                            .child(icon_svg(
+                                                "icons/copy.svg",
+                                                px(11.0),
+                                                theme.text_muted,
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            final_url_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast("已复制 Final URL", cx);
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                // Proper bordered Response Headers table
+                                div()
+                                    .w_full()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(theme.border_hairline)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .bg(theme.bg_subtle)
+                                            .border_b_1()
+                                            .border_color(theme.border_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_muted)
+                                            .child(div().w(px(180.0)).flex_shrink_0().child("响应头名"))
+                                            .child(div().flex_1().child("值")),
+                                    )
+                                    .children(hdr_rows),
+                            )
+                            .into_any_element()
+                    }
 
                     RespTab::Timeline => self
                         .render_timeline_pane(theme, res.timeline.as_ref(), res.size_bytes, cx)
@@ -16188,6 +16578,491 @@ impl WePostApp {
             })
     }
 
+    fn render_selectable_markdown(
+        &self,
+        source: &str,
+        id_prefix: &str,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let lang = &self.data.language;
+        let md_blocks = parse_markdown_blocks(source);
+        let mut md_els: Vec<gpui::AnyElement> = Vec::with_capacity(md_blocks.len());
+        let mut code_copy_seq = 0usize;
+
+        for blk in md_blocks {
+            match blk {
+                MarkdownBlock::Rule => {
+                    md_els.push(
+                        div()
+                            .my(px(6.0))
+                            .h(px(1.0))
+                            .w_full()
+                            .bg(theme.border_hairline)
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::Heading { level, text } => {
+                    let (fs, wt, col, with_border, mt, mb, pb) = match level {
+                        1 => (
+                            16.0,
+                            FontWeight::BOLD,
+                            theme.text_primary,
+                            true,
+                            4.0,
+                            6.0,
+                            5.0,
+                        ),
+                        2 => (
+                            14.5,
+                            FontWeight::SEMIBOLD,
+                            theme.text_primary,
+                            true,
+                            10.0,
+                            4.0,
+                            4.0,
+                        ),
+                        3 => (
+                            13.5,
+                            FontWeight::SEMIBOLD,
+                            theme.text_primary,
+                            false,
+                            8.0,
+                            2.0,
+                            0.0,
+                        ),
+                        4 => (
+                            12.5,
+                            FontWeight::SEMIBOLD,
+                            theme.text_primary,
+                            false,
+                            6.0,
+                            1.0,
+                            0.0,
+                        ),
+                        5 => (
+                            12.0,
+                            FontWeight::SEMIBOLD,
+                            theme.text_secondary,
+                            false,
+                            5.0,
+                            1.0,
+                            0.0,
+                        ),
+                        _ => (
+                            11.5,
+                            FontWeight::SEMIBOLD,
+                            theme.text_muted,
+                            false,
+                            4.0,
+                            1.0,
+                            0.0,
+                        ),
+                    };
+                    let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                    let blk_idx = self.push_selectable_block(plain.clone());
+                    let sel_el = self.render_selectable_ai_text(
+                        blk_idx, plain, &hl, &fo, fs, 1.5, col, wt, false, theme, cx,
+                    );
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .mt(px(mt))
+                            .mb(px(mb))
+                            .when(pb > 0.0, |d| d.pb(px(pb)))
+                            .when(with_border, |d| {
+                                d.border_b_1().border_color(theme.border_hairline)
+                            })
+                            .child(sel_el)
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::Paragraph(text) => {
+                    let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                    let blk_idx = self.push_selectable_block(plain.clone());
+                    md_els.push(self.render_selectable_ai_text(
+                        blk_idx,
+                        plain,
+                        &hl,
+                        &fo,
+                        12.8,
+                        1.72,
+                        theme.text_primary,
+                        FontWeight::NORMAL,
+                        false,
+                        theme,
+                        cx,
+                    ));
+                }
+                MarkdownBlock::Blockquote(text) => {
+                    let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                    let blk_idx = self.push_selectable_block(plain.clone());
+                    let sel_el = self.render_selectable_ai_text(
+                        blk_idx,
+                        plain,
+                        &hl,
+                        &fo,
+                        12.5,
+                        1.68,
+                        theme.text_secondary,
+                        FontWeight::NORMAL,
+                        false,
+                        theme,
+                        cx,
+                    );
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .my(px(2.0))
+                            .pl(px(10.0))
+                            .pr(px(8.0))
+                            .py(px(5.0))
+                            .border_l_2()
+                            .border_color(theme.accent)
+                            .bg(theme.bg_subtle)
+                            .rounded_r(px(5.0))
+                            .child(sel_el)
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::Ordered { indent, num, text } => {
+                    let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                    let blk_idx = self.push_selectable_block(plain.clone());
+                    let sel_el = self.render_selectable_ai_text(
+                        blk_idx,
+                        plain,
+                        &hl,
+                        &fo,
+                        12.8,
+                        1.72,
+                        theme.text_primary,
+                        FontWeight::NORMAL,
+                        false,
+                        theme,
+                        cx,
+                    );
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.0))
+                            .pl(px(4.0 + (indent as f32) * 16.0))
+                            .child(
+                                div()
+                                    .min_w(px(18.0))
+                                    .text_size(px(12.8))
+                                    .line_height(px(12.8 * 1.72))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .flex_shrink_0()
+                                    .child(format!("{num}.")),
+                            )
+                            .child(div().flex_1().min_w_0().child(sel_el))
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::Bullet { indent, text } => {
+                    let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                    let blk_idx = self.push_selectable_block(plain.clone());
+                    let sel_el = self.render_selectable_ai_text(
+                        blk_idx,
+                        plain,
+                        &hl,
+                        &fo,
+                        12.8,
+                        1.72,
+                        theme.text_primary,
+                        FontWeight::NORMAL,
+                        false,
+                        theme,
+                        cx,
+                    );
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .pl(px(4.0 + (indent as f32) * 16.0))
+                            .child(
+                                div()
+                                    .mt(px(9.0))
+                                    .w(px(4.5))
+                                    .h(px(4.5))
+                                    .rounded_full()
+                                    .bg(theme.text_muted)
+                                    .flex_shrink_0(),
+                            )
+                            .child(div().flex_1().min_w_0().child(sel_el))
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::Task {
+                    indent,
+                    checked,
+                    text,
+                } => {
+                    let (plain, hl, fo) = build_inline_styled_parts(&text, theme);
+                    let blk_idx = self.push_selectable_block(plain.clone());
+                    let sel_el = self.render_selectable_ai_text(
+                        blk_idx,
+                        plain,
+                        &hl,
+                        &fo,
+                        12.8,
+                        1.72,
+                        if checked {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        },
+                        FontWeight::NORMAL,
+                        false,
+                        theme,
+                        cx,
+                    );
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .pl(px(4.0 + (indent as f32) * 16.0))
+                            .child(
+                                div()
+                                    .mt(px(4.5))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.5))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .when(checked, |d| {
+                                        d.bg(theme.accent).text_color(theme.accent_fg).child("✓")
+                                    })
+                                    .when(!checked, |d| {
+                                        d.border_1()
+                                            .border_color(theme.border_subtle)
+                                            .bg(theme.bg_input)
+                                    }),
+                            )
+                            .child(div().flex_1().min_w_0().child(sel_el))
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::CodeBlock {
+                    lang: code_lang,
+                    code,
+                } => {
+                    let c_seq = code_copy_seq;
+                    code_copy_seq += 1;
+                    let code_copy = code.clone();
+                    let hl = highlight_code_block(&code, &code_lang, theme);
+                    let blk_idx = self.push_selectable_block(code.clone());
+                    let sel_el = self.render_selectable_ai_text(
+                        blk_idx,
+                        code,
+                        &hl,
+                        &[],
+                        12.0,
+                        1.6,
+                        theme.text_primary,
+                        FontWeight::NORMAL,
+                        true,
+                        theme,
+                        cx,
+                    );
+                    let lang_label = if code_lang.is_empty() {
+                        "code".to_string()
+                    } else {
+                        code_lang
+                    };
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .my(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(theme.bg_subtle)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .bg(theme.bg_window)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(lang_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn-{id_prefix}-copy-code-{c_seq}"
+                                            )))
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(theme.bg_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child(icon_svg(
+                                                "icons/copy.svg",
+                                                px(10.0),
+                                                theme.text_muted,
+                                            ))
+                                            .child(tr(lang, "复制代码", "Copy"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            code_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast("已复制代码块", cx);
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(div().w_full().min_w_0().p(px(10.0)).child(sel_el))
+                            .into_any_element(),
+                    );
+                }
+                MarkdownBlock::Table { headers, rows } => {
+                    let mut hdr_els: Vec<gpui::AnyElement> = Vec::with_capacity(headers.len());
+                    for h in headers {
+                        let (plain, hl, fo) = build_inline_styled_parts(&h, theme);
+                        let blk_idx = self.push_selectable_block(plain.clone());
+                        hdr_els.push(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.render_selectable_ai_text(
+                                    blk_idx,
+                                    plain,
+                                    &hl,
+                                    &fo,
+                                    11.5,
+                                    1.55,
+                                    theme.text_secondary,
+                                    FontWeight::SEMIBOLD,
+                                    false,
+                                    theme,
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                    let mut row_els: Vec<gpui::AnyElement> = Vec::with_capacity(rows.len());
+                    for (ri, row) in rows.into_iter().enumerate() {
+                        let bg = if ri % 2 == 1 {
+                            theme.bg_window
+                        } else {
+                            gpui::transparent_black()
+                        };
+                        let mut cell_els: Vec<gpui::AnyElement> = Vec::with_capacity(row.len());
+                        for c in row {
+                            let (plain, hl, fo) = build_inline_styled_parts(&c, theme);
+                            let blk_idx = self.push_selectable_block(plain.clone());
+                            cell_els.push(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.render_selectable_ai_text(
+                                        blk_idx,
+                                        plain,
+                                        &hl,
+                                        &fo,
+                                        11.5,
+                                        1.55,
+                                        theme.text_primary,
+                                        FontWeight::NORMAL,
+                                        false,
+                                        theme,
+                                        cx,
+                                    ))
+                                    .into_any_element(),
+                            );
+                        }
+                        row_els.push(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .bg(bg)
+                                .border_b_1()
+                                .border_color(theme.border_hairline)
+                                .flex()
+                                .items_start()
+                                .gap(px(10.0))
+                                .children(cell_els)
+                                .into_any_element(),
+                        );
+                    }
+                    md_els.push(
+                        div()
+                            .w_full()
+                            .my(px(4.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .bg(theme.bg_subtle)
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.0))
+                                    .children(hdr_els),
+                            )
+                            .children(row_els)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .children(md_els)
+            .into_any_element()
+    }
+
     fn render_ai_stream_body(
         &self,
         theme: &AppTheme,
@@ -16195,12 +17070,7 @@ impl WePostApp {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let lang = &self.data.language;
-        let mut blocks_buf: Vec<String> = Vec::new();
-        let mut push_block = |s: String| -> usize {
-            let idx = blocks_buf.len();
-            blocks_buf.push(s);
-            idx
-        };
+        let push_block = |s: String| -> usize { self.push_selectable_block(s) };
 
         if self.ai_resp_view == AiRespViewMode::Events {
             let events = ai.events.clone();
@@ -16275,7 +17145,6 @@ impl WePostApp {
                         .into_any_element(),
                 );
             }
-            *self.ai_blocks_cache.borrow_mut() = blocks_buf;
             return div()
                 .relative()
                 .flex_1()
@@ -16771,11 +17640,12 @@ impl WePostApp {
                         let c_seq = code_copy_seq;
                         code_copy_seq += 1;
                         let code_copy = code.clone();
+                        let code_hl = highlight_code_block(&code, &code_lang, theme);
                         let blk_idx = push_block(code.clone());
                         let sel_el = self.render_selectable_ai_text(
                             blk_idx,
                             code,
-                            &[],
+                            &code_hl,
                             &[],
                             12.0,
                             1.6,
@@ -17068,9 +17938,6 @@ impl WePostApp {
                     .into_any_element(),
             );
         }
-
-        // Persist rendered block texts for Cmd+C / Cmd+A / right-click copy
-        *self.ai_blocks_cache.borrow_mut() = blocks_buf;
 
         div()
             .relative()
@@ -20005,6 +20872,9 @@ impl WePostApp {
         let row_h = px(25.0);
         let r_row = px(5.5);
         let id_ren_dir = node.id.clone();
+        let id_copy_path = node.id.clone();
+        let id_copy_dir_path = node.id.clone();
+        let lang = &self.data.language;
         div()
             .id("ctx-menu-wrap")
             .occlude()
@@ -20162,6 +21032,48 @@ impl WePostApp {
                         )
                         .child(
                             div()
+                                .id("ctx-copy-path")
+                                .h(row_h)
+                                .px(px(8.0))
+                                .rounded(r_row)
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon_svg(
+                                            "icons/clipboard.svg",
+                                            px(12.5),
+                                            theme.text_muted,
+                                        )),
+                                )
+                                .child(tr(lang, "复制路径", "Copy Path"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ctx_menu = None;
+                                        let path = this.node_full_path(&id_copy_path);
+                                        if !path.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                path.clone(),
+                                            ));
+                                            this.show_toast(format!("已复制路径: {path}"), cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
                                 .id("ctx-curl")
                                 .h(row_h)
                                 .px(px(8.0))
@@ -20299,6 +21211,48 @@ impl WePostApp {
                                         this.ctx_menu = None;
                                         window.focus(&this.focus_handle, cx);
                                         this.start_inline_rename(id_ren_dir.clone(), false, cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-copy-dir-path")
+                                .h(row_h)
+                                .px(px(8.0))
+                                .rounded(r_row)
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon_svg(
+                                            "icons/clipboard.svg",
+                                            px(12.5),
+                                            theme.text_muted,
+                                        )),
+                                )
+                                .child(tr(lang, "复制路径", "Copy Path"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ctx_menu = None;
+                                        let path = this.node_full_path(&id_copy_dir_path);
+                                        if !path.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                path.clone(),
+                                            ));
+                                            this.show_toast(format!("已复制路径: {path}"), cx);
+                                        }
+                                        cx.notify();
                                     }),
                                 ),
                         )
@@ -22201,6 +23155,7 @@ impl WePostApp {
 
 impl Render for WePostApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ai_blocks_cache.borrow_mut().clear();
         if !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
@@ -22306,6 +23261,7 @@ impl Render for WePostApp {
                             | ActiveField::PostScript
                             | ActiveField::PluginParams
                             | ActiveField::Docs
+                            | ActiveField::FolderDocs(_)
                             | ActiveField::GqlVars
                     )
                     && let Some(text) = this.current_field_text()
