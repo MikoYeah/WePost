@@ -399,28 +399,20 @@ impl WePostApp {
                                     .flex_1()
                                     .min_w_0()
                                     .text_size(px(12.5))
-                                    .text_color(if self.search_query.is_empty() {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text_primary
-                                    })
+                                    .text_color(theme.text_primary)
                                     .whitespace_nowrap()
                                     .truncate()
-                                    .child(if self.search_query.is_empty() && !search_focused {
-                                        div()
-                                            .child(tr(
-                                                &self.data.language,
-                                                "搜索接口名或 URL...",
-                                                "Search requests or URL...",
-                                            ))
-                                            .into_any_element()
-                                    } else {
-                                        self.render_with_caret_el(
-                                            &self.search_query,
-                                            search_focused,
-                                            cx,
-                                        )
-                                    }),
+                                    .child(self.render_with_caret_or_placeholder(
+                                        &self.search_query,
+                                        tr(
+                                            &self.data.language,
+                                            "搜索接口名或 URL...",
+                                            "Search requests or URL...",
+                                        ),
+                                        search_focused,
+                                        theme,
+                                        cx,
+                                    )),
                             )
                             .when(!self.search_query.is_empty(), |d| {
                                 d.child(
@@ -446,9 +438,14 @@ impl WePostApp {
                                         .child(icon_svg("icons/x.svg", px(11.0), theme.text_muted))
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
+                                            cx.listener(|this, _, window, cx| {
                                                 cx.stop_propagation();
+                                                window.focus(&this.focus_handle, cx);
                                                 this.search_query.clear();
+                                                this.cursor_pos = 0;
+                                                this.body_sel_anchor = None;
+                                                this.body_sel_end = None;
+                                                this.set_active_field(ActiveField::Search);
                                                 cx.notify();
                                             }),
                                         ),

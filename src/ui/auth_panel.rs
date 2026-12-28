@@ -70,8 +70,9 @@ impl WePostApp {
                         })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
+                                window.focus(&this.focus_handle, cx);
                                 this.set_active_field(field.clone());
                                 cx.notify();
                             }),

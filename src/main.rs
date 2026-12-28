@@ -1360,6 +1360,7 @@ impl WePostApp {
             .relative()
             .flex()
             .items_center()
+            .min_w(px(2.0))
             .min_h(px(15.0))
             .whitespace_nowrap()
             .child(
@@ -1517,7 +1518,7 @@ impl WePostApp {
                     let top_pad = ((bounds.size.height - caret_h) * 0.5).max(px(0.0));
                     let caret_bounds = gpui::Bounds::new(
                         gpui::Point::new(
-                            bounds.origin.x + px(cx_px) - px(0.75),
+                            bounds.origin.x + px((cx_px - 0.75).max(0.0)),
                             bounds.origin.y + top_pad,
                         ),
                         gpui::Size::new(px(1.5), caret_h),
@@ -1546,6 +1547,41 @@ impl WePostApp {
         };
 
         container.child(caret_el).into_any_element()
+    }
+
+    pub(crate) fn render_with_caret_or_placeholder(
+        &self,
+        text: &str,
+        placeholder: &str,
+        focused: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if text.is_empty() {
+            if focused {
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .min_h(px(15.0))
+                    .whitespace_nowrap()
+                    .child(self.render_with_caret_el("", true, cx))
+                    .child(
+                        div()
+                            .ml(px(2.0))
+                            .text_color(theme.text_muted)
+                            .child(placeholder.to_string()),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .text_color(theme.text_muted)
+                    .child(placeholder.to_string())
+                    .into_any_element()
+            }
+        } else {
+            self.render_with_caret_el(text, focused, cx)
+        }
     }
 
     fn push_undo_snapshot(&mut self) {
@@ -1683,8 +1719,14 @@ impl WePostApp {
         if self.delete_body_selection_if_any() {
             return;
         }
-        self.push_undo_snapshot();
         let pos = self.cursor_pos;
+        let has_next = self
+            .current_field_text()
+            .is_some_and(|s| pos < s.chars().count());
+        if !has_next {
+            return;
+        }
+        self.push_undo_snapshot();
         self.mutate_active_field(|s| {
             if let Some((start, ch)) = s.char_indices().nth(pos) {
                 s.drain(start..start + ch.len_utf8());
@@ -6267,7 +6309,9 @@ impl WePostApp {
                     return;
                 }
             if let Some(text) = self.current_field_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
             } else if self.is_ai_rendered_view_active() {
                 self.copy_selected_ai_text(cx);
             } else {
@@ -6285,6 +6329,9 @@ impl WePostApp {
                     return;
                 }
             if let Some(text) = self.current_field_text() {
+                if text.is_empty() {
+                    return;
+                }
                 if Self::is_multiline_field(&self.active_field) {
                     // Cut only the current line when nothing is selected in a multiline editor
                     let chars: Vec<char> = text.chars().collect();
@@ -6319,36 +6366,33 @@ impl WePostApp {
             return;
         }
         if cmd && ks.key == "backspace" && self.active_field != ActiveField::None {
-            if Self::is_multiline_field(&self.active_field) {
-                if let Some(text) = self.current_field_text() {
-                    let chars: Vec<char> = text.chars().collect();
-                    let pos = self.cursor_pos.min(chars.len());
-                    let line_start = chars[..pos]
+            if !self.delete_body_selection_if_any()
+                && let Some(text) = self.current_field_text()
+            {
+                let chars: Vec<char> = text.chars().collect();
+                let pos = self.cursor_pos.min(chars.len());
+                let line_start = if Self::is_multiline_field(&self.active_field) {
+                    chars[..pos]
                         .iter()
                         .rposition(|&c| c == '\n')
                         .map(|i| i + 1)
-                        .unwrap_or(0);
-                    if line_start < pos {
-                        self.push_undo_snapshot();
-                        let remaining: String = chars[..line_start]
-                            .iter()
-                            .chain(chars[pos..].iter())
-                            .collect();
-                        self.mutate_active_field(|s| *s = remaining);
-                        self.cursor_pos = line_start;
-                        self.body_sel_anchor = None;
-                        self.body_sel_end = None;
-                        cx.notify();
-                    }
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if line_start < pos {
+                    self.push_undo_snapshot();
+                    let remaining: String = chars[..line_start]
+                        .iter()
+                        .chain(chars[pos..].iter())
+                        .collect();
+                    self.mutate_active_field(|s| *s = remaining);
+                    self.cursor_pos = line_start;
                 }
-            } else {
-                self.push_undo_snapshot();
-                self.mutate_active_field(|s| s.clear());
-                self.cursor_pos = 0;
-                self.body_sel_anchor = None;
-                self.body_sel_end = None;
-                cx.notify();
             }
+            self.body_sel_anchor = None;
+            self.body_sel_end = None;
+            cx.notify();
             return;
         }
         if ks.modifiers.alt && ks.key == "backspace" && self.active_field != ActiveField::None {
@@ -6370,6 +6414,29 @@ impl WePostApp {
                         chars[..i].iter().chain(chars[pos..].iter()).collect();
                     self.mutate_active_field(|s| *s = remaining);
                     self.cursor_pos = i;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if ks.modifiers.alt && ks.key == "delete" && self.active_field != ActiveField::None {
+            if !self.delete_body_selection_if_any()
+                && let Some(text) = self.current_field_text()
+            {
+                let chars: Vec<char> = text.chars().collect();
+                let pos = self.cursor_pos.min(chars.len());
+                if pos < chars.len() {
+                    let mut i = pos;
+                    while i < chars.len() && chars[i].is_whitespace() {
+                        i += 1;
+                    }
+                    while i < chars.len() && !chars[i].is_whitespace() {
+                        i += 1;
+                    }
+                    self.push_undo_snapshot();
+                    let remaining: String =
+                        chars[..pos].iter().chain(chars[i..].iter()).collect();
+                    self.mutate_active_field(|s| *s = remaining);
                 }
             }
             cx.notify();
@@ -6643,6 +6710,16 @@ impl WePostApp {
                     self.switch_focused_tab_group(-1, cx);
                     return;
                 }
+                if !ks.modifiers.shift
+                    && !ks.modifiers.alt
+                    && let Some((s, _)) = self.body_selection_range()
+                {
+                    self.cursor_pos = s;
+                    self.body_sel_anchor = None;
+                    self.body_sel_end = None;
+                    cx.notify();
+                    return;
+                }
                 let old = self.cursor_pos;
                 let new_pos = if ks.modifiers.alt {
                     if let Some(text) = self.current_field_text() {
@@ -6678,6 +6755,16 @@ impl WePostApp {
             "right" => {
                 if self.active_field == ActiveField::None {
                     self.switch_focused_tab_group(1, cx);
+                    return;
+                }
+                if !ks.modifiers.shift
+                    && !ks.modifiers.alt
+                    && let Some((_, e)) = self.body_selection_range()
+                {
+                    self.cursor_pos = e;
+                    self.body_sel_anchor = None;
+                    self.body_sel_end = None;
+                    cx.notify();
                     return;
                 }
                 let old = self.cursor_pos;
@@ -13409,27 +13496,22 @@ impl WePostApp {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .text_size(px(12.0))
-                                                        .text_color(if self.resp_search.is_empty() {
-                                                            theme.text_muted
-                                                        } else {
-                                                            theme.text_primary
-                                                        })
+                                                        .text_color(theme.text_primary)
                                                         .whitespace_nowrap()
                                                         .truncate()
-                                                        .child(if self.resp_search.is_empty() && !resp_search_focused {
-                                                            div().child("在响应中搜索...").into_any_element()
-                                                        } else {
-                                                            self.render_with_caret_el(
-                                                                &self.resp_search,
-                                                                resp_search_focused,
-                                                                cx,
-                                                            )
-                                                        }),
+                                                        .child(self.render_with_caret_or_placeholder(
+                                                            &self.resp_search,
+                                                            "在响应中搜索...",
+                                                            resp_search_focused,
+                                                            theme,
+                                                            cx,
+                                                        )),
                                                 )
                                                 .on_mouse_down(
                                                     MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
+                                                    cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
+                                                        window.focus(&this.focus_handle, cx);
                                                         this.set_active_field(ActiveField::RespSearch);
                                                         cx.notify();
                                                     }),
@@ -13465,6 +13547,9 @@ impl WePostApp {
                                                             cx.listener(|this, _, _, cx| {
                                                                 cx.stop_propagation();
                                                                 this.resp_search.clear();
+                                                                this.cursor_pos = 0;
+                                                                this.body_sel_anchor = None;
+                                                                this.body_sel_end = None;
                                                                 this.resp_search_open = false;
                                                                 if this.active_field == ActiveField::RespSearch {
                                                                     this.active_field = ActiveField::None;
@@ -17767,7 +17852,8 @@ impl WePostApp {
                             ("先让它跑通，再让它优雅", "Make it work, make it right, make it fast"),
                             ("少即是多 · 保持克制", "Less, but better"),
                             ("好接口自己会说话", "Good APIs speak for themselves"),
-                            ("代码是写给人看的，顺便让机器执行", "Code is read far more often than written"),
+                            ("工具越轻，心流越稳", "Lighter tools, deeper flow"),
+                            ("让人顺手，让 AI 好用", "Built for engineers, ready for AI"),
                             ("保持敏锐，干净交付", "Stay sharp, ship clean"),
                             ("每一毫秒都值得打磨", "Every millisecond matters"),
                             ("复杂留给自己，简单留给用户", "Absorb complexity, deliver clarity"),
@@ -17882,8 +17968,9 @@ impl WePostApp {
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    window.focus(&this.focus_handle, cx);
                                     this.cmd_palette_open = true;
                                     this.cmd_query.clear();
                                     this.set_active_field(ActiveField::CmdPalette);
@@ -20119,25 +20206,30 @@ impl WePostApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
                                     .text_size(px(13.5))
-                                    .text_color(if self.cmd_query.is_empty() {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text_primary
-                                    })
+                                    .text_color(theme.text_primary)
                                     .whitespace_nowrap()
                                     .truncate()
-                                    .child(if self.cmd_query.is_empty() {
-                                        div()
-                                            .child("搜索接口名、URL、方法，或执行快捷命令…")
-                                            .into_any_element()
-                                    } else {
-                                        self.render_with_caret_el(
-                                            &self.cmd_query,
-                                            self.active_field == ActiveField::CmdPalette,
-                                            cx,
-                                        )
-                                    }),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            window.focus(&this.focus_handle, cx);
+                                            this.set_active_field(ActiveField::CmdPalette);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.render_with_caret_or_placeholder(
+                                        &self.cmd_query,
+                                        "搜索接口名、URL、方法，或执行快捷命令…",
+                                        self.active_field == ActiveField::CmdPalette,
+                                        theme,
+                                        cx,
+                                    )),
                             )
                             .when(!self.cmd_query.is_empty(), |d| {
                                 d.child(
@@ -20154,10 +20246,15 @@ impl WePostApp {
                                         .child(icon_svg("icons/x.svg", px(11.5), theme.text_muted))
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
+                                            cx.listener(|this, _, window, cx| {
                                                 cx.stop_propagation();
+                                                window.focus(&this.focus_handle, cx);
                                                 this.cmd_query.clear();
                                                 this.cmd_selected_idx = 0;
+                                                this.cursor_pos = 0;
+                                                this.body_sel_anchor = None;
+                                                this.body_sel_end = None;
+                                                this.set_active_field(ActiveField::CmdPalette);
                                                 cx.notify();
                                             }),
                                         ),
@@ -21741,7 +21838,7 @@ impl Render for WePostApp {
                         && shaped_text == &text
                     {
                         let bi = shaped.closest_index_for_x(px(rel_x)).min(text.len());
-                        text[..bi].chars().count().min(len)
+                        Self::safe_byte_to_char(&text, bi).min(len)
                     } else {
                         x_to_char_col_proportional(&text, rel_x, 13.0).min(len)
                     };

@@ -4,7 +4,9 @@
 
 # WePost
 
-**极速、零账号、纯 Rust + GPUI 原生 GPU 渲染的全协议 AI-Native 桌面 API 客户端**
+**让人顺手，让 AI 好用** · *Built for engineers, ready for AI*
+
+极速、零账号、纯 Rust + GPUI 原生 GPU 渲染的全协议 AI-Native 桌面 API 客户端
 
 Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~11 MB** · **100% Local-First & Offline**
 

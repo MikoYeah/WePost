@@ -384,8 +384,9 @@ impl WePostApp {
                                             )
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
+                                                cx.listener(|this, _, window, cx| {
                                                     cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
                                                     this.set_active_field(ActiveField::NewEnvKey);
                                                     cx.notify();
                                                 }),
@@ -434,8 +435,9 @@ impl WePostApp {
                                             )
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
+                                                cx.listener(|this, _, window, cx| {
                                                     cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
                                                     this.set_active_field(ActiveField::NewEnvVal);
                                                     cx.notify();
                                                 }),
@@ -1823,33 +1825,20 @@ impl WePostApp {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_size(px(12.0))
-                                                    .text_color(if self.save_folder_search.is_empty()
-                                                        && !search_focused
-                                                    {
-                                                        theme.text_muted
-                                                    } else {
-                                                        theme.text_primary
-                                                    })
-                                                    .child(
-                                                        if self.save_folder_search.is_empty()
-                                                            && !search_focused
-                                                        {
-                                                            div()
-                                                                .child("搜索集合或文件夹...")
-                                                                .into_any_element()
-                                                        } else {
-                                                            self.render_with_caret_el(
-                                                                &self.save_folder_search,
-                                                                search_focused,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    ),
+                                                    .text_color(theme.text_primary)
+                                                    .child(self.render_with_caret_or_placeholder(
+                                                        &self.save_folder_search,
+                                                        "搜索集合或文件夹...",
+                                                        search_focused,
+                                                        theme,
+                                                        cx,
+                                                    )),
                                             )
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
+                                                cx.listener(|this, _, window, cx| {
                                                     cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
                                                     this.set_active_field(
                                                         ActiveField::SaveFolderSearch,
                                                     );
@@ -2578,22 +2567,19 @@ impl WePostApp {
                             .cursor_text()
                             .font_family(FONT_MONO)
                             .text_size(px(12.0))
-                            .text_color(if self.find_query.is_empty() && !f_foc {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .child(if self.find_query.is_empty() && !f_foc {
-                                div()
-                                    .child("查找内容（如 http://10.216.10.82:8088）...")
-                                    .into_any_element()
-                            } else {
-                                self.render_with_caret_el(&self.find_query, f_foc, cx)
-                            })
+                            .text_color(theme.text_primary)
+                            .child(self.render_with_caret_or_placeholder(
+                                &self.find_query,
+                                "查找内容（如 http://10.216.10.82:8088）...",
+                                f_foc,
+                                theme,
+                                cx,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    window.focus(&this.focus_handle, cx);
                                     this.set_active_field(ActiveField::FindQuery);
                                     cx.notify();
                                 }),
@@ -2617,22 +2603,19 @@ impl WePostApp {
                             .cursor_text()
                             .font_family(FONT_MONO)
                             .text_size(px(12.0))
-                            .text_color(if self.replace_query.is_empty() && !r_foc {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .child(if self.replace_query.is_empty() && !r_foc {
-                                div()
-                                    .child("替换为（如 {{baseUrl}}）...")
-                                    .into_any_element()
-                            } else {
-                                self.render_with_caret_el(&self.replace_query, r_foc, cx)
-                            })
+                            .text_color(theme.text_primary)
+                            .child(self.render_with_caret_or_placeholder(
+                                &self.replace_query,
+                                "替换为（如 {{baseUrl}}）...",
+                                r_foc,
+                                theme,
+                                cx,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    window.focus(&this.focus_handle, cx);
                                     this.set_active_field(ActiveField::ReplaceQuery);
                                     cx.notify();
                                 }),
