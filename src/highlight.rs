@@ -1,7 +1,7 @@
 use crate::theme::AppTheme;
 use gpui::{
-    canvas, div, fill, prelude::*, px, rgba, AnimationExt, AnyElement, Bounds, HighlightStyle,
-    Hsla, Pixels, Point, ShapedLine, SharedString, Size, StyledText, WrappedLine,
+    AnimationExt, AnyElement, Bounds, HighlightStyle, Hsla, Pixels, Point, ShapedLine,
+    SharedString, Size, StyledText, WrappedLine, canvas, div, fill, prelude::*, px, rgba,
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -70,7 +70,10 @@ impl LineHitBox {
                     }
                 }
                 let rel_x = (pos.x - picked.origin.x).max(px(0.0));
-                let bi = picked.shaped.closest_index_for_x(rel_x).min(picked.text.len());
+                let bi = picked
+                    .shaped
+                    .closest_index_for_x(rel_x)
+                    .min(picked.text.len());
                 let mut safe = bi;
                 while safe > 0 && !picked.text.is_char_boundary(safe) {
                     safe -= 1;
@@ -590,8 +593,7 @@ fn tokenize_graphql_line(line: &str) -> Vec<(String, TokKind)> {
             continue;
         }
         // Numbers
-        if b.is_ascii_digit()
-            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        if b.is_ascii_digit() || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
         {
             let start = i;
             i += 1;
@@ -974,9 +976,7 @@ pub fn wrap_code_line_segments(
                 break;
             }
             acc += w;
-            if acc >= budget * 0.72
-                && matches!(ch, ',' | ';' | '&' | '/' | '?' | ' ' | '-' | '_')
-            {
+            if acc >= budget * 0.72 && matches!(ch, ',' | ';' | '&' | '/' | '?' | ' ' | '-' | '_') {
                 soft_break = Some(i + 1);
             }
             i += 1;
@@ -1062,9 +1062,8 @@ pub fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
     if n == 0 {
         return (0, 0);
     }
-    let is_word = |c: char| {
-        c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '@' | '$')
-    };
+    let is_word =
+        |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '@' | '$');
     let mut idx = col.min(n.saturating_sub(1));
     if !is_word(chars[idx]) && idx > 0 && is_word(chars[idx - 1]) {
         idx -= 1;
@@ -1110,7 +1109,9 @@ pub fn extract_json_fields(val: &serde_json::Value) -> Vec<(String, String, Stri
                             serde_json::Value::Bool(b) => ("boolean", b.to_string()),
                             serde_json::Value::Null => ("null", "null".to_string()),
                             serde_json::Value::Array(a) => ("array", format!("[{} 项]", a.len())),
-                            serde_json::Value::Object(o) => ("object", format!("{{{} 字段}}", o.len())),
+                            serde_json::Value::Object(o) => {
+                                ("object", format!("{{{} 字段}}", o.len()))
+                            }
                         };
                         out.push((k.clone(), ty.to_string(), sample));
                         if out.len() >= limit {
@@ -1149,7 +1150,16 @@ pub fn render_highlighted_line_with_cursor(
     sel_cols: Option<(usize, usize)>,
     wrap: bool,
 ) -> AnyElement {
-    render_highlighted_line_with_hit(line, lang, theme, search_needle, cursor_col, sel_cols, wrap, None)
+    render_highlighted_line_with_hit(
+        line,
+        lang,
+        theme,
+        search_needle,
+        cursor_col,
+        sel_cols,
+        wrap,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1324,8 +1334,16 @@ pub fn render_highlighted_line_with_wrap(
     sel_bg.a = if theme.is_dark { 0.34 } else { 0.22 };
     let (s_lo_char, s_hi_char) = sel_cols.unwrap_or((0, 0));
     let has_sel = s_hi_char > s_lo_char;
-    let sel_b_lo = if has_sel { char_to_byte_idx(line, s_lo_char) } else { 0 };
-    let sel_b_hi = if has_sel { char_to_byte_idx(line, s_hi_char) } else { 0 };
+    let sel_b_lo = if has_sel {
+        char_to_byte_idx(line, s_lo_char)
+    } else {
+        0
+    };
+    let sel_b_hi = if has_sel {
+        char_to_byte_idx(line, s_hi_char)
+    } else {
+        0
+    };
 
     let mut full_highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut byte_pos = 0usize;
@@ -1357,8 +1375,10 @@ pub fn render_highlighted_line_with_wrap(
             None
         };
         let overlaps_sel = has_sel && b_end > sel_b_lo && b_start < sel_b_hi;
-        let overlaps_search =
-            matched && search_ranges.iter().any(|r| b_end > r.start && b_start < r.end);
+        let overlaps_search = matched
+            && search_ranges
+                .iter()
+                .any(|r| b_end > r.start && b_start < r.end);
         if !overlaps_sel && !overlaps_search {
             full_highlights.push((
                 b_start..b_end,
@@ -1650,8 +1670,10 @@ pub fn render_highlighted_line_with_hit_state(
         };
 
         let overlaps_sel = has_sel && b_end > sel_b_lo && b_start < sel_b_hi;
-        let overlaps_search =
-            matched && search_ranges.iter().any(|r| b_end > r.start && b_start < r.end);
+        let overlaps_search = matched
+            && search_ranges
+                .iter()
+                .any(|r| b_end > r.start && b_start < r.end);
 
         if !overlaps_sel && !overlaps_search {
             highlights.push((
@@ -1741,7 +1763,13 @@ pub fn render_highlighted_line_with_hit_state(
                                 None,
                             )
                             .ok()
-                            .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
+                            .and_then(|mut v| {
+                                if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(v.remove(0))
+                                }
+                            });
                         if w.is_some() {
                             (w, None)
                         } else {
@@ -2010,18 +2038,39 @@ mod tests {
     #[test]
     fn json_tokenizer_handles_utf8_and_types() {
         let toks = tokenize_json_line(r#"  "message": "中文测试", "ok": true, "code": 501"#);
-        assert!(toks.iter().any(|(t, k)| t == "\"message\"" && matches!(k, TokKind::Key)));
-        assert!(toks.iter().any(|(t, k)| t == "\"中文测试\"" && matches!(k, TokKind::Str)));
-        assert!(toks.iter().any(|(t, k)| t == "true" && matches!(k, TokKind::Kw)));
-        assert!(toks.iter().any(|(t, k)| t == "501" && matches!(k, TokKind::Num)));
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "\"message\"" && matches!(k, TokKind::Key))
+        );
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "\"中文测试\"" && matches!(k, TokKind::Str))
+        );
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "true" && matches!(k, TokKind::Kw))
+        );
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "501" && matches!(k, TokKind::Num))
+        );
     }
 
     #[test]
     fn json_tokenizer_enforces_keyword_word_boundaries_and_number_grammar() {
         let toks = tokenize_json_line("true_id false2 my_null true false null");
-        assert!(toks.iter().any(|(t, k)| t == "true_id" && *k == TokKind::Plain));
-        assert!(toks.iter().any(|(t, k)| t == "false2" && *k == TokKind::Plain));
-        assert!(toks.iter().any(|(t, k)| t == "my_null" && *k == TokKind::Plain));
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "true_id" && *k == TokKind::Plain)
+        );
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "false2" && *k == TokKind::Plain)
+        );
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "my_null" && *k == TokKind::Plain)
+        );
         assert!(toks.iter().any(|(t, k)| t == "true" && *k == TokKind::Kw));
         assert!(toks.iter().any(|(t, k)| t == "false" && *k == TokKind::Kw));
         assert!(toks.iter().any(|(t, k)| t == "null" && *k == TokKind::Kw));
@@ -2045,7 +2094,10 @@ mod tests {
             false,
         );
         let joined: String = toks.iter().map(|(s, _)| s.as_str()).collect();
-        assert_eq!(joined, r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org">a < b"#);
+        assert_eq!(
+            joined,
+            r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org">a < b"#
+        );
     }
 
     #[test]
@@ -2054,8 +2106,14 @@ mod tests {
         let toks = tokenize_xml_line_with_state(line, false);
         let joined: String = toks.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(joined, line);
-        assert!(toks.iter().any(|(t, k)| t == "\"a > b\"" && *k == TokKind::Str));
-        assert!(toks.iter().any(|(t, k)| t == "'c > d'" && *k == TokKind::Str));
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "\"a > b\"" && *k == TokKind::Str)
+        );
+        assert!(
+            toks.iter()
+                .any(|(t, k)| t == "'c > d'" && *k == TokKind::Str)
+        );
         assert!(
             toks.iter()
                 .any(|(t, k)| t == "<![CDATA[<raw><!-- x -->]]>" && *k == TokKind::Str)
@@ -2085,10 +2143,15 @@ mod tests {
 
     #[test]
     fn graphql_and_script_tokenizers_highlight_expected_tokens() {
-        let gql = tokenize_graphql_line(r#"query GetUser($id: ID!) { user(id: $id) { name } } # comment"#);
+        let gql = tokenize_graphql_line(
+            r#"query GetUser($id: ID!) { user(id: $id) { name } } # comment"#,
+        );
         assert!(gql.iter().any(|(t, k)| t == "query" && *k == TokKind::Kw));
         assert!(gql.iter().any(|(t, k)| t == "$id" && *k == TokKind::Attr));
-        assert!(gql.iter().any(|(t, k)| t == "# comment" && *k == TokKind::Comment));
+        assert!(
+            gql.iter()
+                .any(|(t, k)| t == "# comment" && *k == TokKind::Comment)
+        );
 
         let js = tokenize_script_line(r#"const count = 42; if (ok) { return "hi"; } // done"#);
         assert!(js.iter().any(|(t, k)| t == "const" && *k == TokKind::Kw));
@@ -2096,7 +2159,10 @@ mod tests {
         assert!(js.iter().any(|(t, k)| t == "if" && *k == TokKind::Kw));
         assert!(js.iter().any(|(t, k)| t == "return" && *k == TokKind::Kw));
         assert!(js.iter().any(|(t, k)| t == "\"hi\"" && *k == TokKind::Str));
-        assert!(js.iter().any(|(t, k)| t == "// done" && *k == TokKind::Comment));
+        assert!(
+            js.iter()
+                .any(|(t, k)| t == "// done" && *k == TokKind::Comment)
+        );
     }
 
     #[test]
@@ -2104,7 +2170,10 @@ mod tests {
         assert_eq!(extract_json_key(r#"  "agentid": 1001,"#), Some("agentid"));
         assert_eq!(extract_json_key(r#"    "status" : "ok""#), Some("status"));
         assert_eq!(extract_json_key(r#"  "a\"b": 1,"#), Some(r#"a\"b"#));
-        assert_eq!(extract_json_key(r#"  "dir\\path": "x""#), Some(r#"dir\\path"#));
+        assert_eq!(
+            extract_json_key(r#"  "dir\\path": "x""#),
+            Some(r#"dir\\path"#)
+        );
         assert_eq!(extract_json_key(r#"  "just a string element","#), None);
         assert_eq!(extract_json_key("  {"), None);
         assert_eq!(extract_json_key("  }"), None);
@@ -2159,12 +2228,22 @@ mod tests {
     #[test]
     fn hit_box_fallback_and_clear_caret_bounds_work() {
         let hb = LineHitBox::new();
-        assert_eq!(hb.char_col_for_pos(Point::new(px(0.0), px(0.0)), 0.0, 12.0), 0);
+        assert_eq!(
+            hb.char_col_for_pos(Point::new(px(0.0), px(0.0)), 0.0, 12.0),
+            0
+        );
         // Unpainted fallback uses fallback_x
-        let col = hb.char_col_for_pos(Point::new(px(0.0), px(0.0)), char_advance_px('a') * 5.0, 12.0);
+        let col = hb.char_col_for_pos(
+            Point::new(px(0.0), px(0.0)),
+            char_advance_px('a') * 5.0,
+            12.0,
+        );
         assert_eq!(col, 5);
 
-        set_last_caret_bounds(Bounds::new(Point::new(px(10.0), px(20.0)), Size::new(px(1.5), px(15.0))));
+        set_last_caret_bounds(Bounds::new(
+            Point::new(px(10.0), px(20.0)),
+            Size::new(px(1.5), px(15.0)),
+        ));
         assert!(last_caret_bounds().is_some());
         clear_last_caret_bounds();
         assert!(last_caret_bounds().is_none());

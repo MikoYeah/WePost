@@ -1,5 +1,5 @@
-use crate::theme::{shadow_popover, AppTheme, FONT_MONO, FONT_UI};
-use gpui::{div, point, prelude::*, px, App, Context, FontWeight, SharedString, Window};
+use crate::theme::{AppTheme, FONT_MONO, FONT_UI, shadow_popover};
+use gpui::{App, Context, FontWeight, SharedString, Window, div, point, prelude::*, px};
 
 pub struct WePostTooltip {
     pub text: SharedString,

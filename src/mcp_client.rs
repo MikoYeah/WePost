@@ -2,7 +2,7 @@
 //! inspect, and invoke external MCP Servers over Streamable HTTP or Stdio.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -148,7 +148,11 @@ pub async fn probe_http_mcp_server(
     let tools = mcp_http_rpc(endpoint_url, bearer_token, "tools/list", json!({}), 2)
         .await
         .ok()
-        .and_then(|v| v.pointer("/result/tools").and_then(|t| t.as_array()).cloned())
+        .and_then(|v| {
+            v.pointer("/result/tools")
+                .and_then(|t| t.as_array())
+                .cloned()
+        })
         .unwrap_or_default()
         .into_iter()
         .map(parse_tool_descriptor)
@@ -157,7 +161,11 @@ pub async fn probe_http_mcp_server(
     let resources = mcp_http_rpc(endpoint_url, bearer_token, "resources/list", json!({}), 3)
         .await
         .ok()
-        .and_then(|v| v.pointer("/result/resources").and_then(|r| r.as_array()).cloned())
+        .and_then(|v| {
+            v.pointer("/result/resources")
+                .and_then(|r| r.as_array())
+                .cloned()
+        })
         .unwrap_or_default()
         .into_iter()
         .map(parse_resource_descriptor)
@@ -166,7 +174,11 @@ pub async fn probe_http_mcp_server(
     let prompts = mcp_http_rpc(endpoint_url, bearer_token, "prompts/list", json!({}), 4)
         .await
         .ok()
-        .and_then(|v| v.pointer("/result/prompts").and_then(|p| p.as_array()).cloned())
+        .and_then(|v| {
+            v.pointer("/result/prompts")
+                .and_then(|p| p.as_array())
+                .cloned()
+        })
         .unwrap_or_default()
         .into_iter()
         .map(parse_prompt_descriptor)
@@ -199,11 +211,17 @@ pub async fn call_http_mcp_tool(
         10,
     )
     .await?;
-    Ok(extract_call_result(resp, started.elapsed().as_millis() as u64))
+    Ok(extract_call_result(
+        resp,
+        started.elapsed().as_millis() as u64,
+    ))
 }
 
 /// Probes an external Stdio MCP Server (`command` + `args`) via NDJSON JSON-RPC over stdin/stdout.
-pub async fn probe_stdio_mcp_server(command: &str, args: &[String]) -> Result<McpServerProbe, String> {
+pub async fn probe_stdio_mcp_server(
+    command: &str,
+    args: &[String],
+) -> Result<McpServerProbe, String> {
     let started = Instant::now();
     let mut cmd = tokio::process::Command::new(command);
     cmd.args(args)
@@ -240,7 +258,10 @@ pub async fn probe_stdio_mcp_server(command: &str, args: &[String]) -> Result<Mc
             .await
             .map_err(|e| format!("写入 MCP stdin 失败: {e}"))?;
     }
-    stdin.flush().await.map_err(|e| format!("刷新 MCP stdin 失败: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("刷新 MCP stdin 失败: {e}"))?;
 
     let mut responses: std::collections::HashMap<u64, Value> = std::collections::HashMap::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -313,7 +334,11 @@ pub async fn probe_stdio_mcp_server(command: &str, args: &[String]) -> Result<Mc
 
 fn parse_tool_descriptor(v: Value) -> McpToolDescriptor {
     McpToolDescriptor {
-        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        name: v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
         description: v
             .get("description")
             .and_then(|x| x.as_str())
@@ -325,20 +350,35 @@ fn parse_tool_descriptor(v: Value) -> McpToolDescriptor {
 
 fn parse_resource_descriptor(v: Value) -> McpResourceDescriptor {
     McpResourceDescriptor {
-        uri: v.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        uri: v
+            .get("uri")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        name: v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
         description: v
             .get("description")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        mime_type: v.get("mimeType").and_then(|x| x.as_str()).map(str::to_string),
+        mime_type: v
+            .get("mimeType")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
     }
 }
 
 fn parse_prompt_descriptor(v: Value) -> McpPromptDescriptor {
     McpPromptDescriptor {
-        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        name: v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
         description: v
             .get("description")
             .and_then(|x| x.as_str())
@@ -380,7 +420,8 @@ mod tests {
         let j = parse_mcp_http_payload(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#).unwrap();
         assert_eq!(j["result"]["ok"], true);
 
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
         let s = parse_mcp_http_payload(sse).unwrap();
         assert_eq!(s["id"], 2);
     }

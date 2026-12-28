@@ -1,7 +1,7 @@
 use crate::model::{HttpResponseData, KVItem};
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
-use rhai::{Dynamic, Engine, Scope, AST};
+use rhai::{AST, Dynamic, Engine, Scope};
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -244,14 +244,18 @@ fn normalize_script_for_rhai(script: &str) -> String {
             let (byte_pos, ch) = chars[idx];
             if ch == '/' && idx + 1 < chars.len() && chars[idx + 1].1 == '/' {
                 // Flush preceding code segment, then keep the line comment verbatim
-                out.push_str(&replace_aliases_in_code_segment(&line[code_start..byte_pos]));
+                out.push_str(&replace_aliases_in_code_segment(
+                    &line[code_start..byte_pos],
+                ));
                 out.push_str(&line[byte_pos..]);
                 code_start = line.len();
                 break;
             }
             if ch == '"' || ch == '\'' || ch == '`' {
                 // Flush preceding code segment
-                out.push_str(&replace_aliases_in_code_segment(&line[code_start..byte_pos]));
+                out.push_str(&replace_aliases_in_code_segment(
+                    &line[code_start..byte_pos],
+                ));
                 let quote = ch;
                 let str_start = byte_pos;
                 idx += 1;
@@ -300,9 +304,11 @@ pub fn run_script(
     }
 
     let resp_json: Option<Arc<Value>> = resp.and_then(|r| {
-        r.cached_json
-            .clone()
-            .or_else(|| serde_json::from_str::<Value>(r.body.trim()).ok().map(Arc::new))
+        r.cached_json.clone().or_else(|| {
+            serde_json::from_str::<Value>(r.body.trim())
+                .ok()
+                .map(Arc::new)
+        })
     });
     let resp_status: i64 = resp.map(|r| r.status as i64).unwrap_or(0);
     let resp_time: i64 = resp.map(|r| r.duration_ms as i64).unwrap_or(0);
@@ -435,10 +441,7 @@ pub fn run_script(
                 }
                 None => {
                     if let Ok(mut st) = s_ref.lock() {
-                        push_log(
-                            &mut st,
-                            format!("⚠ 未找到路径 {path}，跳过提取 {var_name}"),
-                        );
+                        push_log(&mut st, format!("⚠ 未找到路径 {path}，跳过提取 {var_name}"));
                     }
                     String::new()
                 }
@@ -782,7 +785,10 @@ mod tests {
         let res = run_script(script, &env, None);
         assert_eq!(
             res.added_headers,
-            vec![("Authorization".into(), "Bearer super-secretX-Injected: 1".into())]
+            vec![(
+                "Authorization".into(),
+                "Bearer super-secretX-Injected: 1".into()
+            )]
         );
         assert!(res.logs.iter().all(|l| !l.contains("super-secret")));
         assert!(res.logs.iter().all(|l| !l.contains("pw12345")));

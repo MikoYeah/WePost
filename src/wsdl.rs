@@ -1,4 +1,4 @@
-use crate::model::{new_id, KVItem, TreeNode};
+use crate::model::{KVItem, TreeNode, new_id};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -242,7 +242,11 @@ pub fn build_soap_envelope(target_namespace: &str, op_name: &str) -> String {
 /// Convert a parsed WSDL into a WePost Collection + Request TreeNodes.
 pub fn wsdl_to_tree_nodes(wsdl: &ParsedWsdl) -> Vec<TreeNode> {
     let col_id = new_id();
-    let soap_ver = if wsdl.is_soap12 { "SOAP 1.2" } else { "SOAP 1.1" };
+    let soap_ver = if wsdl.is_soap12 {
+        "SOAP 1.2"
+    } else {
+        "SOAP 1.1"
+    };
     let mut nodes = vec![TreeNode {
         id: col_id.clone(),
         name: format!("WSDL · {}", wsdl.service_name),
@@ -365,10 +369,7 @@ pub async fn fetch_and_parse_wsdl_with_options(
         .await
         .map_err(|e| format!("拉取 WSDL 失败: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "拉取 WSDL 失败 (HTTP {})",
-            resp.status().as_u16()
-        ));
+        return Err(format!("拉取 WSDL 失败 (HTTP {})", resp.status().as_u16()));
     }
     if let Some(len) = resp.content_length()
         && len > MAX_WSDL_BYTES as u64
@@ -426,7 +427,10 @@ mod tests {
         assert!(!parsed.is_soap12);
         assert_eq!(parsed.operations.len(), 2);
         assert_eq!(parsed.operations[0].name, "GetCityWeather");
-        assert_eq!(parsed.operations[0].soap_action, "urn:custom:GetCityWeather");
+        assert_eq!(
+            parsed.operations[0].soap_action,
+            "urn:custom:GetCityWeather"
+        );
         let nodes = wsdl_to_tree_nodes(&parsed);
         assert_eq!(nodes.len(), 3);
         assert!(nodes[1].body_str().contains("tns:GetCityWeather"));
@@ -454,10 +458,16 @@ mod tests {
         assert!(parsed.is_soap12);
         let nodes = wsdl_to_tree_nodes(&parsed);
         assert_eq!(nodes[1].headers[0].key, "Content-Type");
-        assert!(nodes[1].headers[0].value.starts_with("application/soap+xml"));
-        assert!(nodes[1]
-            .body_str()
-            .contains("http://www.w3.org/2003/05/soap-envelope"));
+        assert!(
+            nodes[1].headers[0]
+                .value
+                .starts_with("application/soap+xml")
+        );
+        assert!(
+            nodes[1]
+                .body_str()
+                .contains("http://www.w3.org/2003/05/soap-envelope")
+        );
         assert!(nodes[1].body_str().contains("http://example.com/a&amp;b"));
     }
 }

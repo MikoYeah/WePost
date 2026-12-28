@@ -5,8 +5,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -108,13 +108,10 @@ fn validate_extracted_tree(dir: &Path, canon_root: &Path, depth: usize) -> Resul
     for entry in entries {
         let entry = entry.map_err(|e| format!("遍历解压目录失败: {e}"))?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("检查解压文件元数据失败: {e}"))?;
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("检查解压文件元数据失败: {e}"))?;
         if meta.file_type().is_symlink() {
-            return Err(format!(
-                "拒绝安装包含符号链接的插件包: {}",
-                path.display()
-            ));
+            return Err(format!("拒绝安装包含符号链接的插件包: {}", path.display()));
         }
         let canon = path
             .canonicalize()
@@ -305,11 +302,14 @@ pub fn toggle_plugin_enabled(plugin_id: &str, enabled: bool) -> Result<(), Strin
     let root = plugins_root_dir();
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut reg = load_registry_unlocked(&root);
-    let entry = reg.plugins.entry(plugin_id.to_string()).or_insert(RegistryEntry {
-        enabled,
-        config: HashMap::new(),
-        installed_at: 0,
-    });
+    let entry = reg
+        .plugins
+        .entry(plugin_id.to_string())
+        .or_insert(RegistryEntry {
+            enabled,
+            config: HashMap::new(),
+            installed_at: 0,
+        });
     entry.enabled = enabled;
     save_registry_atomic_unlocked(&root, &reg)
 }
@@ -322,10 +322,7 @@ fn validate_plugin_dir_inside_root(root: &Path, plugin_dir: &Path) -> Result<Pat
         .canonicalize()
         .map_err(|e| format!("解析插件目录失败: {e}"))?;
     if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
-        return Err(format!(
-            "拒绝删除非插件目录路径: {}",
-            plugin_dir.display()
-        ));
+        return Err(format!("拒绝删除非插件目录路径: {}", plugin_dir.display()));
     }
     Ok(canon_dir)
 }
@@ -501,11 +498,14 @@ pub fn update_plugin_config_field(
     let root = plugins_root_dir();
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut reg = load_registry_unlocked(&root);
-    let entry = reg.plugins.entry(plugin_id.to_string()).or_insert(RegistryEntry {
-        enabled: true,
-        config: HashMap::new(),
-        installed_at: 0,
-    });
+    let entry = reg
+        .plugins
+        .entry(plugin_id.to_string())
+        .or_insert(RegistryEntry {
+            enabled: true,
+            config: HashMap::new(),
+            installed_at: 0,
+        });
     if value.trim().is_empty() {
         entry.config.remove(field_key);
     } else {
@@ -595,11 +595,7 @@ fn redact_url_userinfo(s: &str) -> String {
     let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
     let authority = &after[..authority_end];
     if let Some(at_idx) = authority.rfind('@') {
-        format!(
-            "{}://***@{}",
-            &s[..scheme_idx],
-            &after[at_idx + 1..]
-        )
+        format!("{}://***@{}", &s[..scheme_idx], &after[at_idx + 1..])
     } else {
         s.to_string()
     }
@@ -809,9 +805,7 @@ pub async fn execute_plugin_node(
         let is_java = Path::new(&cmd_str)
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| {
-                n.eq_ignore_ascii_case("java") || n.eq_ignore_ascii_case("java.exe")
-            });
+            .is_some_and(|n| n.eq_ignore_ascii_case("java") || n.eq_ignore_ascii_case("java.exe"));
         if is_java {
             let mut jvm_props = Vec::new();
             let h = proxy_config.host.trim();
@@ -907,9 +901,7 @@ pub async fn execute_plugin_node(
 
     let safe_command_header = redact_command_for_header(&cmd_str, &args);
 
-    if !stdout_truncated
-        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout)
-    {
+    if !stdout_truncated && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
         let ok = parsed
             .get("ok")
             .and_then(|v| v.as_bool())
@@ -926,9 +918,7 @@ pub async fn execute_plugin_node(
         let body_str = if let Some(body_val) = parsed.get("body") {
             match body_val {
                 serde_json::Value::String(s) => s.clone(),
-                other => {
-                    serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())
-                }
+                other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
             }
         } else if let Some(raw_err) = parsed.get("rawError").and_then(|v| v.as_str()) {
             serde_json::to_string_pretty(&serde_json::json!({
@@ -1065,11 +1055,9 @@ mod tests {
 
     #[test]
     fn uninstall_validation_rejects_root_and_outside_paths() {
-        let base =
-            std::env::temp_dir().join(format!("wepost_plg_root_{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("wepost_plg_root_{}", uuid::Uuid::new_v4()));
         let child = base.join("my-plugin");
-        let outside =
-            std::env::temp_dir().join(format!("wepost_plg_out_{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("wepost_plg_out_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&child).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
@@ -1083,17 +1071,13 @@ mod tests {
 
     #[test]
     fn inherited_jar_paths_never_widens_missing_path_to_parent() {
-        let base =
-            std::env::temp_dir().join(format!("wepost_jar_test_{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("wepost_jar_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("other.jar"), b"fake").unwrap();
         let missing = base.join("missing.jar").to_string_lossy().to_string();
 
         let mut payload = HashMap::new();
-        payload.insert(
-            "jarPaths".to_string(),
-            serde_json::json!([missing.clone()]),
-        );
+        payload.insert("jarPaths".to_string(), serde_json::json!([missing.clone()]));
         let node = TreeNode {
             id: "n1".into(),
             name: "RPC".into(),

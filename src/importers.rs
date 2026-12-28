@@ -1,5 +1,5 @@
-use crate::model::{new_id, AuthConfig, KVItem, TreeNode, WorkspaceRecord};
-use serde_json::{json, Map, Value};
+use crate::model::{AuthConfig, KVItem, TreeNode, WorkspaceRecord, new_id};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -23,7 +23,9 @@ pub fn import_postman_or_openapi(raw_input: &str) -> Result<(Vec<TreeNode>, &'st
             let node = parse_bru_content(trimmed, "Imported Request", None)?;
             return Ok((vec![node], "Bruno (.bru)"));
         }
-        if trimmed.contains("openapi:") || trimmed.contains("swagger:") || trimmed.contains("paths:")
+        if trimmed.contains("openapi:")
+            || trimmed.contains("swagger:")
+            || trimmed.contains("paths:")
         {
             if let Ok(yaml_val) = parse_yaml_to_json(trimmed)
                 && (yaml_val.get("openapi").is_some()
@@ -40,8 +42,7 @@ pub fn import_postman_or_openapi(raw_input: &str) -> Result<(Vec<TreeNode>, &'st
         );
     }
 
-    let val: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("不是有效的 JSON: {e}"))?;
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("不是有效的 JSON: {e}"))?;
 
     // 0. HAR 1.2 HTTP Archive (Chrome / Firefox / Charles DevTools export)
     if val
@@ -66,7 +67,10 @@ pub fn import_postman_or_openapi(raw_input: &str) -> Result<(Vec<TreeNode>, &'st
 
     // 2. Apifox Project JSON
     if val.get("apifoxProject").is_some()
-        || val.get("apiCollection").and_then(|v| v.as_array()).is_some()
+        || val
+            .get("apiCollection")
+            .and_then(|v| v.as_array())
+            .is_some()
     {
         let nodes = import_apifox_json(&val)?;
         return Ok((nodes, "Apifox"));
@@ -183,9 +187,7 @@ fn parse_postman_auth(val: Option<&Value>) -> PostmanAuthDirective {
     match t {
         "noauth" => PostmanAuthDirective::NoAuth,
         "bearer" => {
-            let tok = a
-                .get("bearer")
-                .and_then(|b| postman_auth_field(b, "token"));
+            let tok = a.get("bearer").and_then(|b| postman_auth_field(b, "token"));
             PostmanAuthDirective::Configured(AuthConfig {
                 auth_type: "bearer".to_string(),
                 token: tok,
@@ -207,12 +209,8 @@ fn parse_postman_auth(val: Option<&Value>) -> PostmanAuthDirective {
             })
         }
         "apikey" => {
-            let key_name = a
-                .get("apikey")
-                .and_then(|b| postman_auth_field(b, "key"));
-            let key_val = a
-                .get("apikey")
-                .and_then(|b| postman_auth_field(b, "value"));
+            let key_name = a.get("apikey").and_then(|b| postman_auth_field(b, "key"));
+            let key_val = a.get("apikey").and_then(|b| postman_auth_field(b, "value"));
             let key_in = a
                 .get("apikey")
                 .and_then(|b| postman_auth_field(b, "in"))
@@ -264,16 +262,17 @@ fn extract_postman_events(val: &Value) -> (Option<String>, Option<String>) {
 
     for ev in events {
         let listen = ev.get("listen").and_then(|v| v.as_str()).unwrap_or("");
-        let code = ev.get("script").and_then(|s| s.get("exec")).and_then(|e| {
-            match e {
+        let code = ev
+            .get("script")
+            .and_then(|s| s.get("exec"))
+            .and_then(|e| match e {
                 Value::Array(lines) => {
                     let joined: Vec<&str> = lines.iter().filter_map(|l| l.as_str()).collect();
                     Some(joined.join("\n"))
                 }
                 Value::String(s) => Some(s.clone()),
                 _ => None,
-            }
-        });
+            });
         let Some(code) = code else {
             continue;
         };
@@ -321,10 +320,7 @@ fn parse_postman_url(url_val: Option<&Value>) -> (String, Vec<KVItem>) {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                            enabled: !q
-                                .get("disabled")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
+                            enabled: !q.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
                             description: extract_postman_description(q.get("description")),
                         });
                     }
@@ -582,9 +578,8 @@ fn import_postman_v21(root: &Value) -> Result<Vec<TreeNode>, String> {
                             if let Some(arr) = b.get("formdata").and_then(|v| v.as_array()) {
                                 for entry in arr {
                                     if let Some(k) = entry.get("key").and_then(|v| v.as_str()) {
-                                        let is_file =
-                                            entry.get("type").and_then(|v| v.as_str())
-                                                == Some("file");
+                                        let is_file = entry.get("type").and_then(|v| v.as_str())
+                                            == Some("file");
                                         let val_str = if is_file {
                                             let src = match entry.get("src") {
                                                 Some(Value::String(s)) => s.clone(),
@@ -642,19 +637,14 @@ fn import_postman_v21(root: &Value) -> Result<Vec<TreeNode>, String> {
                                 };
                                 if let Some(vs) = vars_str {
                                     let mut payload = HashMap::new();
-                                    payload.insert(
-                                        "graphql_variables".to_string(),
-                                        Value::String(vs),
-                                    );
+                                    payload
+                                        .insert("graphql_variables".to_string(), Value::String(vs));
                                     plugin_payload = Some(payload);
                                 }
                             }
                         }
                         "raw" | "" => {
-                            let raw = b
-                                .get("raw")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
+                            let raw = b.get("raw").and_then(|v| v.as_str()).map(str::to_string);
                             if let Some(ref r) = raw
                                 && !r.trim().is_empty()
                             {
@@ -1526,10 +1516,7 @@ fn import_apifox_json(val: &Value) -> Result<Vec<TreeNode>, String> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("GET")
                     .to_uppercase();
-                let path = api
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let path = api.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let url = if path.starts_with("http://") || path.starts_with("https://") {
                     path.to_string()
                 } else {
@@ -1621,7 +1608,8 @@ fn import_apifox_json(val: &Value) -> Result<Vec<TreeNode>, String> {
                             };
                             if let Some(fp) = rb.get("parameters").and_then(|v| v.as_array()) {
                                 for f in fp {
-                                    let k = f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                    let k =
+                                        f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                                     if k.is_empty() {
                                         continue;
                                     }
@@ -1754,7 +1742,11 @@ fn import_bruno_json(val: &Value) -> Result<Vec<TreeNode>, String> {
                     headers.push(KVItem {
                         id: new_id(),
                         key: k.to_string(),
-                        value: h.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        value: h
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         enabled: h.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
                         description: None,
                     });
@@ -1775,7 +1767,11 @@ fn import_bruno_json(val: &Value) -> Result<Vec<TreeNode>, String> {
                     params.push(KVItem {
                         id: new_id(),
                         key: k.to_string(),
-                        value: p.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        value: p
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         enabled: p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
                         description: None,
                     });
@@ -1811,8 +1807,15 @@ fn import_bruno_json(val: &Value) -> Result<Vec<TreeNode>, String> {
                                 form_params.push(KVItem {
                                     id: new_id(),
                                     key: k.to_string(),
-                                    value: f.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                    enabled: f.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                                    value: f
+                                        .get("value")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    enabled: f
+                                        .get("enabled")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(true),
                                     description: None,
                                 });
                             }
@@ -1829,8 +1832,15 @@ fn import_bruno_json(val: &Value) -> Result<Vec<TreeNode>, String> {
                                 form_params.push(KVItem {
                                     id: new_id(),
                                     key: k.to_string(),
-                                    value: f.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                    enabled: f.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                                    value: f
+                                        .get("value")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    enabled: f
+                                        .get("enabled")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(true),
                                     description: None,
                                 });
                             }
@@ -2088,8 +2098,14 @@ fn parse_bru_content(
                 let kvs = parse_bru_kv(&bcontent);
                 auth = Some(AuthConfig {
                     auth_type: "basic".to_string(),
-                    username: kvs.iter().find(|k| k.key == "username").map(|k| k.value.clone()),
-                    password: kvs.iter().find(|k| k.key == "password").map(|k| k.value.clone()),
+                    username: kvs
+                        .iter()
+                        .find(|k| k.key == "username")
+                        .map(|k| k.value.clone()),
+                    password: kvs
+                        .iter()
+                        .find(|k| k.key == "password")
+                        .map(|k| k.value.clone()),
                     ..Default::default()
                 });
             }
@@ -2098,7 +2114,10 @@ fn parse_bru_content(
                 auth = Some(AuthConfig {
                     auth_type: "apikey".to_string(),
                     api_key_name: kvs.iter().find(|k| k.key == "key").map(|k| k.value.clone()),
-                    api_key_value: kvs.iter().find(|k| k.key == "value").map(|k| k.value.clone()),
+                    api_key_value: kvs
+                        .iter()
+                        .find(|k| k.key == "value")
+                        .map(|k| k.value.clone()),
                     api_key_in: kvs
                         .iter()
                         .find(|k| k.key == "placement")
@@ -2273,7 +2292,11 @@ fn import_insomnia_v4(val: &Value) -> Result<Vec<TreeNode>, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("GET")
             .to_uppercase();
-        let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let url = r
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
 
         let headers = r
             .get("headers")
@@ -2288,7 +2311,11 @@ fn import_insomnia_v4(val: &Value) -> Result<Vec<TreeNode>, String> {
                         Some(KVItem {
                             id: new_id(),
                             key: k.to_string(),
-                            value: h.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            value: h
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                             enabled: !h.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
                             description: None,
                         })
@@ -2310,7 +2337,11 @@ fn import_insomnia_v4(val: &Value) -> Result<Vec<TreeNode>, String> {
                         Some(KVItem {
                             id: new_id(),
                             key: k.to_string(),
-                            value: p.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            value: p
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                             enabled: !p.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
                             description: None,
                         })
@@ -2346,8 +2377,14 @@ fn import_insomnia_v4(val: &Value) -> Result<Vec<TreeNode>, String> {
                 }),
                 "basic" => Some(AuthConfig {
                     auth_type: "basic".to_string(),
-                    username: a.get("username").and_then(|v| v.as_str()).map(str::to_string),
-                    password: a.get("password").and_then(|v| v.as_str()).map(str::to_string),
+                    username: a
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    password: a
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     ..Default::default()
                 }),
                 _ => None,
@@ -2733,7 +2770,12 @@ fn parse_yaml_block(
         let key = unquote_yaml_key(k);
         let val_str = v.to_string();
         *pos += 1;
-        let val = if val_str.is_empty() || val_str == "|" || val_str == ">" || val_str == "|-" || val_str == ">-" {
+        let val = if val_str.is_empty()
+            || val_str == "|"
+            || val_str == ">"
+            || val_str == "|-"
+            || val_str == ">-"
+        {
             if val_str == "|" || val_str == ">" || val_str == "|-" || val_str == ">-" {
                 let mut block_lines = Vec::new();
                 while *pos < lines.len() && lines[*pos].0 > base_indent {
@@ -2816,7 +2858,10 @@ mod tests {
         }"#;
         let (nodes, _) = import_postman_or_openapi(pm).unwrap();
         let req = &nodes[1];
-        assert_eq!(req.url_str(), "https://api.example.com:8443/v1/items?q=rust");
+        assert_eq!(
+            req.url_str(),
+            "https://api.example.com:8443/v1/items?q=rust"
+        );
         assert_eq!(req.params.len(), 2);
         assert!(req.params[0].enabled);
         assert_eq!(req.params[0].description.as_deref(), Some("search term"));
@@ -2927,7 +2972,10 @@ mod tests {
         assert!(reqs[0].form_params[0].enabled);
         assert!(!reqs[0].form_params[1].enabled);
         assert_eq!(reqs[0].auth.as_ref().unwrap().auth_type, "basic");
-        assert_eq!(reqs[0].auth.as_ref().unwrap().username.as_deref(), Some("alice"));
+        assert_eq!(
+            reqs[0].auth.as_ref().unwrap().username.as_deref(),
+            Some("alice")
+        );
         assert_eq!(reqs[0].pre_script.as_deref(), Some("setEnv('a', '1');"));
         assert_eq!(reqs[0].post_script.as_deref(), Some("assertStatus(200);"));
 
@@ -3030,10 +3078,11 @@ mod tests {
         let (nodes, _) = import_postman_or_openapi(spec).unwrap();
         let req = nodes.iter().find(|n| n.is_request()).unwrap();
         assert_eq!(req.url_str(), "https://api.shop.io/orders");
-        assert!(req
-            .headers
-            .iter()
-            .any(|h| h.key == "X-Trace-Id" && h.value == "trace-0"));
+        assert!(
+            req.headers
+                .iter()
+                .any(|h| h.key == "X-Trace-Id" && h.value == "trace-0")
+        );
         assert_eq!(req.params.len(), 1);
         assert_eq!(req.params[0].key, "tenant");
         assert_eq!(req.params[0].value, "override");
@@ -3147,6 +3196,9 @@ mod tests {
         assert_eq!(bru_nodes[0].headers.len(), 2);
         assert!(bru_nodes[0].headers[0].enabled);
         assert!(!bru_nodes[0].headers[1].enabled);
-        assert_eq!(bru_nodes[0].auth.as_ref().unwrap().token.as_deref(), Some("secret"));
+        assert_eq!(
+            bru_nodes[0].auth.as_ref().unwrap().token.as_deref(),
+            Some("secret")
+        );
     }
 }

@@ -1,11 +1,11 @@
 use crate::http_engine::{execute_request_with_options, extract_set_cookies, resolve_template};
 use crate::model::{CookieRecord, EnvConfig, ProxyConfig, TreeNode};
-use crate::plugins::{execute_plugin_node, InstalledPlugin};
+use crate::plugins::{InstalledPlugin, execute_plugin_node};
 use crate::script_engine::{apply_added_headers, run_script};
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug, Clone)]
@@ -178,13 +178,14 @@ fn strip_unresolved_placeholders(input: &str) -> String {
 
 fn resolve_condition_operand(raw: &str, vars: &HashMap<String, String>) -> String {
     let trimmed = raw.trim();
-    let (unquoted, was_quoted) = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-    {
-        (&trimmed[1..trimmed.len() - 1], true)
-    } else {
-        (trimmed, false)
-    };
+    let (unquoted, was_quoted) =
+        if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        {
+            (&trimmed[1..trimmed.len() - 1], true)
+        } else {
+            (trimmed, false)
+        };
     let resolved = resolve_template(unquoted, vars);
     let cleaned = strip_unresolved_placeholders(&resolved);
     if was_quoted {
@@ -478,8 +479,9 @@ pub async fn execute_flow_cancellable(
                     }
 
                     let http_ok = (200..400).contains(&resp.status);
-                    let passed =
-                        http_ok && assertions_passed == assertions_total && script_errors.is_empty();
+                    let passed = http_ok
+                        && assertions_passed == assertions_total
+                        && script_errors.is_empty();
                     results.push(FlowStepResult {
                         step_index: idx,
                         iteration: iter,
@@ -555,7 +557,11 @@ pub fn parse_data_driven_rows(raw: &str) -> Result<Vec<HashMap<String, String>>,
             }
             rows.push(map);
         }
-        return Ok(if rows.is_empty() { vec![HashMap::new()] } else { rows });
+        return Ok(if rows.is_empty() {
+            vec![HashMap::new()]
+        } else {
+            rows
+        });
     }
     // RFC 4180 lightweight CSV parsing (handles quoted fields)
     let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
@@ -577,7 +583,11 @@ pub fn parse_data_driven_rows(raw: &str) -> Result<Vec<HashMap<String, String>>,
         }
         rows.push(map);
     }
-    Ok(if rows.is_empty() { vec![HashMap::new()] } else { rows })
+    Ok(if rows.is_empty() {
+        vec![HashMap::new()]
+    } else {
+        rows
+    })
 }
 
 fn split_csv_line(line: &str) -> Vec<String> {
@@ -694,7 +704,10 @@ mod tests {
         ));
 
         // Embedded unresolved placeholder cleaned safely
-        assert!(eval_flow_condition("prefix_{{missing}} == \"prefix_\"", &vars));
+        assert!(eval_flow_condition(
+            "prefix_{{missing}} == \"prefix_\"",
+            &vars
+        ));
     }
 
     #[test]

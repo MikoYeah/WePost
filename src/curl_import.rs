@@ -1,4 +1,4 @@
-use crate::model::{new_id, AuthConfig, KVItem, TreeNode};
+use crate::model::{AuthConfig, KVItem, TreeNode, new_id};
 use std::collections::HashMap;
 
 /// Unified detector for cURL commands (case-insensitive, supports `$ curl`, `curl.exe`, multiline).
@@ -854,19 +854,24 @@ mod tests {
         .unwrap();
         assert_eq!(json_node.method_str(), "POST");
         assert_eq!(json_node.body_type_str(), "json");
-        assert!(json_node
-            .headers
-            .iter()
-            .any(|h| h.key == "Content-Type" && h.value == "application/json"));
-        assert!(json_node
-            .headers
-            .iter()
-            .any(|h| h.key == "Accept" && h.value == "application/json"));
+        assert!(
+            json_node
+                .headers
+                .iter()
+                .any(|h| h.key == "Content-Type" && h.value == "application/json")
+        );
+        assert!(
+            json_node
+                .headers
+                .iter()
+                .any(|h| h.key == "Accept" && h.value == "application/json")
+        );
     }
 
     #[test]
     fn url_params_roundtrip_preserves_template_vars_encoding_and_fragment() {
-        let (base, params) = split_url_query("{{baseUrl}}/users?role=admin&q=hello+world%26more#sec1");
+        let (base, params) =
+            split_url_query("{{baseUrl}}/users?role=admin&q=hello+world%26more#sec1");
         assert_eq!(base, "{{baseUrl}}/users");
         assert_eq!(params.len(), 2);
         assert_eq!(params[1].value, "hello world&more");

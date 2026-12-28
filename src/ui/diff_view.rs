@@ -1,10 +1,10 @@
 //! Response Semantic JSON Diff & Unified Line Diff panel (`RespTab::Diff`).
 
+use crate::WePostApp;
 use crate::icons::icon_svg;
 use crate::theme::{AppTheme, FONT_MONO};
-use crate::WePostApp;
-use gpui::{div, prelude::*, px, ClipboardItem, Context, FontWeight, MouseButton, SharedString};
-use wepost::diff::{diff_responses, format_unified_diff, DiffLineKind, JsonChangeKind};
+use gpui::{ClipboardItem, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px};
+use wepost::diff::{DiffLineKind, JsonChangeKind, diff_responses, format_unified_diff};
 use wepost::model::HttpResponseData;
 
 impl WePostApp {
@@ -119,37 +119,33 @@ impl WePostApp {
                     }),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("btn-diff-mode-toggle")
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded(px(5.5))
-                            .bg(theme.bg_subtle)
-                            .hover(|s| s.bg(theme.bg_hover))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(if self.diff_unified_mode {
-                                "视图: Unified 文本"
-                            } else {
-                                "视图: 语义 JSON"
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.diff_unified_mode = !this.diff_unified_mode;
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
+                div().flex().items_center().gap(px(6.0)).child(
+                    div()
+                        .id("btn-diff-mode-toggle")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(5.5))
+                        .bg(theme.bg_subtle)
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child(if self.diff_unified_mode {
+                            "视图: Unified 文本"
+                        } else {
+                            "视图: 语义 JSON"
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.diff_unified_mode = !this.diff_unified_mode;
+                                cx.notify();
+                            }),
+                        ),
+                ),
             );
 
         let Some(left_body) = left_body_opt else {
@@ -188,9 +184,8 @@ impl WePostApp {
 
         let report = diff_responses(&left_body, &right_body);
         let unified_text = format_unified_diff(&report);
-        let identical = report.json_changes.is_empty()
-            && report.added_count == 0
-            && report.removed_count == 0;
+        let identical =
+            report.json_changes.is_empty() && report.added_count == 0 && report.removed_count == 0;
         let show_semantic = report.is_json_semantic && !self.diff_unified_mode;
 
         let summary_bar = div()
@@ -264,142 +259,152 @@ impl WePostApp {
                     ),
             );
 
-        let body_view = if identical {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.0))
-                .child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(theme.bg_subtle)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.status_ok)
-                        .child("✓ 当前响应与基准完全一致（0 处差异）"),
-                )
-                .into_any_element()
-        } else if show_semantic {
-            div()
-                .id("resp-diff-semantic-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .children(report.json_changes.into_iter().enumerate().map(|(i, c)| {
-                    let (tag, col) = match c.kind {
-                        JsonChangeKind::Added => ("ADD", theme.status_ok),
-                        JsonChangeKind::Removed => ("DEL", theme.status_err),
-                        JsonChangeKind::Changed => ("CHG", theme.status_warn),
-                        JsonChangeKind::TypeChanged => ("TYPE", theme.status_err),
-                    };
-                    let mut bg = col;
-                    bg.a = if theme.is_dark { 0.12 } else { 0.08 };
-                    div()
-                        .id(SharedString::from(format!("jdiff-row-{i}")))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(7.0))
-                        .bg(bg)
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
+        let body_view =
+            if identical {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_subtle)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.status_ok)
+                            .child("✓ 当前响应与基准完全一致（0 处差异）"),
+                    )
+                    .into_any_element()
+            } else if show_semantic {
+                div()
+                    .id("resp-diff-semantic-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .children(report.json_changes.into_iter().enumerate().map(|(i, c)| {
+                        let (tag, col) = match c.kind {
+                            JsonChangeKind::Added => ("ADD", theme.status_ok),
+                            JsonChangeKind::Removed => ("DEL", theme.status_err),
+                            JsonChangeKind::Changed => ("CHG", theme.status_warn),
+                            JsonChangeKind::TypeChanged => ("TYPE", theme.status_err),
+                        };
+                        let mut bg = col;
+                        bg.a = if theme.is_dark { 0.12 } else { 0.08 };
+                        div()
+                            .id(SharedString::from(format!("jdiff-row-{i}")))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(bg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(col)
+                                            .child(tag),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(c.path),
+                                    ),
+                            )
+                            .when_some(c.left, |d, b| {
+                                d.child(
                                     div()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(col)
-                                        .child(tag),
+                                        .text_size(px(11.0))
+                                        .text_color(theme.status_err)
+                                        .child(format!("- {b}")),
+                                )
+                            })
+                            .when_some(c.right, |d, a| {
+                                d.child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.status_ok)
+                                        .child(format!("+ {a}")),
+                                )
+                            })
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("resp-diff-text-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .children(report.text_lines.into_iter().take(2000).enumerate().map(
+                        |(i, line)| {
+                            let (sigil, fg, mut bg) = match line.kind {
+                                DiffLineKind::Added => ('+', theme.status_ok, theme.status_ok),
+                                DiffLineKind::Removed => ('-', theme.status_err, theme.status_err),
+                                DiffLineKind::Unchanged => {
+                                    (' ', theme.text_secondary, gpui::transparent_black())
+                                }
+                            };
+                            if line.kind != DiffLineKind::Unchanged {
+                                bg.a = if theme.is_dark { 0.14 } else { 0.10 };
+                            }
+                            let lno = line
+                                .left_line
+                                .map(|n| format!("{n:>4}"))
+                                .unwrap_or_else(|| "    ".to_string());
+                            let rno = line
+                                .right_line
+                                .map(|n| format!("{n:>4}"))
+                                .unwrap_or_else(|| "    ".to_string());
+                            div()
+                                .id(SharedString::from(format!("tdiff-row-{i}")))
+                                .px(px(10.0))
+                                .py(px(1.5))
+                                .bg(bg)
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.5))
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("{lno} {rno}")),
                                 )
                                 .child(
                                     div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(c.path),
-                                ),
-                        )
-                        .when_some(c.left, |d, b| {
-                            d.child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(11.0))
-                                    .text_color(theme.status_err)
-                                    .child(format!("- {b}")),
-                            )
-                        })
-                        .when_some(c.right, |d, a| {
-                            d.child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(11.0))
-                                    .text_color(theme.status_ok)
-                                    .child(format!("+ {a}")),
-                            )
-                        })
-                }))
-                .into_any_element()
-        } else {
-            div()
-                .id("resp-diff-text-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_scroll()
-                .py(px(8.0))
-                .flex()
-                .flex_col()
-                .children(report.text_lines.into_iter().take(2000).enumerate().map(
-                    |(i, line)| {
-                        let (sigil, fg, mut bg) = match line.kind {
-                            DiffLineKind::Added => ('+', theme.status_ok, theme.status_ok),
-                            DiffLineKind::Removed => ('-', theme.status_err, theme.status_err),
-                            DiffLineKind::Unchanged => {
-                                (' ', theme.text_secondary, gpui::transparent_black())
-                            }
-                        };
-                        if line.kind != DiffLineKind::Unchanged {
-                            bg.a = if theme.is_dark { 0.14 } else { 0.10 };
-                        }
-                        let lno = line
-                            .left_line
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_string());
-                        let rno = line
-                            .right_line
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_string());
-                        div()
-                            .id(SharedString::from(format!("tdiff-row-{i}")))
-                            .px(px(10.0))
-                            .py(px(1.5))
-                            .bg(bg)
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .font_family(FONT_MONO)
-                            .text_size(px(11.5))
-                            .whitespace_nowrap()
-                            .child(div().text_color(theme.text_muted).child(format!("{lno} {rno}")))
-                            .child(div().text_color(fg).font_weight(FontWeight::BOLD).child(sigil.to_string()))
-                            .child(div().text_color(fg).child(line.text))
-                    },
-                ))
-                .into_any_element()
-        };
+                                        .text_color(fg)
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(sigil.to_string()),
+                                )
+                                .child(div().text_color(fg).child(line.text))
+                        },
+                    ))
+                    .into_any_element()
+            };
 
         div()
             .flex_1()

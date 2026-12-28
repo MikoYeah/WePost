@@ -868,7 +868,8 @@ pub struct HttpResponseData {
 impl HttpResponseData {
     pub fn with_caches(mut self) -> Self {
         const MAX_EAGER_JSON_BYTES: usize = 4 * 1024 * 1024;
-        let raw_lines = std::sync::Arc::new(self.body.lines().map(str::to_string).collect::<Vec<_>>());
+        let raw_lines =
+            std::sync::Arc::new(self.body.lines().map(str::to_string).collect::<Vec<_>>());
         if self.formatted_body == self.body {
             self.cached_pretty_lines = std::sync::Arc::clone(&raw_lines);
         } else {

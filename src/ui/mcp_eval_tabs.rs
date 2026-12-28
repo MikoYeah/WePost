@@ -3,13 +3,13 @@
 //! - AI Multi-Model Eval Matrix (`PowerTab::AiEval`): run the same prompt across multiple LLM endpoints in parallel and compare TTFT, TPS, tokens & USD cost
 //! - Flow Runner JUnit XML export helper
 
+use crate::WePostApp;
 use crate::icons::icon_svg;
 use crate::theme::{AppTheme, FONT_MONO};
 use crate::ui::state::ActiveField;
-use crate::WePostApp;
-use gpui::{div, prelude::*, px, ClipboardItem, Context, FontWeight, MouseButton, SharedString};
+use gpui::{ClipboardItem, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px};
 use std::sync::Arc;
-use wepost::ai_stream::{format_ms_compact, run_eval_matrix, EvalMatrixTarget};
+use wepost::ai_stream::{EvalMatrixTarget, format_ms_compact, run_eval_matrix};
 use wepost::flow_runner::export_flow_junit_xml;
 use wepost::mcp_client::{call_http_mcp_tool, probe_http_mcp_server};
 use wepost::mcp_server::mcp_auth_token;
@@ -34,9 +34,7 @@ impl WePostApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    rt.block_on(probe_http_mcp_server(&url, token.as_deref()))
-                })
+                .spawn(async move { rt.block_on(probe_http_mcp_server(&url, token.as_deref())) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.mcp_client_probing = false;
@@ -69,13 +67,14 @@ impl WePostApp {
             self.show_toast("请先从左侧列表选择一个 MCP 工具", cx);
             return;
         };
-        let args_val: serde_json::Value = match serde_json::from_str(self.mcp_client_tool_args.trim()) {
-            Ok(v) => v,
-            Err(e) => {
-                self.show_toast(format!("参数不是合法 JSON: {e}"), cx);
-                return;
-            }
-        };
+        let args_val: serde_json::Value =
+            match serde_json::from_str(self.mcp_client_tool_args.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.show_toast(format!("参数不是合法 JSON: {e}"), cx);
+                    return;
+                }
+            };
         let url = self.mcp_client_url.trim().to_string();
         let token = {
             let t = self.mcp_client_token.trim().to_string();

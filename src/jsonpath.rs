@@ -108,8 +108,12 @@ fn eval_jsonpath_refs<'a>(root: &'a Value, expr: &str) -> Result<Vec<&'a Value>,
             PathTok::Wildcard => {
                 for v in current {
                     match v {
-                        Value::Array(arr) => next.extend(arr.iter().take(MAX_JSONPATH_HITS - next.len())),
-                        Value::Object(map) => next.extend(map.values().take(MAX_JSONPATH_HITS - next.len())),
+                        Value::Array(arr) => {
+                            next.extend(arr.iter().take(MAX_JSONPATH_HITS - next.len()))
+                        }
+                        Value::Object(map) => {
+                            next.extend(map.values().take(MAX_JSONPATH_HITS - next.len()))
+                        }
                         _ => {}
                     }
                     if next.len() >= MAX_JSONPATH_HITS {
@@ -195,10 +199,18 @@ fn eval_filter_operand<'a>(raw: &str, item: &'a Value, root: &'a Value) -> Optio
     let t = raw.trim();
     if t.starts_with('@') {
         let sub = format!("${}", &t[1..]);
-        return eval_jsonpath_refs(item, &sub).ok()?.into_iter().next().cloned();
+        return eval_jsonpath_refs(item, &sub)
+            .ok()?
+            .into_iter()
+            .next()
+            .cloned();
     }
     if t.starts_with('$') {
-        return eval_jsonpath_refs(root, t).ok()?.into_iter().next().cloned();
+        return eval_jsonpath_refs(root, t)
+            .ok()?
+            .into_iter()
+            .next()
+            .cloned();
     }
     if let Ok(Some(unq)) = unescape_quoted(t) {
         return Some(Value::String(unq));
@@ -779,10 +791,16 @@ mod tests {
         let doc = json!([10, 20, 30, 40, 50]);
         assert_eq!(eval_jsonpath(&doc, "$[-1]"), vec![json!(50)]);
         assert_eq!(eval_jsonpath(&doc, "$[-2]"), vec![json!(40)]);
-        assert_eq!(eval_jsonpath(&doc, "$[0:3]"), vec![json!(10), json!(20), json!(30)]);
+        assert_eq!(
+            eval_jsonpath(&doc, "$[0:3]"),
+            vec![json!(10), json!(20), json!(30)]
+        );
         assert_eq!(eval_jsonpath(&doc, "$[:2]"), vec![json!(10), json!(20)]);
         assert_eq!(eval_jsonpath(&doc, "$[3:]"), vec![json!(40), json!(50)]);
-        assert_eq!(eval_jsonpath(&doc, "$[0,2,4]"), vec![json!(10), json!(30), json!(50)]);
+        assert_eq!(
+            eval_jsonpath(&doc, "$[0,2,4]"),
+            vec![json!(10), json!(30), json!(50)]
+        );
         assert_eq!(eval_jsonpath(&doc, "$[0,-1]"), vec![json!(10), json!(50)]);
 
         let obj = json!({"a": 1, "b": 2, "c": 3});

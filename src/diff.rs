@@ -48,18 +48,19 @@ pub struct ResponseDiffReport {
 pub fn diff_responses(left: &str, right: &str) -> ResponseDiffReport {
     let mut json_changes = Vec::new();
     let mut is_json_semantic = false;
-    let (norm_left, norm_right) =
-        if let (Ok(lv), Ok(rv)) = (serde_json::from_str::<Value>(left), serde_json::from_str::<Value>(right))
-        {
-            is_json_semantic = true;
-            diff_json_values("$", &lv, &rv, &mut json_changes, 0);
-            (
-                serde_json::to_string_pretty(&lv).unwrap_or_else(|_| left.to_string()),
-                serde_json::to_string_pretty(&rv).unwrap_or_else(|_| right.to_string()),
-            )
-        } else {
-            (left.to_string(), right.to_string())
-        };
+    let (norm_left, norm_right) = if let (Ok(lv), Ok(rv)) = (
+        serde_json::from_str::<Value>(left),
+        serde_json::from_str::<Value>(right),
+    ) {
+        is_json_semantic = true;
+        diff_json_values("$", &lv, &rv, &mut json_changes, 0);
+        (
+            serde_json::to_string_pretty(&lv).unwrap_or_else(|_| left.to_string()),
+            serde_json::to_string_pretty(&rv).unwrap_or_else(|_| right.to_string()),
+        )
+    } else {
+        (left.to_string(), right.to_string())
+    };
 
     let text_lines = diff_text_lines(&norm_left, &norm_right);
     let added_count = text_lines
@@ -321,10 +322,26 @@ mod tests {
         let b = r#"{"id":1,"status":"paid","tags":["a","c"],"amount":99.5}"#;
         let rep = diff_responses(a, b);
         assert!(rep.is_json_semantic);
-        assert!(rep.json_changes.iter().any(|c| c.path == "$.status" && c.kind == JsonChangeKind::Changed));
-        assert!(rep.json_changes.iter().any(|c| c.path == "$.legacy" && c.kind == JsonChangeKind::Removed));
-        assert!(rep.json_changes.iter().any(|c| c.path == "$.amount" && c.kind == JsonChangeKind::Added));
-        assert!(rep.json_changes.iter().any(|c| c.path == "$.tags[1]" && c.kind == JsonChangeKind::Changed));
+        assert!(
+            rep.json_changes
+                .iter()
+                .any(|c| c.path == "$.status" && c.kind == JsonChangeKind::Changed)
+        );
+        assert!(
+            rep.json_changes
+                .iter()
+                .any(|c| c.path == "$.legacy" && c.kind == JsonChangeKind::Removed)
+        );
+        assert!(
+            rep.json_changes
+                .iter()
+                .any(|c| c.path == "$.amount" && c.kind == JsonChangeKind::Added)
+        );
+        assert!(
+            rep.json_changes
+                .iter()
+                .any(|c| c.path == "$.tags[1]" && c.kind == JsonChangeKind::Changed)
+        );
     }
 
     #[test]

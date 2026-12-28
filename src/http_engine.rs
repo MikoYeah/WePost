@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -611,7 +611,10 @@ pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
     {
         return pretty;
     }
-    if (ct.contains("xml") || ct.contains("soap") || ct.contains("html") || trimmed.starts_with('<'))
+    if (ct.contains("xml")
+        || ct.contains("soap")
+        || ct.contains("html")
+        || trimmed.starts_with('<'))
         && let Ok(pretty) = format_xml_pretty(trimmed)
     {
         return pretty;
@@ -703,7 +706,10 @@ fn parse_http_date(raw: &str) -> Option<i64> {
     if trimmed.is_empty() {
         return None;
     }
-    let after_dow = trimmed.split_once(',').map(|(_, r)| r.trim()).unwrap_or(trimmed);
+    let after_dow = trimmed
+        .split_once(',')
+        .map(|(_, r)| r.trim())
+        .unwrap_or(trimmed);
     let tokens: Vec<&str> = after_dow
         .split(|c: char| c.is_whitespace() || c == '-')
         .filter(|t| !t.is_empty())
@@ -768,7 +774,11 @@ pub fn cookie_matches(
     if dom.is_empty() || !(host_lc == dom || host_lc.ends_with(&format!(".{dom}"))) {
         return false;
     }
-    let c_path = if c.path.is_empty() { "/" } else { c.path.as_str() };
+    let c_path = if c.path.is_empty() {
+        "/"
+    } else {
+        c.path.as_str()
+    };
     req_path == c_path
         || c_path == "/"
         || (req_path.starts_with(c_path)
@@ -925,11 +935,16 @@ pub fn build_final_url(node: &TreeNode, vars: &HashMap<String, String>) -> Resul
         .params
         .iter()
         .filter(|p| p.enabled && !p.key.trim().is_empty())
-        .map(|p| (resolve_template(&p.key, vars), resolve_template(&p.value, vars)))
+        .map(|p| {
+            (
+                resolve_template(&p.key, vars),
+                resolve_template(&p.value, vars),
+            )
+        })
         .collect();
 
-    let mut req_url = reqwest::Url::parse(&normalized_url)
-        .map_err(|e| format!("无效请求 URL: {e}"))?;
+    let mut req_url =
+        reqwest::Url::parse(&normalized_url).map_err(|e| format!("无效请求 URL: {e}"))?;
 
     if has_any_param_key {
         req_url.set_query(None);
@@ -992,8 +1007,8 @@ async fn read_upload_file_async(path: std::path::PathBuf) -> Result<Vec<u8>, Str
     const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
     let display = path.display().to_string();
     tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| format!("读取上传文件 `{display}` 失败: {e}"))?;
+        let meta =
+            std::fs::metadata(&path).map_err(|e| format!("读取上传文件 `{display}` 失败: {e}"))?;
         if meta.len() > MAX_UPLOAD_BYTES {
             return Err(format!(
                 "上传文件 `{display}` 超过 50 MB 大小限制 ({} 字节)",
@@ -1006,7 +1021,10 @@ async fn read_upload_file_async(path: std::path::PathBuf) -> Result<Vec<u8>, Str
     .map_err(|e| format!("异步读取上传文件失败: {e}"))?
 }
 
-fn proxy_label_and_url(proxy_mode: &str, proxy_config: &ProxyConfig) -> Result<(String, Option<String>), String> {
+fn proxy_label_and_url(
+    proxy_mode: &str,
+    proxy_config: &ProxyConfig,
+) -> Result<(String, Option<String>), String> {
     if proxy_mode == "direct" {
         Ok(("直连 (Direct)".to_string(), None))
     } else if proxy_mode == "manual" {
@@ -1138,7 +1156,9 @@ pub fn compute_aws_sigv4_headers(
     type HmacSha256 = Hmac<Sha256>;
 
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("无效 URL: {e}"))?;
-    let host = parsed.host_str().ok_or_else(|| "URL 缺少主机名".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL 缺少主机名".to_string())?;
     let host_header = match parsed.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
@@ -1184,7 +1204,10 @@ pub fn compute_aws_sigv4_headers(
         m.update(data);
         m.finalize().into_bytes().to_vec()
     };
-    let k_date = hmac_sign(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_date = hmac_sign(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
     let k_region = hmac_sign(&k_date, region.as_bytes());
     let k_service = hmac_sign(&k_region, service.as_bytes());
     let k_signing = hmac_sign(&k_service, b"aws4_request");
@@ -1255,7 +1278,10 @@ async fn fetch_oauth2_token(
     };
     let expires_in = tok_json
         .get("expires_in")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(0);
     let ttl_secs = expires_in.saturating_sub(30);
     if ttl_secs > 0
@@ -1283,8 +1309,7 @@ pub async fn execute_request(
     proxy_config: ProxyConfig,
     cookies: &[CookieRecord],
 ) -> Result<HttpResponseData, String> {
-    execute_request_with_options(node, env, proxy_mode, proxy_config, cookies, 30, true, None)
-        .await
+    execute_request_with_options(node, env, proxy_mode, proxy_config, cookies, 30, true, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1307,8 +1332,7 @@ pub async fn execute_request_with_options(
     let method = if is_gql {
         Method::POST
     } else {
-        Method::from_bytes(raw_method.as_bytes())
-            .map_err(|e| format!("无效 HTTP 方法: {e}"))?
+        Method::from_bytes(raw_method.as_bytes()).map_err(|e| format!("无效 HTTP 方法: {e}"))?
     };
 
     let clamped_timeout = timeout_secs.clamp(5, 300);
@@ -1411,7 +1435,8 @@ pub async fn execute_request_with_options(
                 req_builder = req_builder.basic_auth(user, Some(pass));
             }
             "apikey" if auth.api_key_in.as_deref() != Some("query") => {
-                let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
+                let k =
+                    resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
                 let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
                 let already = sent_headers
                     .iter()
@@ -1422,9 +1447,12 @@ pub async fn execute_request_with_options(
                 }
             }
             "oauth2" if !has_auth_hdr => {
-                let token_url = resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
-                let client_id = resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
-                let client_secret = resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
+                let token_url =
+                    resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
+                let client_id =
+                    resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
+                let client_secret =
+                    resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
                 let scope = resolve_template(auth.oauth2_scope.as_deref().unwrap_or(""), &vars);
                 if !token_url.trim().is_empty() && !client_id.trim().is_empty() {
                     let access_tok = fetch_oauth2_token(
@@ -1523,7 +1551,10 @@ pub async fn execute_request_with_options(
             sigv4_payload = joined.as_bytes().to_vec();
             req_builder = req_builder.body(joined);
         } else if body_type == "form-data" {
-            let boundary = format!("----WePostBoundary{}", crate::model::new_id().replace('-', ""));
+            let boundary = format!(
+                "----WePostBoundary{}",
+                crate::model::new_id().replace('-', "")
+            );
             let mut multipart_bytes: Vec<u8> = Vec::new();
             for p in &node.form_params {
                 if !p.enabled || p.key.trim().is_empty() {
@@ -1560,7 +1591,10 @@ pub async fn execute_request_with_options(
             sent_headers.push(("Content-Type".to_string(), ct_val.clone()));
             req_builder = req_builder.header("Content-Type", ct_val);
             request_body_bytes = multipart_bytes.len();
-            request_body_preview = Some(format!("[multipart/form-data · {} 字节]", multipart_bytes.len()));
+            request_body_preview = Some(format!(
+                "[multipart/form-data · {} 字节]",
+                multipart_bytes.len()
+            ));
             sigv4_payload = multipart_bytes.clone();
             req_builder = req_builder.body(multipart_bytes);
         } else {
@@ -1645,11 +1679,7 @@ pub async fn execute_request_with_options(
     let ttfb_ms = send_start.elapsed().as_millis() as u64;
 
     let status = resp.status().as_u16();
-    let status_text = resp
-        .status()
-        .canonical_reason()
-        .unwrap_or("")
-        .to_string();
+    let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
     let http_version = format!("{:?}", resp.version());
     let remote_addr = resp.remote_addr().map(|a| a.to_string());
     let final_url = resp.url().to_string();
@@ -1998,8 +2028,7 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
     } else {
         format!("{scheme}://{host}:{port}")
     };
-    let mut proxy = reqwest::Proxy::all(&proxy_url)
-        .map_err(|e| format!("代理地址无效: {e}"))?;
+    let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("代理地址无效: {e}"))?;
     if !proxy_config.username.is_empty() {
         proxy = proxy.basic_auth(&proxy_config.username, &proxy_config.password);
     }
@@ -2020,9 +2049,15 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
     let ms = started.elapsed().as_millis();
     let status = resp.status();
     if status.as_u16() == 407 {
-        return Err("代理认证失败 (407 Proxy Authentication Required)，请检查用户名/密码".to_string());
+        return Err(
+            "代理认证失败 (407 Proxy Authentication Required)，请检查用户名/密码".to_string(),
+        );
     }
-    Ok(format!("代理连通正常 (HTTP {} · {} ms)", status.as_u16(), ms))
+    Ok(format!(
+        "代理连通正常 (HTTP {} · {} ms)",
+        status.as_u16(),
+        ms
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -2159,8 +2194,8 @@ pub async fn check_latest_release() -> Result<ReleaseInfo, String> {
         .text()
         .await
         .map_err(|e| format!("读取版本信息失败: {e}"))?;
-    let val: serde_json::Value = serde_json::from_str(&body_text)
-        .map_err(|e| format!("解析版本信息失败: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&body_text).map_err(|e| format!("解析版本信息失败: {e}"))?;
     let tag = val
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -2306,8 +2341,7 @@ fi
         {
             cmd.arg("/S");
         }
-        cmd.spawn()
-            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        cmd.spawn().map_err(|e| format!("启动安装程序失败: {e}"))?;
         return Ok(true);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -2363,7 +2397,11 @@ pub async fn download_release_asset(
     let expected_sha256: Option<String> = if let Some(slash) = url.rfind('/') {
         let sums_url = format!("{}/SHA256SUMS.txt", &url[..slash]);
         if is_trusted_release_url(&sums_url)
-            && let Ok(sresp) = client.get(&sums_url).timeout(Duration::from_secs(10)).send().await
+            && let Ok(sresp) = client
+                .get(&sums_url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
             && sresp.status().is_success()
             && let Ok(text) = sresp.text().await
         {
@@ -2394,8 +2432,8 @@ pub async fn download_release_asset(
     let writer_handle = tokio::task::spawn_blocking(move || -> Result<String, String> {
         use sha2::{Digest, Sha256};
         let _ = std::fs::create_dir_all(&dir_bg);
-        let mut file = std::fs::File::create(&part_bg)
-            .map_err(|e| format!("创建临时安装包失败: {e}"))?;
+        let mut file =
+            std::fs::File::create(&part_bg).map_err(|e| format!("创建临时安装包失败: {e}"))?;
         let mut hasher = Sha256::new();
         while let Some(buf) = chunk_rx.blocking_recv() {
             hasher.update(&buf);
@@ -2587,7 +2625,10 @@ pub async fn run_load_benchmark(
             "bearer" if !has_auth_hdr => {
                 let tok = resolve_template(auth.token.as_deref().unwrap_or(""), &vars);
                 if !tok.trim().is_empty() {
-                    base_headers.push(("Authorization".to_string(), format!("Bearer {}", tok.trim())));
+                    base_headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", tok.trim()),
+                    ));
                 }
             }
             "basic" if !has_auth_hdr => {
@@ -2597,21 +2638,35 @@ pub async fn run_load_benchmark(
                 base_headers.push(("Authorization".to_string(), format!("Basic {enc}")));
             }
             "apikey" if auth.api_key_in.as_deref() != Some("query") => {
-                let k = resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
+                let k =
+                    resolve_template(auth.api_key_name.as_deref().unwrap_or("X-API-Key"), &vars);
                 let v = resolve_template(auth.api_key_value.as_deref().unwrap_or(""), &vars);
                 if !k.trim().is_empty()
-                    && !base_headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k.trim()))
+                    && !base_headers
+                        .iter()
+                        .any(|(hk, _)| hk.eq_ignore_ascii_case(k.trim()))
                 {
                     base_headers.push((k, v));
                 }
             }
             "oauth2" if !has_auth_hdr => {
-                let token_url = resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
-                let client_id = resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
-                let client_secret = resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
+                let token_url =
+                    resolve_template(auth.oauth2_token_url.as_deref().unwrap_or(""), &vars);
+                let client_id =
+                    resolve_template(auth.oauth2_client_id.as_deref().unwrap_or(""), &vars);
+                let client_secret =
+                    resolve_template(auth.oauth2_client_secret.as_deref().unwrap_or(""), &vars);
                 let scope = resolve_template(auth.oauth2_scope.as_deref().unwrap_or(""), &vars);
                 if !token_url.trim().is_empty() && !client_id.trim().is_empty() {
-                    if let Ok(tok) = fetch_oauth2_token(&client, token_url.trim(), &client_id, &client_secret, &scope).await {
+                    if let Ok(tok) = fetch_oauth2_token(
+                        &client,
+                        token_url.trim(),
+                        &client_id,
+                        &client_secret,
+                        &scope,
+                    )
+                    .await
+                    {
                         base_headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
                     } else {
                         return empty_fail();
@@ -2675,7 +2730,10 @@ pub async fn run_load_benchmark(
         }
         Some(encoded.join("&").into_bytes())
     } else if body_type == "form-data" {
-        let boundary = format!("----WePostBoundary{}", crate::model::new_id().replace('-', ""));
+        let boundary = format!(
+            "----WePostBoundary{}",
+            crate::model::new_id().replace('-', "")
+        );
         let mut multipart_bytes: Vec<u8> = Vec::new();
         for p in &node.form_params {
             if !p.enabled || p.key.trim().is_empty() {
@@ -2942,12 +3000,36 @@ mod tests {
         let now = now_unix_secs();
         // Domain + path boundary + Secure checks
         assert!(cookie_matches(sid, "sub.example.com", "/api", true, now));
-        assert!(cookie_matches(sid, "SUB.EXAMPLE.COM", "/api/users", true, now));
+        assert!(cookie_matches(
+            sid,
+            "SUB.EXAMPLE.COM",
+            "/api/users",
+            true,
+            now
+        ));
         assert!(!cookie_matches(sid, "sub.example.com", "/apiv2", true, now));
-        assert!(!cookie_matches(sid, "sub.example.com", "/api/users", false, now));
+        assert!(!cookie_matches(
+            sid,
+            "sub.example.com",
+            "/api/users",
+            false,
+            now
+        ));
         assert!(!cookie_matches(sid, "evil-example.com", "/api", true, now));
-        assert!(!cookie_matches(&cookies[1], "sub.example.com", "/", true, now));
-        assert!(!cookie_matches(&cookies[2], "sub.example.com", "/", true, now));
+        assert!(!cookie_matches(
+            &cookies[1],
+            "sub.example.com",
+            "/",
+            true,
+            now
+        ));
+        assert!(!cookie_matches(
+            &cookies[2],
+            "sub.example.com",
+            "/",
+            true,
+            now
+        ));
     }
 
     #[test]
@@ -2961,10 +3043,18 @@ mod tests {
 
     #[test]
     fn updater_validation_and_macos_arch_matching() {
-        assert!(is_trusted_release_url("https://github.com/MikoYeah/WePost/releases/download/v1/a.dmg"));
-        assert!(is_trusted_release_url("https://objects.githubusercontent.com/file"));
-        assert!(is_trusted_release_url("https://release-assets.githubusercontent.com/file"));
-        assert!(!is_trusted_release_url("https://evil.example.com/WePost.dmg"));
+        assert!(is_trusted_release_url(
+            "https://github.com/MikoYeah/WePost/releases/download/v1/a.dmg"
+        ));
+        assert!(is_trusted_release_url(
+            "https://objects.githubusercontent.com/file"
+        ));
+        assert!(is_trusted_release_url(
+            "https://release-assets.githubusercontent.com/file"
+        ));
+        assert!(!is_trusted_release_url(
+            "https://evil.example.com/WePost.dmg"
+        ));
 
         assert_eq!(
             sanitize_release_filename("../../WePost-3.0.8-macos-arm64.dmg").unwrap(),
@@ -3055,7 +3145,10 @@ mod tests {
         let html = "<!DOCTYPE html [<!ENTITY x \"y\">]><html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\"></head><body><br><img src=\"a.png\"><p>hi</p></body></html>";
         let formatted_html = format_xml_pretty(html).unwrap();
         assert!(formatted_html.contains("<!DOCTYPE html [<!ENTITY x \"y\">]>"));
-        assert!(formatted_html.contains("    <meta charset=\"utf-8\">\n    <link rel=\"stylesheet\">\n  </head>"));
+        assert!(
+            formatted_html
+                .contains("    <meta charset=\"utf-8\">\n    <link rel=\"stylesheet\">\n  </head>")
+        );
     }
 
     #[test]

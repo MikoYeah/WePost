@@ -1,5 +1,5 @@
-use crate::model::{new_id, AuthConfig, TreeNode, WorkspaceRecord};
-use serde_json::{json, Map, Value};
+use crate::model::{AuthConfig, TreeNode, WorkspaceRecord, new_id};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -93,7 +93,9 @@ fn infer_openapi_schema_from_json(
         Value::Array(arr) => {
             let item_schema = arr
                 .first()
-                .map(|first| infer_openapi_schema_from_json(first, notes, shared, &format!("{path}[]")))
+                .map(|first| {
+                    infer_openapi_schema_from_json(first, notes, shared, &format!("{path}[]"))
+                })
                 .unwrap_or_else(|| json!({ "type": "string" }));
             json!({ "type": "array", "items": item_schema })
         }
@@ -448,8 +450,7 @@ pub fn export_openapi_3(ws: &WorkspaceRecord) -> String {
     let mut tags_seen: HashSet<String> = HashSet::new();
     let mut tags: Vec<Value> = Vec::new();
 
-    let node_map: HashMap<&str, &TreeNode> =
-        ws.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let node_map: HashMap<&str, &TreeNode> = ws.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
     // Seed servers from active environment baseUrl if it is a concrete HTTP(S) URL
     if let Some(env) = ws.envs.iter().find(|e| e.id == ws.active_env_id) {

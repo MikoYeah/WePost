@@ -137,7 +137,11 @@ pub fn flatten_json_tree_with_total(
     (rows, total)
 }
 
-fn count_visible_nodes(val: &Value, path: Option<&str>, collapsed_paths: &HashSet<String>) -> usize {
+fn count_visible_nodes(
+    val: &Value,
+    path: Option<&str>,
+    collapsed_paths: &HashSet<String>,
+) -> usize {
     match val {
         Value::Object(map) => {
             if let Some(p) = path
@@ -329,8 +333,14 @@ mod tests {
         });
         let mut collapsed = HashSet::new();
         let all = flatten_json_tree(&v, &collapsed, 100);
-        assert!(all.iter().any(|r| r.path == "$.data.token" && r.raw_scalar.as_deref() == Some("abc")));
-        assert!(all.iter().any(|r| r.path == "$.data.list[1]" && r.raw_scalar.as_deref() == Some("2")));
+        assert!(
+            all.iter()
+                .any(|r| r.path == "$.data.token" && r.raw_scalar.as_deref() == Some("abc"))
+        );
+        assert!(
+            all.iter()
+                .any(|r| r.path == "$.data.list[1]" && r.raw_scalar.as_deref() == Some("2"))
+        );
 
         collapsed.insert("$.data".to_string());
         let after = flatten_json_tree(&v, &collapsed, 100);
@@ -347,10 +357,22 @@ mod tests {
         });
         let collapsed = HashSet::new();
         let rows = flatten_json_tree(&v, &collapsed, 100);
-        assert!(rows.iter().any(|r| r.path == r#"$["a.b"]"# && r.raw_scalar.as_deref() == Some("1")));
-        assert!(rows.iter().any(|r| r.path == "$.a.b" && r.raw_scalar.as_deref() == Some("2")));
-        assert!(rows.iter().any(|r| r.path == r#"$["arr[0]"]"# && r.raw_scalar.as_deref() == Some("3")));
-        assert!(rows.iter().any(|r| r.path == r#"$["with space"]"# && r.raw_scalar.as_deref() == Some("4")));
+        assert!(
+            rows.iter()
+                .any(|r| r.path == r#"$["a.b"]"# && r.raw_scalar.as_deref() == Some("1"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.path == "$.a.b" && r.raw_scalar.as_deref() == Some("2"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.path == r#"$["arr[0]"]"# && r.raw_scalar.as_deref() == Some("3"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.path == r#"$["with space"]"# && r.raw_scalar.as_deref() == Some("4"))
+        );
 
         // Verify unique paths across all rows
         let unique: HashSet<&str> = rows.iter().map(|r| r.path.as_str()).collect();
@@ -372,8 +394,14 @@ mod tests {
 
         let big_row = rows.iter().find(|r| r.path == "$.big").unwrap();
         assert!(big_row.value_preview.ends_with("… (500 chars)\""));
-        assert_eq!(big_row.value_preview.chars().count(), 1 + 180 + "… (500 chars)".chars().count() + 1);
-        assert_eq!(big_row.raw_scalar.as_deref().map(|s| s.chars().count()), Some(500));
+        assert_eq!(
+            big_row.value_preview.chars().count(),
+            1 + 180 + "… (500 chars)".chars().count() + 1
+        );
+        assert_eq!(
+            big_row.raw_scalar.as_deref().map(|s| s.chars().count()),
+            Some(500)
+        );
     }
 
     #[test]

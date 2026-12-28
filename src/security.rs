@@ -35,10 +35,7 @@ pub fn check_jwt_expiry(raw: &str) -> Option<JwtExpiryStatus> {
     let exp = exp_val
         .as_i64()
         .or_else(|| exp_val.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let diff_mins = (exp - now) / 60;
     if exp >= now {
         Some(JwtExpiryStatus::ValidMinutes(diff_mins.max(1)))
@@ -161,7 +158,9 @@ fn find_pattern_matches(text: &str) -> Vec<(&'static str, String)> {
         if !is_token_boundary_before(text, idx) {
             continue;
         }
-        let tok = take_token_chars(&text[idx..], |c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        let tok = take_token_chars(&text[idx..], |c| {
+            c.is_ascii_uppercase() || c.is_ascii_digit()
+        });
         if tok.len() >= 16 {
             hits.push(("疑似 AWS Access Key (AKIA...)", mask_secret(tok)));
             break;
@@ -177,11 +176,7 @@ fn find_pattern_matches(text: &str) -> Vec<(&'static str, String)> {
             c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
         });
         let segs: Vec<&str> = tok.split('.').collect();
-        if segs.len() == 3
-            && segs[0].len() >= 6
-            && segs[1].len() >= 6
-            && !segs[2].is_empty()
-        {
+        if segs.len() == 3 && segs[0].len() >= 6 && segs[1].len() >= 6 && !segs[2].is_empty() {
             hits.push(("疑似硬编码 JWT (eyJ...)", mask_secret(tok)));
             break;
         }
@@ -556,9 +551,7 @@ mod tests {
             plugin_protocol: None,
             plugin_payload: None,
             pre_script: Some("let t = \"ghp_1234567890abcdefghij\";".into()),
-            post_script: Some(
-                "let k = \"-----BEGIN PRIVATE KEY-----\\nABC\";".into(),
-            ),
+            post_script: Some("let k = \"-----BEGIN PRIVATE KEY-----\\nABC\";".into()),
             docs: None,
             saved_example: None,
             response_notes: HashMap::new(),

@@ -1,12 +1,10 @@
 use crate::http_engine::execute_request_with_options;
-use crate::model::{
-    new_id, AppData, KVItem, TreeNode, WatermarkPluginPreset, WorkspaceRecord,
-};
+use crate::model::{AppData, KVItem, TreeNode, WatermarkPluginPreset, WorkspaceRecord, new_id};
 use crate::plugins::execute_plugin_node;
 use crate::storage::{load_app_data, save_app_data};
 use crate::vault::{is_sensitive_env_key, is_sensitive_header_name};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -349,8 +347,8 @@ fn decode_chunked_body(data: &[u8], max_bytes: usize) -> Result<Option<Vec<u8>>,
         let Some(rel_crlf) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Ok(None);
         };
-        let size_line = std::str::from_utf8(&data[pos..pos + rel_crlf])
-            .map_err(|_| "invalid chunk size")?;
+        let size_line =
+            std::str::from_utf8(&data[pos..pos + rel_crlf]).map_err(|_| "invalid chunk size")?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size =
             usize::from_str_radix(size_hex, 16).map_err(|_| "invalid chunk size hex")?;
@@ -462,7 +460,10 @@ fn resolve_target_req_id(args: &Value, bridge: &McpBridge, ws: &WorkspaceRecord)
     {
         return Some(active);
     }
-    ws.nodes.iter().find(|n| n.is_request()).map(|n| n.id.clone())
+    ws.nodes
+        .iter()
+        .find(|n| n.is_request())
+        .map(|n| n.id.clone())
 }
 
 fn node_folder_path(ws: &WorkspaceRecord, node_id: &str) -> String {
@@ -672,7 +673,8 @@ pub async fn run_mcp_http_server(
             // Only explicitly allow origins listed in WEPOST_MCP_ALLOW_ORIGINS.
             let cors_header = match origin_hdr.as_deref() {
                 Some(orig) => {
-                    let allowed_list = std::env::var("WEPOST_MCP_ALLOW_ORIGINS").unwrap_or_default();
+                    let allowed_list =
+                        std::env::var("WEPOST_MCP_ALLOW_ORIGINS").unwrap_or_default();
                     let explicitly_allowed = is_loopback_origin(orig)
                         && allowed_list
                             .split(',')
@@ -698,8 +700,9 @@ pub async fn run_mcp_http_server(
                 let preflight = format!(
                     "HTTP/1.1 204 No Content\r\n{cors_header}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-WePost-Token\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
-                let _ = tokio::time::timeout(MCP_IO_TIMEOUT, stream.write_all(preflight.as_bytes()))
-                    .await;
+                let _ =
+                    tokio::time::timeout(MCP_IO_TIMEOUT, stream.write_all(preflight.as_bytes()))
+                        .await;
                 return;
             }
 
@@ -1121,7 +1124,8 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
                 })
                 .to_string(),
                 ("wepost://workspace/field-notes", Some(ws)) => {
-                    serde_json::to_string_pretty(&ws.shared_field_notes).unwrap_or_else(|_| "{}".into())
+                    serde_json::to_string_pretty(&ws.shared_field_notes)
+                        .unwrap_or_else(|_| "{}".into())
                 }
                 ("wepost://workspace/environments", Some(ws)) => {
                     let envs: Vec<Value> = ws
@@ -1178,9 +1182,15 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let text = match pname {
-                "generate_assertions" => "Call get_active_context and get_last_response, then write thorough Rhai assertions (assertStatus, assertJsonPath) using set_request_scripts.",
-                "document_response_fields" => "Call get_last_response, inspect every JSON field in the response body, and call update_field_notes with concise descriptions.",
-                "debug_failed_request" => "Call get_active_context, get_request, and get_last_response to diagnose the root cause of the failure and suggest a fix.",
+                "generate_assertions" => {
+                    "Call get_active_context and get_last_response, then write thorough Rhai assertions (assertStatus, assertJsonPath) using set_request_scripts."
+                }
+                "document_response_fields" => {
+                    "Call get_last_response, inspect every JSON field in the response body, and call update_field_notes with concise descriptions."
+                }
+                "debug_failed_request" => {
+                    "Call get_active_context, get_request, and get_last_response to diagnose the root cause of the failure and suggest a fix."
+                }
                 _ => {
                     return JsonRpcOutcome::Response(json!({
                         "jsonrpc": "2.0",
@@ -1212,7 +1222,8 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
                 .unwrap_or_default();
             let ws_idx = find_active_ws_idx(&data, bridge);
 
-            let (text_out, is_error) = execute_mcp_tool(tool, &args, &mut data, ws_idx, bridge).await;
+            let (text_out, is_error) =
+                execute_mcp_tool(tool, &args, &mut data, ws_idx, bridge).await;
 
             let result_obj = if is_error {
                 json!({
@@ -1292,7 +1303,10 @@ async fn execute_mcp_tool(
                 "openTabsCount": data.open_tabs.len(),
                 "hasAnyCachedResponse": bridge.get_response(None).is_some()
             });
-            (serde_json::to_string_pretty(&out).unwrap_or_default(), false)
+            (
+                serde_json::to_string_pretty(&out).unwrap_or_default(),
+                false,
+            )
         }
 
         "get_workspace_overview" => {
@@ -1343,7 +1357,10 @@ async fn execute_mcp_tool(
                     "savedPluginsCount": data.watermark_plugins.len()
                 }
             });
-            (serde_json::to_string_pretty(&out).unwrap_or_default(), false)
+            (
+                serde_json::to_string_pretty(&out).unwrap_or_default(),
+                false,
+            )
         }
 
         "list_requests" => {
@@ -1395,7 +1412,10 @@ async fn execute_mcp_tool(
                 })
                 .take(limit)
                 .collect();
-            (serde_json::to_string_pretty(&list).unwrap_or_default(), false)
+            (
+                serde_json::to_string_pretty(&list).unwrap_or_default(),
+                false,
+            )
         }
 
         "get_request" => {
@@ -1404,7 +1424,10 @@ async fn execute_mcp_tool(
             };
             let ws = &data.workspaces[idx];
             let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
-                return ("No request specified and workspace has no requests".to_string(), true);
+                return (
+                    "No request specified and workspace has no requests".to_string(),
+                    true,
+                );
             };
             match ws.nodes.iter().find(|n| n.id == rid) {
                 Some(n) => {
@@ -1424,7 +1447,10 @@ async fn execute_mcp_tool(
             };
             let ws = &data.workspaces[idx];
             let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
-                return ("No request specified and no active request found".to_string(), true);
+                return (
+                    "No request specified and no active request found".to_string(),
+                    true,
+                );
             };
             let env = ws
                 .envs
@@ -1571,7 +1597,10 @@ async fn execute_mcp_tool(
                 return ("Empty workspace".to_string(), true);
             };
             let Some(notes_obj) = args.get("notes").and_then(|v| v.as_object()) else {
-                return ("Missing required object parameter `notes`".to_string(), true);
+                return (
+                    "Missing required object parameter `notes`".to_string(),
+                    true,
+                );
             };
             let share_workspace = args
                 .get("share_workspace")
@@ -1591,7 +1620,10 @@ async fn execute_mcp_tool(
                 }
             }
             if notes.is_empty() {
-                return ("`notes` map contains no valid string entries".to_string(), true);
+                return (
+                    "`notes` map contains no valid string entries".to_string(),
+                    true,
+                );
             }
             let ws = &mut data.workspaces[idx];
             let Some(rid) = resolve_target_req_id(args, bridge, ws) else {
@@ -1803,7 +1835,11 @@ async fn execute_mcp_tool(
             };
 
             let mut node = if let Some(eid) = existing_id
-                && let Some(ex) = ws.nodes.iter().find(|n| n.id == eid && n.is_request()).cloned()
+                && let Some(ex) = ws
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == eid && n.is_request())
+                    .cloned()
             {
                 ex
             } else {
@@ -1992,7 +2028,10 @@ async fn execute_mcp_tool(
                 .unwrap_or("AI-generated SVG watermark plugin")
                 .to_string();
             let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
-            let text = args.get("text").and_then(|v| v.as_str()).map(str::to_string);
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let subtitle = args
                 .get("subtitle")
                 .and_then(|v| v.as_str())
@@ -2178,10 +2217,7 @@ mod tests {
             JsonRpcOutcome::Response(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
                 assert_eq!(tools.len(), 12);
-                let names: Vec<&str> = tools
-                    .iter()
-                    .filter_map(|t| t["name"].as_str())
-                    .collect();
+                let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
                 assert!(names.contains(&"get_active_context"));
                 assert!(names.contains(&"get_last_response"));
                 assert!(names.contains(&"update_field_notes"));

@@ -1,7 +1,7 @@
 use crate::theme::{AppTheme, FONT_MONO};
 use gpui::{
-    div, prelude::*, px, AnyElement, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString,
-    StrikethroughStyle, StyledText, UnderlineStyle,
+    AnyElement, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString, StrikethroughStyle,
+    StyledText, UnderlineStyle, div, prelude::*, px,
 };
 use std::ops::Range;
 
@@ -437,14 +437,34 @@ fn render_inline_row_with_style(
 /// Structured Markdown block representation for rich selectable rendering (AI Stream View & Docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownBlock {
-    Heading { level: u8, text: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
     Paragraph(String),
     Blockquote(String),
-    Bullet { indent: usize, text: String },
-    Ordered { indent: usize, num: String, text: String },
-    Task { indent: usize, checked: bool, text: String },
-    CodeBlock { lang: String, code: String },
-    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    Bullet {
+        indent: usize,
+        text: String,
+    },
+    Ordered {
+        indent: usize,
+        num: String,
+        text: String,
+    },
+    Task {
+        indent: usize,
+        checked: bool,
+        text: String,
+    },
+    CodeBlock {
+        lang: String,
+        code: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
     Rule,
 }
 
@@ -1217,7 +1237,10 @@ mod tests {
     #[test]
     fn parses_headings_h1_through_h6() {
         assert_eq!(parse_heading("# Title"), Some((1, "Title")));
-        assert_eq!(parse_heading("#### Heading 4 with `code`"), Some((4, "Heading 4 with `code`")));
+        assert_eq!(
+            parse_heading("#### Heading 4 with `code`"),
+            Some((4, "Heading 4 with `code`"))
+        );
         assert_eq!(parse_heading("##### Heading 5"), Some((5, "Heading 5")));
         assert_eq!(parse_heading("###### Heading 6"), Some((6, "Heading 6")));
         assert_eq!(parse_heading("####### Too many"), None);
@@ -1226,15 +1249,30 @@ mod tests {
 
     #[test]
     fn parses_ordered_and_task_lists() {
-        assert_eq!(parse_ordered_list_item("1. First item"), Some(("1", "First item")));
+        assert_eq!(
+            parse_ordered_list_item("1. First item"),
+            Some(("1", "First item"))
+        );
         assert_eq!(parse_ordered_list_item("42. Step"), Some(("42", "Step")));
         assert_eq!(parse_ordered_list_item("1.NoSpace"), None);
         assert_eq!(parse_ordered_list_item("abc. Nope"), None);
 
-        assert_eq!(parse_task_item("- [x] Done task"), Some((true, "Done task")));
-        assert_eq!(parse_task_item("- [X] Also done"), Some((true, "Also done")));
-        assert_eq!(parse_task_item("- [ ] Pending task"), Some((false, "Pending task")));
-        assert_eq!(parse_task_item("* [ ] Star task"), Some((false, "Star task")));
+        assert_eq!(
+            parse_task_item("- [x] Done task"),
+            Some((true, "Done task"))
+        );
+        assert_eq!(
+            parse_task_item("- [X] Also done"),
+            Some((true, "Also done"))
+        );
+        assert_eq!(
+            parse_task_item("- [ ] Pending task"),
+            Some((false, "Pending task"))
+        );
+        assert_eq!(
+            parse_task_item("* [ ] Star task"),
+            Some((false, "Star task"))
+        );
         assert_eq!(parse_task_item("- Regular bullet"), None);
     }
 
@@ -1334,12 +1372,19 @@ mod tests {
         let merged = merge_selection_highlight(&plain, &hl, Some(sel_start..sel_end), sel_bg);
         let mut prev_end = 0usize;
         for (r, _) in &merged {
-            assert!(r.start >= prev_end, "ranges must be sorted and non-overlapping");
+            assert!(
+                r.start >= prev_end,
+                "ranges must be sorted and non-overlapping"
+            );
             assert!(r.start < r.end);
             assert!(plain.is_char_boundary(r.start));
             assert!(plain.is_char_boundary(r.end));
             prev_end = r.end;
         }
-        assert!(merged.iter().any(|(_, st)| st.background_color == Some(sel_bg)));
+        assert!(
+            merged
+                .iter()
+                .any(|(_, st)| st.background_color == Some(sel_bg))
+        );
     }
 }

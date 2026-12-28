@@ -1,6 +1,6 @@
 use gpui::{
-    div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, ElementId, Hsla,
-    SpringAnimation, SpringConfig,
+    Animation, AnimationExt, AnyElement, ElementId, Hsla, SpringAnimation, SpringConfig, div,
+    prelude::*, px, relative,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -83,7 +83,9 @@ pub fn animate_popover(id: impl Into<ElementId>, content: impl IntoElement) -> A
         .child(content)
         .with_spring(
             id,
-            SpringAnimation::new(SPRING_POPOVER).to(1.0_f32).from(0.0_f32),
+            SpringAnimation::new(SPRING_POPOVER)
+                .to(1.0_f32)
+                .from(0.0_f32),
             |el, v| {
                 let opacity = v.clamp(0.0, 1.0);
                 let dy = (1.0 - v) * -6.0;
@@ -103,7 +105,9 @@ pub fn animate_modal_card(id: impl Into<ElementId>, content: impl IntoElement) -
         .child(content)
         .with_spring(
             id,
-            SpringAnimation::new(SPRING_GENTLE).to(1.0_f32).from(0.0_f32),
+            SpringAnimation::new(SPRING_GENTLE)
+                .to(1.0_f32)
+                .from(0.0_f32),
             |el, v| {
                 let opacity = v.clamp(0.0, 1.0);
                 let dy = (1.0 - v) * 12.0;
@@ -123,7 +127,9 @@ pub fn animate_toast(id: impl Into<ElementId>, content: impl IntoElement) -> Any
         .child(content)
         .with_spring(
             id,
-            SpringAnimation::new(SPRING_SNAPPY).to(1.0_f32).from(0.0_f32),
+            SpringAnimation::new(SPRING_SNAPPY)
+                .to(1.0_f32)
+                .from(0.0_f32),
             |el, v| {
                 let opacity = v.clamp(0.0, 1.0);
                 let dy = (1.0 - v) * 6.0;

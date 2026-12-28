@@ -3,26 +3,24 @@
 
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wepost::ai_stream::estimate_llm_cost_usd;
-use wepost::codegen::{generate_code, CodeLang};
+use wepost::codegen::{CodeLang, generate_code};
 use wepost::curl_import::{looks_like_curl, parse_curl_to_node};
-use wepost::diff::{diff_responses, format_unified_diff, JsonChangeKind};
+use wepost::diff::{JsonChangeKind, diff_responses, format_unified_diff};
 use wepost::exporters::{
     export_markdown_docs, export_openapi_3, export_postman_v21, export_wepost_json,
     export_wepost_json_with_redaction,
 };
-use wepost::flow_runner::{export_flow_junit_xml, parse_data_driven_rows, FlowStepResult};
+use wepost::flow_runner::{FlowStepResult, export_flow_junit_xml, parse_data_driven_rows};
 use wepost::http_engine::{build_curl_command, compute_aws_sigv4_headers, generate_pkce_pair};
 use wepost::importers::{import_postman_or_openapi, parse_yaml_to_json};
 use wepost::jsonpath::{eval_jsonpath, eval_jsonpath_pretty_opt};
 use wepost::mcp_client::{call_http_mcp_tool, probe_http_mcp_server};
-use wepost::mcp_server::{mcp_auth_token, run_mcp_http_server, McpBridge};
-use wepost::model::{
-    new_id, AuthConfig, EnvConfig, KVItem, TreeNode, WorkspaceRecord,
-};
-use wepost::model_gen::{generate_model, ModelLang};
+use wepost::mcp_server::{McpBridge, mcp_auth_token, run_mcp_http_server};
+use wepost::model::{AuthConfig, EnvConfig, KVItem, TreeNode, WorkspaceRecord, new_id};
+use wepost::model_gen::{ModelLang, generate_model};
 use wepost::storage::{
     export_workspace_git_dir, import_workspace_git_dir_with_envs, redact_node_for_export,
     redact_text_secrets_for_export,
@@ -38,8 +36,14 @@ fn sample_workspace_with_secrets() -> WorkspaceRecord {
     let col_id = "col_auth".to_string();
     let req_id = "req_user_create".to_string();
     let mut env_vars = HashMap::new();
-    env_vars.insert("base_url".to_string(), "https://api.example.com".to_string());
-    env_vars.insert("api_secret_key".to_string(), "sk_live_9876543210abcdef".to_string());
+    env_vars.insert(
+        "base_url".to_string(),
+        "https://api.example.com".to_string(),
+    );
+    env_vars.insert(
+        "api_secret_key".to_string(),
+        "sk_live_9876543210abcdef".to_string(),
+    );
 
     let mut resp_notes = HashMap::new();
     resp_notes.insert("$.user.id".to_string(), "用户唯一标识".to_string());
@@ -185,8 +189,8 @@ fn exporters_redact_secrets_and_infer_openapi_schemas() {
         "object"
     );
     assert_eq!(
-        post_op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
-            ["trace_id"]["description"],
+        post_op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["trace_id"]
+            ["description"],
         "全局链路追踪 ID"
     );
 
@@ -279,7 +283,9 @@ fn http_pkce_and_aws_sigv4_headers_are_well_formed() {
         .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261227/us-east-1/s3/aws4_request"));
+    assert!(auth.starts_with(
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261227/us-east-1/s3/aws4_request"
+    ));
     assert!(auth.contains("Signature="));
 }
 
@@ -294,7 +300,10 @@ fn jsonpath_rfc9535_filters_and_dos_bounds() {
             ]
         }
     });
-    let matched = eval_jsonpath(&data, "$.store.books[?(@.price >= 30 && @.inStock == true)].title");
+    let matched = eval_jsonpath(
+        &data,
+        "$.store.books[?(@.price >= 30 && @.inStock == true)].title",
+    );
     assert_eq!(matched, vec![json!("Rust"), json!("HTTP")]);
 
     let pretty = eval_jsonpath_pretty_opt(&data, "$.store.books[?(@.title == 'GPUI')].price")
@@ -383,14 +392,18 @@ fn semantic_json_diff_and_unified_formatter() {
     let report = diff_responses(left, right);
     assert!(report.is_json_semantic);
     assert!(!report.json_changes.is_empty());
-    assert!(report
-        .json_changes
-        .iter()
-        .any(|d| d.path == "$.user.name" && d.kind == JsonChangeKind::Changed));
-    assert!(report
-        .json_changes
-        .iter()
-        .any(|d| d.path == "$.user.active" && d.kind == JsonChangeKind::Added));
+    assert!(
+        report
+            .json_changes
+            .iter()
+            .any(|d| d.path == "$.user.name" && d.kind == JsonChangeKind::Changed)
+    );
+    assert!(
+        report
+            .json_changes
+            .iter()
+            .any(|d| d.path == "$.user.active" && d.kind == JsonChangeKind::Added)
+    );
 
     let unified = format_unified_diff(&report);
     assert!(unified.contains("-\"name\": \"Alice\"") || unified.contains("Alice"));
@@ -420,7 +433,10 @@ fn toolbox_crypto_jwt_hs256_and_iso8601() {
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     );
     assert_eq!(hmac_sha256_hex("key", "hello").len(), 64);
-    assert_eq!(hex_decode_str(&hex_encode_str("WePost🚀")).unwrap(), "WePost🚀");
+    assert_eq!(
+        hex_decode_str(&hex_encode_str("WePost🚀")).unwrap(),
+        "WePost🚀"
+    );
     assert_eq!(generate_uuid_v4().len(), 36);
     assert_eq!(unix_timestamp_to_iso8601(0), "1970-01-01T00:00:00Z");
 
@@ -557,7 +573,12 @@ fn mcp_server_bearer_auth_host_check_and_mcp_client_live_roundtrip() {
             .send()
             .await
             .expect("CORS check completes");
-        assert!(cors_resp.headers().get("access-control-allow-origin").is_none());
+        assert!(
+            cors_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
 
         // 4. Authenticated MCP Client probe discovers tools + resources + prompts
         let probe = probe_http_mcp_server(&endpoint, Some(&token))
@@ -568,14 +589,10 @@ fn mcp_server_bearer_auth_host_check_and_mcp_client_live_roundtrip() {
         assert!(!probe.prompts.is_empty());
 
         // 5. Authenticated MCP Client tool call succeeds
-        let call_res = call_http_mcp_tool(
-            &endpoint,
-            Some(&token),
-            "get_workspace_overview",
-            json!({}),
-        )
-        .await
-        .expect("get_workspace_overview MCP tool call must succeed");
+        let call_res =
+            call_http_mcp_tool(&endpoint, Some(&token), "get_workspace_overview", json!({}))
+                .await
+                .expect("get_workspace_overview MCP tool call must succeed");
         assert!(call_res.ok);
 
         running.store(false, Ordering::Relaxed);
@@ -616,14 +633,34 @@ fn aws_sigv4_auth_vault_redaction_and_live_http_signing() {
     let mut enc = encrypt_app_data_for_disk(&app_data);
     let enc_node = enc.workspaces[0].nodes.last().unwrap();
     assert!(is_encrypted_value(
-        enc_node.auth.as_ref().unwrap().aws_secret_key.as_deref().unwrap()
+        enc_node
+            .auth
+            .as_ref()
+            .unwrap()
+            .aws_secret_key
+            .as_deref()
+            .unwrap()
     ));
     assert!(is_encrypted_value(
-        enc_node.auth.as_ref().unwrap().aws_session_token.as_deref().unwrap()
+        enc_node
+            .auth
+            .as_ref()
+            .unwrap()
+            .aws_session_token
+            .as_deref()
+            .unwrap()
     ));
     decrypt_app_data_in_place(&mut enc);
     assert_eq!(
-        enc.workspaces[0].nodes.last().unwrap().auth.as_ref().unwrap().aws_secret_key.as_deref(),
+        enc.workspaces[0]
+            .nodes
+            .last()
+            .unwrap()
+            .auth
+            .as_ref()
+            .unwrap()
+            .aws_secret_key
+            .as_deref(),
         Some("aws_super_secret_key_value")
     );
 
@@ -702,4 +739,3 @@ fn pure_rust_grpc_proto_codec_roundtrip() {
     let decoded = decode_wire_to_json(&frames[0], Some(&method.output_type), &schema).unwrap();
     assert_eq!(decoded, payload);
 }
-

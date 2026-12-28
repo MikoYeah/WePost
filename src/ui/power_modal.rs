@@ -1,108 +1,110 @@
 //! Extracted UI module `power_modal.rs` from `src/main.rs`.
 
 #[allow(unused_imports)]
+use crate::WePostApp;
+#[allow(unused_imports)]
 use crate::highlight::{
-    clear_last_caret_bounds, compute_json_fold_ranges, compute_xml_comment_starts,
+    LineHitBox, clear_last_caret_bounds, compute_json_fold_ranges, compute_xml_comment_starts,
     detect_body_lang, estimate_code_line_px, extract_json_fields, extract_json_key,
     last_caret_bounds, render_highlighted_line, render_highlighted_line_with_cursor,
     render_highlighted_line_with_hit, render_highlighted_line_with_wrap, set_last_caret_bounds,
-    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized, LineHitBox,
+    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized,
 };
 #[allow(unused_imports)]
 use crate::icons::icon_svg;
 #[allow(unused_imports)]
 use crate::markdown::{
-    build_inline_styled_parts, build_styled_text, clamp_char_boundary, parse_markdown_blocks,
-    render_markdown, render_markdown_source_line, word_byte_bounds_at, MarkdownBlock,
+    MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
+    parse_markdown_blocks, render_markdown, render_markdown_source_line, word_byte_bounds_at,
 };
 #[allow(unused_imports)]
 use crate::motion::{
-    animate_modal_card, animate_popover, animate_reveal, animate_toast, render_loading_dots,
-    render_loading_sweep_bar, render_pulse_dot, render_spring_switch, set_reduce_motion,
-    SPRING_GENTLE,
+    SPRING_GENTLE, animate_modal_card, animate_popover, animate_reveal, animate_toast,
+    render_loading_dots, render_loading_sweep_bar, render_pulse_dot, render_spring_switch,
+    set_reduce_motion,
 };
 #[allow(unused_imports)]
 use crate::theme::{
-    menu_danger_hover, menu_item_hover, method_color, method_short_label, method_tint_bg,
-    shadow_accent, shadow_canvas, shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm,
-    theme_for, AppTheme, ENTER_KEY, FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS,
+    AppTheme, ENTER_KEY, FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS, menu_danger_hover,
+    menu_item_hover, method_color, method_short_label, method_tint_bg, shadow_accent,
+    shadow_canvas, shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm, theme_for,
 };
 #[allow(unused_imports)]
-use crate::ui::overlays::{tab_tip_fn, tip_fn, DragPreview, DragTabId, DragTreeNode};
+use crate::ui::overlays::{DragPreview, DragTabId, DragTreeNode, tab_tip_fn, tip_fn};
 #[allow(unused_imports)]
 use crate::ui::state::{
-    ActiveField, AiRespViewMode, DocsMode, PopupMenu, PowerTab, ReqTab, RespTab, SettingsTab,
-    SidebarTab, SplitFocus, TabFocusGroup, ALL_METHODS, AUTH_TYPES, BODY_MODES,
+    ALL_METHODS, AUTH_TYPES, ActiveField, AiRespViewMode, BODY_MODES, DocsMode, PopupMenu,
+    PowerTab, ReqTab, RespTab, SettingsTab, SidebarTab, SplitFocus, TabFocusGroup,
 };
 #[allow(unused_imports)]
-use crate::WePostApp;
-#[allow(unused_imports)]
 use gpui::{
-    canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds,
-    ClipboardItem, Context, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight,
-    KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels,
-    Render, ScrollHandle, SharedString, SpringAnimation, TitlebarOptions, TouchPhase,
-    UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
+    AnimationExt, App, Bounds, ClipboardItem, Context, EntityInputHandler, ExternalPaths,
+    FocusHandle, FontWeight, KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, Pixels, Render, ScrollHandle, SharedString, SpringAnimation,
+    TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, div, point, prelude::*, px, size, uniform_list,
 };
 #[allow(unused_imports)]
 use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[allow(unused_imports)]
 use std::sync::Arc;
+#[allow(unused_imports)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[allow(unused_imports)]
 use wepost::ai_stream::format_ms_compact;
 #[allow(unused_imports)]
-use wepost::codegen::{generate_code, CodeLang};
+use wepost::codegen::{CodeLang, generate_code};
 #[allow(unused_imports)]
-use wepost::curl_import::{looks_like_curl, parse_curl_to_node, rebuild_url_with_params, split_url_query};
+use wepost::curl_import::{
+    looks_like_curl, parse_curl_to_node, rebuild_url_with_params, split_url_query,
+};
 #[allow(unused_imports)]
 use wepost::exporters::{
     build_scoped_workspace, export_markdown_docs, export_openapi_3, export_postman_v21,
     export_wepost_json,
 };
 #[allow(unused_imports)]
-use wepost::flow_runner::{execute_flow, FlowStep, FlowStepResult};
+use wepost::flow_runner::{FlowStep, FlowStepResult, execute_flow};
 #[allow(unused_imports)]
 use wepost::http_engine::{
-    build_curl_command, check_latest_release, download_release_asset,
+    BenchReport, ReleaseInfo, build_curl_command, check_latest_release, download_release_asset,
     execute_request_with_options, extract_set_cookies, format_bytes, format_graphql_pretty,
     format_json_pretty, format_xml_pretty, install_and_relaunch_update, run_load_benchmark,
-    test_proxy_connection, BenchReport, ReleaseInfo,
+    test_proxy_connection,
 };
 #[allow(unused_imports)]
 use wepost::i18n::{
-    locale_display_name, normalize_lang_code, theme_preset_label, tr, translate_toast,
-    SUPPORTED_LOCALES,
+    SUPPORTED_LOCALES, locale_display_name, normalize_lang_code, theme_preset_label, tr,
+    translate_toast,
 };
 #[allow(unused_imports)]
 use wepost::importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 #[allow(unused_imports)]
-use wepost::json_tree::{flatten_json_tree, JsonNodeKind};
+use wepost::json_tree::{JsonNodeKind, flatten_json_tree};
 #[allow(unused_imports)]
 use wepost::jsonpath::eval_jsonpath_pretty;
 #[allow(unused_imports)]
 use wepost::mcp_server::{
-    mcp_auth_token, run_mcp_http_server, sanitize_custom_watermark_svg, CachedResponseSnapshot,
-    McpBridge, McpUiMutation,
+    CachedResponseSnapshot, McpBridge, McpUiMutation, mcp_auth_token, run_mcp_http_server,
+    sanitize_custom_watermark_svg,
 };
 #[allow(unused_imports)]
-use wepost::mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
+use wepost::mock_server::{MockHitLog, MockRoute, build_mock_routes, run_mock_http_server};
 #[allow(unused_imports)]
 use wepost::model::{
-    new_id, AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
-    ProxyProfile, ResponseState, TreeNode, UiStateSnapshot, WatermarkPluginPreset,
-    WorkspaceRecord,
+    AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
+    ProxyProfile, ResponseState, TreeNode, UiStateSnapshot, WatermarkPluginPreset, WorkspaceRecord,
+    new_id,
 };
 #[allow(unused_imports)]
-use wepost::model_gen::{generate_model, ModelLang};
+use wepost::model_gen::{ModelLang, generate_model};
 #[allow(unused_imports)]
 use wepost::plugins::{
-    execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
-    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field, InstalledPlugin,
+    InstalledPlugin, execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
+    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field,
 };
 #[allow(unused_imports)]
-use wepost::script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
+use wepost::script_engine::{ScriptExecutionResult, apply_added_headers, run_script};
 #[allow(unused_imports)]
 use wepost::storage::{
     export_workspace_git_dir, flush_storage, import_from_legacy_webview, import_workspace_git_dir,
@@ -122,7 +124,11 @@ use wepost::{
 };
 
 impl WePostApp {
-    pub(crate) fn render_power_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_power_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tab = self.power_tab;
         let wsdl_focused = self.active_field == ActiveField::WsdlUrl;
 
@@ -632,7 +638,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_flow_tab(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_flow_tab(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let all_nodes = self
             .active_workspace()
             .map(|w| w.nodes.as_slice())
@@ -1201,7 +1211,11 @@ impl WePostApp {
             )
     }
 
-    pub(crate) fn render_mock_tab(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_mock_tab(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_running = self.mock_running.is_some();
         let port = self.mock_port;
         let routes: Vec<MockRoute> = self
@@ -1209,11 +1223,7 @@ impl WePostApp {
             .map(|w| build_mock_routes(&w.nodes))
             .unwrap_or_default();
         let with_example_count = routes.iter().filter(|r| r.body.is_some()).count();
-        let logs: Vec<MockHitLog> = self
-            .mock_logs
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let logs: Vec<MockHitLog> = self.mock_logs.lock().map(|g| g.clone()).unwrap_or_default();
 
         div()
             .p(px(16.0))
@@ -1512,5 +1522,4 @@ impl WePostApp {
                     ),
             )
     }
-
 }

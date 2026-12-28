@@ -157,7 +157,9 @@ pub fn decode_jwt(raw: &str) -> Result<(String, String), String> {
     };
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 && parts.len() != 2 {
-        return Err("不是有效的 JWT（应为 3 段 Header.Payload.Signature Base64Url 格式）".to_string());
+        return Err(
+            "不是有效的 JWT（应为 3 段 Header.Payload.Signature Base64Url 格式）".to_string(),
+        );
     }
     let h_bytes = base64_decode(parts[0])?;
     let p_bytes = base64_decode(parts[1])?;

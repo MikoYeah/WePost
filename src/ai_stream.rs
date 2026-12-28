@@ -128,9 +128,7 @@ impl AiStreamAccumulator {
         } else if let Some(d) = line.strip_prefix("data:") {
             self.cur_data
                 .push(d.strip_prefix(' ').unwrap_or(d).to_string());
-        } else if !line.starts_with(':')
-            && !line.starts_with("id:")
-            && !line.starts_with("retry:")
+        } else if !line.starts_with(':') && !line.starts_with("id:") && !line.starts_with("retry:")
         {
             // NDJSON / JSONL streaming line (e.g. Ollama `/api/chat` or `/api/generate`)
             let trimmed = line.trim();
@@ -279,7 +277,11 @@ impl AiStreamAccumulator {
             return;
         }
         let Ok(val) = serde_json::from_str::<Value>(payload) else {
-            self.record_event(elapsed_ms, event_name.unwrap_or("event"), payload.to_string());
+            self.record_event(
+                elapsed_ms,
+                event_name.unwrap_or("event"),
+                payload.to_string(),
+            );
             return;
         };
 
@@ -354,9 +356,7 @@ impl AiStreamAccumulator {
                     self.record_event(elapsed_ms, "event", "message_start".to_string());
                 }
                 "content_block_start" => {
-                    if val
-                        .pointer("/content_block/type")
-                        .and_then(|v| v.as_str())
+                    if val.pointer("/content_block/type").and_then(|v| v.as_str())
                         == Some("tool_use")
                     {
                         let name = val
@@ -463,10 +463,7 @@ impl AiStreamAccumulator {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("function")
                                 .to_string();
-                            let args = fc
-                                .get("args")
-                                .map(|v| v.to_string())
-                                .unwrap_or_default();
+                            let args = fc.get("args").map(|v| v.to_string()).unwrap_or_default();
                             self.tool_slots.push((fname.clone(), args.clone()));
                             self.mark_first_token(elapsed_ms, true);
                             self.record_event(elapsed_ms, "tool", format!("{fname}({args})"));
@@ -533,11 +530,13 @@ impl AiStreamAccumulator {
                     // Streamed tool_calls
                     if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            let idx =
+                                tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                             while self.tool_slots.len() <= idx {
                                 self.tool_slots.push((String::new(), String::new()));
                             }
-                            if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str())
+                            if let Some(name) =
+                                tc.pointer("/function/name").and_then(|v| v.as_str())
                             {
                                 self.tool_slots[idx].0.push_str(name);
                             }
@@ -612,7 +611,11 @@ impl AiStreamAccumulator {
         }
 
         // Generic SSE JSON event fallback
-        self.record_event(elapsed_ms, event_name.unwrap_or("event"), payload.to_string());
+        self.record_event(
+            elapsed_ms,
+            event_name.unwrap_or("event"),
+            payload.to_string(),
+        );
     }
 
     fn extract_usage(&mut self, u: &Value) {
@@ -717,7 +720,8 @@ pub fn estimate_llm_cost_usd(
     let cached = (cached_tokens.unwrap_or(0) as f64).min(p);
     let uncached = (p - cached).max(0.0);
     let c = completion_tokens.unwrap_or(0) as f64;
-    let usd = (uncached * in_per_m + cached * in_per_m * cache_discount + c * out_per_m) / 1_000_000.0;
+    let usd =
+        (uncached * in_per_m + cached * in_per_m * cache_discount + c * out_per_m) / 1_000_000.0;
     Some(usd)
 }
 
@@ -780,9 +784,7 @@ pub async fn run_eval_matrix(
                         .unwrap_or_else(|| resp.formatted_body.clone());
                     EvalMatrixRow {
                         label: t.label,
-                        model: ai
-                            .and_then(|m| m.model.clone())
-                            .unwrap_or(t.model_name),
+                        model: ai.and_then(|m| m.model.clone()).unwrap_or(t.model_name),
                         status: resp.status,
                         duration_ms: resp.duration_ms,
                         ttft_ms: ai.and_then(|m| m.ttft_ms),
@@ -868,7 +870,10 @@ pub fn parse_non_streaming_ai_json(
     {
         acc.recognized_ai = true;
         acc.metrics.provider = "OpenAI".to_string();
-        acc.metrics.model = val.get("model").and_then(|v| v.as_str()).map(str::to_string);
+        acc.metrics.model = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         acc.metrics.finish_reason = c0
             .get("finish_reason")
             .and_then(|v| v.as_str())
@@ -922,7 +927,10 @@ pub fn parse_non_streaming_ai_json(
     {
         acc.recognized_ai = true;
         acc.metrics.provider = "Anthropic".to_string();
-        acc.metrics.model = val.get("model").and_then(|v| v.as_str()).map(str::to_string);
+        acc.metrics.model = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         acc.metrics.finish_reason = val
             .get("stop_reason")
             .and_then(|v| v.as_str())

@@ -279,7 +279,9 @@ pub async fn run_mock_http_server(
             // Never block the accept loop on slow clients returning 503
             tokio::spawn(async move {
                 let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":\"Mock server concurrency limit\"}";
-                let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(resp.as_bytes())).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), stream.write_all(resp.as_bytes()))
+                        .await;
             });
             continue;
         };
@@ -357,13 +359,16 @@ pub async fn run_mock_http_server(
             // Drain bounded request body cleanly (both Content-Length and chunked) to avoid TCP RST
             if is_chunked {
                 let mut buf = raw[he..].to_vec();
-                while !buf.windows(5).any(|w| w == b"0\r\n\r\n") && buf.len() < MAX_MOCK_BODY_DRAIN_BYTES {
+                while !buf.windows(5).any(|w| w == b"0\r\n\r\n")
+                    && buf.len() < MAX_MOCK_BODY_DRAIN_BYTES
+                {
                     let remaining =
                         read_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
-                    let Ok(Ok(n)) = tokio::time::timeout(remaining, stream.read(&mut tmp)).await else {
+                    let Ok(Ok(n)) = tokio::time::timeout(remaining, stream.read(&mut tmp)).await
+                    else {
                         break;
                     };
                     if n == 0 {

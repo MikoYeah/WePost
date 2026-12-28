@@ -109,17 +109,15 @@ fn decode_key_hex(raw: &str) -> Option<[u8; 32]> {
 
 /// RFC 5869 HKDF-SHA256 Extract + Expand (single 32-byte block) for strict key separation.
 pub fn hkdf_sha256_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut extract = <HmacSha256 as Mac>::new_from_slice(if salt.is_empty() {
-        &[0u8; 32]
-    } else {
-        salt
-    })
-    .expect("HMAC accepts any key size");
+    let mut extract =
+        <HmacSha256 as Mac>::new_from_slice(if salt.is_empty() { &[0u8; 32] } else { salt })
+            .expect("HMAC accepts any key size");
     extract.update(ikm);
     let mut prk = Zeroizing::new([0u8; 32]);
     prk.copy_from_slice(&extract.finalize().into_bytes());
 
-    let mut expand = <HmacSha256 as Mac>::new_from_slice(prk.as_slice()).expect("HMAC accepts any key size");
+    let mut expand =
+        <HmacSha256 as Mac>::new_from_slice(prk.as_slice()).expect("HMAC accepts any key size");
     expand.update(info);
     expand.update(&[1u8]);
     let okm = expand.finalize().into_bytes();
@@ -171,7 +169,9 @@ fn load_or_create_key_checked(path: &Path) -> Result<[u8; 32], VaultError> {
         let trimmed = env_key.trim();
         if !trimmed.is_empty() {
             return decode_key_hex(trimmed).ok_or_else(|| {
-                VaultError::KeyCorrupt("环境变量 WEPOST_VAULT_KEY 不是合法的 64 位十六进制密钥".into())
+                VaultError::KeyCorrupt(
+                    "环境变量 WEPOST_VAULT_KEY 不是合法的 64 位十六进制密钥".into(),
+                )
             });
         }
     }
@@ -277,7 +277,10 @@ fn verify_auth_tag_v1(key: &[u8; 32], nonce: &[u8; 16], ct: &[u8], tag: &[u8]) -
     mac.verify_truncated_left(tag).is_ok()
 }
 
-fn derive_v2_subkeys(master: &[u8; 32], nonce: &[u8; 16]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+fn derive_v2_subkeys(
+    master: &[u8; 32],
+    nonce: &[u8; 16],
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let enc_key = hkdf_sha256_32(master, nonce, b"wepost-v2-enc");
     let mac_key = hkdf_sha256_32(master, nonce, b"wepost-v2-mac");
     (enc_key, mac_key)
@@ -308,7 +311,13 @@ fn auth_tag_v2(mac_key: &[u8; 32], nonce: &[u8; 16], aad: &[u8], ct: &[u8]) -> [
     tag
 }
 
-fn verify_auth_tag_v2(mac_key: &[u8; 32], nonce: &[u8; 16], aad: &[u8], ct: &[u8], tag: &[u8]) -> bool {
+fn verify_auth_tag_v2(
+    mac_key: &[u8; 32],
+    nonce: &[u8; 16],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8],
+) -> bool {
     if tag.len() != 16 {
         return false;
     }
@@ -398,9 +407,11 @@ fn decrypt_with_raw_key(key: &[u8; 32], value: &str, aad: &[u8]) -> Result<Strin
     if parts.next().is_some() {
         return Err(VaultError::MalformedCiphertext);
     }
-    let (Ok(nonce_vec), Ok(ct), Ok(tag_vec)) =
-        (hex::decode(nonce_hex), hex::decode(ct_hex), hex::decode(tag_hex))
-    else {
+    let (Ok(nonce_vec), Ok(ct), Ok(tag_vec)) = (
+        hex::decode(nonce_hex),
+        hex::decode(ct_hex),
+        hex::decode(tag_hex),
+    ) else {
         return Err(VaultError::MalformedCiphertext);
     };
     if nonce_vec.len() != 16 || tag_vec.len() != 16 {

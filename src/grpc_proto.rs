@@ -493,7 +493,8 @@ fn parse_proto_field_def(
 
 fn qualify_type(raw: &str, package: &str) -> String {
     let clean = raw.trim().trim_start_matches('.');
-    if clean.is_empty() || raw.trim().starts_with('.') || clean.contains('.') || package.is_empty() {
+    if clean.is_empty() || raw.trim().starts_with('.') || clean.contains('.') || package.is_empty()
+    {
         clean.to_string()
     } else {
         format!("{package}.{clean}")
@@ -859,7 +860,11 @@ pub fn parse_file_descriptor_proto(bytes: &[u8], schema: &mut ProtoSchema) -> Re
     Ok(())
 }
 
-fn parse_enum_descriptor(bytes: &[u8], prefix: &str, schema: &mut ProtoSchema) -> Result<(), String> {
+fn parse_enum_descriptor(
+    bytes: &[u8],
+    prefix: &str,
+    schema: &mut ProtoSchema,
+) -> Result<(), String> {
     let mut pos = 0usize;
     let mut name = String::new();
     let mut ed = ProtoEnumDef::default();
@@ -879,9 +884,8 @@ fn parse_enum_descriptor(bytes: &[u8], prefix: &str, schema: &mut ProtoSchema) -
                     let vt = decode_varint(vb, &mut vp)?;
                     match (vt >> 3, vt & 0x7) {
                         (1, 2) => {
-                            vname =
-                                String::from_utf8_lossy(read_length_delimited(vb, &mut vp)?)
-                                    .to_string();
+                            vname = String::from_utf8_lossy(read_length_delimited(vb, &mut vp)?)
+                                .to_string();
                         }
                         (2, 0) => vnum = decode_varint(vb, &mut vp)? as i32,
                         _ => skip_wire_field(vb, &mut vp, vt & 0x7)?,
@@ -1058,8 +1062,8 @@ fn parse_service_descriptor(
             let mt = decode_varint(&mb, &mut mp)?;
             match (mt >> 3, mt & 0x7) {
                 (1, 2) => {
-                    mname = String::from_utf8_lossy(read_length_delimited(&mb, &mut mp)?)
-                        .to_string();
+                    mname =
+                        String::from_utf8_lossy(read_length_delimited(&mb, &mut mp)?).to_string();
                 }
                 (2, 2) => {
                     input_type = String::from_utf8_lossy(read_length_delimited(&mb, &mut mp)?)
@@ -1151,9 +1155,10 @@ fn encode_message_value(
                     | ProtoType::Sfixed64 => {
                         Value::Number(k_str.parse::<i64>().unwrap_or(0).into())
                     }
-                    ProtoType::Uint32 | ProtoType::Uint64 | ProtoType::Fixed32 | ProtoType::Fixed64 => {
-                        Value::Number(k_str.parse::<u64>().unwrap_or(0).into())
-                    }
+                    ProtoType::Uint32
+                    | ProtoType::Uint64
+                    | ProtoType::Fixed32
+                    | ProtoType::Fixed64 => Value::Number(k_str.parse::<u64>().unwrap_or(0).into()),
                     _ => Value::String(k_str.clone()),
                 };
                 encode_single_field(1, kt, &k_val, schema, depth + 1, &mut entry)?;
@@ -1378,8 +1383,14 @@ fn decode_typed_message(
             continue;
         }
 
-        let item =
-            decode_single_value(bytes, &mut pos, wire_type, &field.field_type, schema, depth + 1)?;
+        let item = decode_single_value(
+            bytes,
+            &mut pos,
+            wire_type,
+            &field.field_type,
+            schema,
+            depth + 1,
+        )?;
         insert_or_append(&mut obj, field.name.clone(), item, field.repeated);
     }
 
@@ -1592,8 +1603,8 @@ pub fn decode_grpc_frames(buf: &[u8], max_bytes: usize) -> Result<Vec<Vec<u8>>, 
             return Err("gRPC 响应帧头不完整（不足 5 字节）".to_string());
         }
         let compressed = buf[pos];
-        let len = u32::from_be_bytes([buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4]])
-            as usize;
+        let len =
+            u32::from_be_bytes([buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4]]) as usize;
         pos += 5;
         if len > max_bytes || len > buf.len().saturating_sub(pos) {
             return Err(format!("gRPC 响应帧长度非法或超出上限: {len} 字节"));

@@ -1,108 +1,110 @@
 //! Extracted UI module `settings_modal.rs` from `src/main.rs`.
 
 #[allow(unused_imports)]
+use crate::WePostApp;
+#[allow(unused_imports)]
 use crate::highlight::{
-    clear_last_caret_bounds, compute_json_fold_ranges, compute_xml_comment_starts,
+    LineHitBox, clear_last_caret_bounds, compute_json_fold_ranges, compute_xml_comment_starts,
     detect_body_lang, estimate_code_line_px, extract_json_fields, extract_json_key,
     last_caret_bounds, render_highlighted_line, render_highlighted_line_with_cursor,
     render_highlighted_line_with_hit, render_highlighted_line_with_wrap, set_last_caret_bounds,
-    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized, LineHitBox,
+    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized,
 };
 #[allow(unused_imports)]
 use crate::icons::icon_svg;
 #[allow(unused_imports)]
 use crate::markdown::{
-    build_inline_styled_parts, build_styled_text, clamp_char_boundary, parse_markdown_blocks,
-    render_markdown, render_markdown_source_line, word_byte_bounds_at, MarkdownBlock,
+    MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
+    parse_markdown_blocks, render_markdown, render_markdown_source_line, word_byte_bounds_at,
 };
 #[allow(unused_imports)]
 use crate::motion::{
-    animate_modal_card, animate_popover, animate_reveal, animate_toast, render_loading_dots,
-    render_loading_sweep_bar, render_pulse_dot, render_spring_switch, set_reduce_motion,
-    SPRING_GENTLE,
+    SPRING_GENTLE, animate_modal_card, animate_popover, animate_reveal, animate_toast,
+    render_loading_dots, render_loading_sweep_bar, render_pulse_dot, render_spring_switch,
+    set_reduce_motion,
 };
 #[allow(unused_imports)]
 use crate::theme::{
-    menu_danger_hover, menu_item_hover, method_color, method_short_label, method_tint_bg,
-    shadow_accent, shadow_canvas, shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm,
-    theme_for, AppTheme, ENTER_KEY, FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS,
+    AppTheme, ENTER_KEY, FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS, menu_danger_hover,
+    menu_item_hover, method_color, method_short_label, method_tint_bg, shadow_accent,
+    shadow_canvas, shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm, theme_for,
 };
 #[allow(unused_imports)]
-use crate::ui::overlays::{tab_tip_fn, tip_fn, DragPreview, DragTabId, DragTreeNode};
+use crate::ui::overlays::{DragPreview, DragTabId, DragTreeNode, tab_tip_fn, tip_fn};
 #[allow(unused_imports)]
 use crate::ui::state::{
-    ActiveField, AiRespViewMode, DocsMode, PopupMenu, PowerTab, ReqTab, RespTab, SettingsTab,
-    SidebarTab, SplitFocus, TabFocusGroup, ALL_METHODS, AUTH_TYPES, BODY_MODES,
+    ALL_METHODS, AUTH_TYPES, ActiveField, AiRespViewMode, BODY_MODES, DocsMode, PopupMenu,
+    PowerTab, ReqTab, RespTab, SettingsTab, SidebarTab, SplitFocus, TabFocusGroup,
 };
 #[allow(unused_imports)]
-use crate::WePostApp;
-#[allow(unused_imports)]
 use gpui::{
-    canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds,
-    ClipboardItem, Context, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight,
-    KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels,
-    Render, ScrollHandle, SharedString, SpringAnimation, TitlebarOptions, TouchPhase,
-    UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
+    AnimationExt, App, Bounds, ClipboardItem, Context, EntityInputHandler, ExternalPaths,
+    FocusHandle, FontWeight, KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, Pixels, Render, ScrollHandle, SharedString, SpringAnimation,
+    TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, div, point, prelude::*, px, size, uniform_list,
 };
 #[allow(unused_imports)]
 use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[allow(unused_imports)]
 use std::sync::Arc;
+#[allow(unused_imports)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[allow(unused_imports)]
 use wepost::ai_stream::format_ms_compact;
 #[allow(unused_imports)]
-use wepost::codegen::{generate_code, CodeLang};
+use wepost::codegen::{CodeLang, generate_code};
 #[allow(unused_imports)]
-use wepost::curl_import::{looks_like_curl, parse_curl_to_node, rebuild_url_with_params, split_url_query};
+use wepost::curl_import::{
+    looks_like_curl, parse_curl_to_node, rebuild_url_with_params, split_url_query,
+};
 #[allow(unused_imports)]
 use wepost::exporters::{
     build_scoped_workspace, export_markdown_docs, export_openapi_3, export_postman_v21,
     export_wepost_json,
 };
 #[allow(unused_imports)]
-use wepost::flow_runner::{execute_flow, FlowStep, FlowStepResult};
+use wepost::flow_runner::{FlowStep, FlowStepResult, execute_flow};
 #[allow(unused_imports)]
 use wepost::http_engine::{
-    build_curl_command, check_latest_release, download_release_asset,
+    BenchReport, ReleaseInfo, build_curl_command, check_latest_release, download_release_asset,
     execute_request_with_options, extract_set_cookies, format_bytes, format_graphql_pretty,
     format_json_pretty, format_xml_pretty, install_and_relaunch_update, run_load_benchmark,
-    test_proxy_connection, BenchReport, ReleaseInfo,
+    test_proxy_connection,
 };
 #[allow(unused_imports)]
 use wepost::i18n::{
-    locale_display_name, normalize_lang_code, theme_preset_label, tr, translate_toast,
-    SUPPORTED_LOCALES,
+    SUPPORTED_LOCALES, locale_display_name, normalize_lang_code, theme_preset_label, tr,
+    translate_toast,
 };
 #[allow(unused_imports)]
 use wepost::importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 #[allow(unused_imports)]
-use wepost::json_tree::{flatten_json_tree, JsonNodeKind};
+use wepost::json_tree::{JsonNodeKind, flatten_json_tree};
 #[allow(unused_imports)]
 use wepost::jsonpath::eval_jsonpath_pretty;
 #[allow(unused_imports)]
 use wepost::mcp_server::{
-    mcp_auth_token, run_mcp_http_server, sanitize_custom_watermark_svg, CachedResponseSnapshot,
-    McpBridge, McpUiMutation,
+    CachedResponseSnapshot, McpBridge, McpUiMutation, mcp_auth_token, run_mcp_http_server,
+    sanitize_custom_watermark_svg,
 };
 #[allow(unused_imports)]
-use wepost::mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
+use wepost::mock_server::{MockHitLog, MockRoute, build_mock_routes, run_mock_http_server};
 #[allow(unused_imports)]
 use wepost::model::{
-    new_id, AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
-    ProxyProfile, ResponseState, TreeNode, UiStateSnapshot, WatermarkPluginPreset,
-    WorkspaceRecord,
+    AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
+    ProxyProfile, ResponseState, TreeNode, UiStateSnapshot, WatermarkPluginPreset, WorkspaceRecord,
+    new_id,
 };
 #[allow(unused_imports)]
-use wepost::model_gen::{generate_model, ModelLang};
+use wepost::model_gen::{ModelLang, generate_model};
 #[allow(unused_imports)]
 use wepost::plugins::{
-    execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
-    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field, InstalledPlugin,
+    InstalledPlugin, execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
+    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field,
 };
 #[allow(unused_imports)]
-use wepost::script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
+use wepost::script_engine::{ScriptExecutionResult, apply_added_headers, run_script};
 #[allow(unused_imports)]
 use wepost::storage::{
     export_workspace_git_dir, flush_storage, import_from_legacy_webview, import_workspace_git_dir,
@@ -122,7 +124,8 @@ use wepost::{
 };
 
 impl WePostApp {
-    pub(crate) fn builtin_watermark_plugins() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    pub(crate) fn builtin_watermark_plugins()
+    -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
         vec![
             (
                 "builtin-minimal-corner",
@@ -245,8 +248,22 @@ impl WePostApp {
             let single_main = escape_xml(&main_lines.join(" · "));
             let rendered = safe_tpl
                 .replace("{{lines_svg}}", &lines_svg)
-                .replace("{{text}}", if single_main.is_empty() { "WePost" } else { &single_main })
-                .replace("{{subtitle}}", if sub_esc.is_empty() { env_name } else { &sub_esc })
+                .replace(
+                    "{{text}}",
+                    if single_main.is_empty() {
+                        "WePost"
+                    } else {
+                        &single_main
+                    },
+                )
+                .replace(
+                    "{{subtitle}}",
+                    if sub_esc.is_empty() {
+                        env_name
+                    } else {
+                        &sub_esc
+                    },
+                )
                 .replace("{{env}}", &escape_xml(env_name))
                 .replace("{{date}}", &today_str)
                 .replace("{{time}}", &time_str)
@@ -270,7 +287,10 @@ impl WePostApp {
             let tile_h = parse_attr_f32("height", 195.0);
             let key = SharedString::from(format!(
                 "wm-custom://{angle}/{tile_w:.0}x{tile_h:.0}/{}",
-                rendered.len() ^ (rendered.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)))
+                rendered.len()
+                    ^ (rendered
+                        .bytes()
+                        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)))
             ));
             return (key, rendered.into_bytes(), tile_w, tile_h);
         }
@@ -355,57 +375,58 @@ impl WePostApp {
             ),
         };
 
-        let (sub_family, sub_weight, sub_style_attr, sub_spacing, uppercase_sub, sub_opacity) = match sub_font {
-            "editorial_italic" => (
-                "Georgia, Baskerville, Didot, Songti SC, STZhongsong, Times New Roman, serif",
-                "600",
-                "italic",
-                "1.8",
-                false,
-                "0.88",
-            ),
-            "didone" => (
-                "Didot, Bodoni 72, Georgia, Cambria, Times New Roman, serif",
-                "600",
-                "normal",
-                "3.2",
-                false,
-                "0.88",
-            ),
-            "editorial" => (
-                "Snell Roundhand, Segoe Script, Lucida Handwriting, Brush Script MT, Georgia, serif",
-                "600",
-                "italic",
-                "1.2",
-                false,
-                "0.92",
-            ),
-            "geometric" => (
-                "Futura, Century Gothic, Segoe UI, Avenir Next, Helvetica Neue, sans-serif",
-                "600",
-                "normal",
-                "4.0",
-                true,
-                "0.86",
-            ),
-            "tech_mono" => (
-                "SF Mono, Cascadia Mono, Consolas, Menlo, monospace",
-                "600",
-                "normal",
-                "2.8",
-                true,
-                "0.86",
-            ),
-            _ => (
-                // "tracked_sans" — refined wide-tracked uppercase sans right beneath the divider hairline
-                "SF Pro Text, Segoe UI, Microsoft YaHei UI, Helvetica Neue, PingFang SC, sans-serif",
-                "600",
-                "normal",
-                "3.8",
-                true,
-                "0.86",
-            ),
-        };
+        let (sub_family, sub_weight, sub_style_attr, sub_spacing, uppercase_sub, sub_opacity) =
+            match sub_font {
+                "editorial_italic" => (
+                    "Georgia, Baskerville, Didot, Songti SC, STZhongsong, Times New Roman, serif",
+                    "600",
+                    "italic",
+                    "1.8",
+                    false,
+                    "0.88",
+                ),
+                "didone" => (
+                    "Didot, Bodoni 72, Georgia, Cambria, Times New Roman, serif",
+                    "600",
+                    "normal",
+                    "3.2",
+                    false,
+                    "0.88",
+                ),
+                "editorial" => (
+                    "Snell Roundhand, Segoe Script, Lucida Handwriting, Brush Script MT, Georgia, serif",
+                    "600",
+                    "italic",
+                    "1.2",
+                    false,
+                    "0.92",
+                ),
+                "geometric" => (
+                    "Futura, Century Gothic, Segoe UI, Avenir Next, Helvetica Neue, sans-serif",
+                    "600",
+                    "normal",
+                    "4.0",
+                    true,
+                    "0.86",
+                ),
+                "tech_mono" => (
+                    "SF Mono, Cascadia Mono, Consolas, Menlo, monospace",
+                    "600",
+                    "normal",
+                    "2.8",
+                    true,
+                    "0.86",
+                ),
+                _ => (
+                    // "tracked_sans" — refined wide-tracked uppercase sans right beneath the divider hairline
+                    "SF Pro Text, Segoe UI, Microsoft YaHei UI, Helvetica Neue, PingFang SC, sans-serif",
+                    "600",
+                    "normal",
+                    "3.8",
+                    true,
+                    "0.86",
+                ),
+            };
         let sub_display = if uppercase_sub {
             sub_txt.to_uppercase()
         } else {
@@ -417,7 +438,11 @@ impl WePostApp {
             .iter()
             .map(|l| {
                 l.chars().fold(0.0_f32, |acc, c| {
-                    acc + if c.is_ascii() { font_px * 0.56 } else { font_px * 1.02 }
+                    acc + if c.is_ascii() {
+                        font_px * 0.56
+                    } else {
+                        font_px * 1.02
+                    }
                 })
             })
             .fold(0.0_f32, f32::max);
@@ -584,7 +609,13 @@ impl WePostApp {
                     &self.data.watermark_mode,
                     &self.data.watermark_custom_svg,
                 );
-                *cache = Some((cache_key, built.0.clone(), built.1.clone(), built.2, built.3));
+                *cache = Some((
+                    cache_key,
+                    built.0.clone(),
+                    built.1.clone(),
+                    built.2,
+                    built.3,
+                ));
                 built
             }
         };
@@ -597,9 +628,27 @@ impl WePostApp {
         let step_y = (tile_h * scale).max(base_y);
         let mut wm_col = theme.text_primary;
         wm_col.a = match self.data.watermark_opacity.as_str() {
-            "low" => if theme.is_dark { 0.036 } else { 0.045 },
-            "high" => if theme.is_dark { 0.105 } else { 0.125 },
-            _ => if theme.is_dark { 0.062 } else { 0.078 },
+            "low" => {
+                if theme.is_dark {
+                    0.036
+                } else {
+                    0.045
+                }
+            }
+            "high" => {
+                if theme.is_dark {
+                    0.105
+                } else {
+                    0.125
+                }
+            }
+            _ => {
+                if theme.is_dark {
+                    0.062
+                } else {
+                    0.078
+                }
+            }
         };
         canvas(
             |_, _, _| {},
@@ -643,9 +692,15 @@ impl WePostApp {
             "style" => (
                 vec![
                     ("kaiti", tr(lang, "楷书书法 Kaiti", "Calligraphy Kaiti")),
-                    ("handwriting", tr(lang, "行楷手写 Calligraphy", "Handwriting Script")),
+                    (
+                        "handwriting",
+                        tr(lang, "行楷手写 Calligraphy", "Handwriting Script"),
+                    ),
                     ("weibei", tr(lang, "魏碑金石 Weibei", "Weibei Stone Serif")),
-                    ("editorial", tr(lang, "杂志雅宋 Editorial", "Editorial Italic")),
+                    (
+                        "editorial",
+                        tr(lang, "杂志雅宋 Editorial", "Editorial Italic"),
+                    ),
                     ("yuanti", tr(lang, "现代圆体 Rounded", "Rounded Sans")),
                     ("minimal", tr(lang, "极简无衬线 Minimal", "Minimal Sans")),
                     ("serif", tr(lang, "雅致衬线 Serif", "Classic Serif")),
@@ -656,8 +711,14 @@ impl WePostApp {
             ),
             "sub_font" => (
                 vec![
-                    ("tracked_sans", tr(lang, "宽距无衬线 Tracked", "Tracked Uppercase")),
-                    ("editorial_italic", tr(lang, "杂志斜体衬线 Italic", "Editorial Serif Italic")),
+                    (
+                        "tracked_sans",
+                        tr(lang, "宽距无衬线 Tracked", "Tracked Uppercase"),
+                    ),
+                    (
+                        "editorial_italic",
+                        tr(lang, "杂志斜体衬线 Italic", "Editorial Serif Italic"),
+                    ),
                     ("didone", tr(lang, "奢华衬线 Didot", "Didot")),
                     ("editorial", tr(lang, "艺术花体 Script", "Script")),
                     ("geometric", tr(lang, "现代几何 Futura", "Futura")),
@@ -666,7 +727,12 @@ impl WePostApp {
                 self.wm_draft_sub_font.clone(),
             ),
             "angle" => (
-                vec![("-30", "-30°"), ("-24", "-24°"), ("-15", "-15°"), ("0", "0°")],
+                vec![
+                    ("-30", "-30°"),
+                    ("-24", "-24°"),
+                    ("-15", "-15°"),
+                    ("0", "0°"),
+                ],
                 self.wm_draft_angle.to_string(),
             ),
             "size" => (
@@ -830,20 +896,18 @@ impl WePostApp {
             self.wm_draft_text.trim().is_empty() && self.wm_draft_subtitle.trim().is_empty()
         };
 
-        let preview_main = if self.wm_draft_text.trim().is_empty()
-            && self.wm_draft_subtitle.trim().is_empty()
-        {
-            "Production"
-        } else {
-            self.wm_draft_text.as_str()
-        };
-        let preview_sub = if self.wm_draft_text.trim().is_empty()
-            && self.wm_draft_subtitle.trim().is_empty()
-        {
-            "HANDLE WITH CARE · {{env}}"
-        } else {
-            self.wm_draft_subtitle.as_str()
-        };
+        let preview_main =
+            if self.wm_draft_text.trim().is_empty() && self.wm_draft_subtitle.trim().is_empty() {
+                "Production"
+            } else {
+                self.wm_draft_text.as_str()
+            };
+        let preview_sub =
+            if self.wm_draft_text.trim().is_empty() && self.wm_draft_subtitle.trim().is_empty() {
+                "HANDLE WITH CARE · {{env}}"
+            } else {
+                self.wm_draft_subtitle.as_str()
+            };
         let preview_custom_svg = if is_custom && self.wm_draft_custom_svg.trim().is_empty() {
             Self::builtin_watermark_plugins()[0].3
         } else {
@@ -1887,12 +1951,36 @@ impl WePostApp {
     ) -> impl IntoElement {
         let lang = &self.data.language;
         let nav_items: [(SettingsTab, &'static str, &'static str); 6] = [
-            (SettingsTab::General, tr(lang, "外观", "Appearance"), "icons/sun.svg"),
-            (SettingsTab::Watermark, tr(lang, "水印", "Watermark"), "icons/shield.svg"),
-            (SettingsTab::Network, tr(lang, "网络", "Network"), "icons/globe.svg"),
-            (SettingsTab::Plugins, tr(lang, "插件", "Plugins"), "icons/plug.svg"),
-            (SettingsTab::Migration, tr(lang, "数据迁移", "Data & Export"), "icons/download.svg"),
-            (SettingsTab::About, tr(lang, "关于", "About"), "icons/layers.svg"),
+            (
+                SettingsTab::General,
+                tr(lang, "外观", "Appearance"),
+                "icons/sun.svg",
+            ),
+            (
+                SettingsTab::Watermark,
+                tr(lang, "水印", "Watermark"),
+                "icons/shield.svg",
+            ),
+            (
+                SettingsTab::Network,
+                tr(lang, "网络", "Network"),
+                "icons/globe.svg",
+            ),
+            (
+                SettingsTab::Plugins,
+                tr(lang, "插件", "Plugins"),
+                "icons/plug.svg",
+            ),
+            (
+                SettingsTab::Migration,
+                tr(lang, "数据迁移", "Data & Export"),
+                "icons/download.svg",
+            ),
+            (
+                SettingsTab::About,
+                tr(lang, "关于", "About"),
+                "icons/layers.svg",
+            ),
         ];
 
         let right_content = match self.settings_tab {
@@ -5125,27 +5213,51 @@ impl WePostApp {
         let (page_title, page_subtitle) = match self.settings_tab {
             SettingsTab::General => (
                 tr(lang, "外观", "Appearance"),
-                tr(lang, "自定义明暗模式、多语言界面与配色预设", "Customize theme mode, display language, and visual presets"),
+                tr(
+                    lang,
+                    "自定义明暗模式、多语言界面与配色预设",
+                    "Customize theme mode, display language, and visual presets",
+                ),
             ),
             SettingsTab::Watermark => (
                 tr(lang, "水印", "Watermark"),
-                tr(lang, "编辑安全水印文案、杂志级艺术字体或自定义 AI SVG 插件", "Configure editorial watermarks, typography, or custom AI SVG plugins"),
+                tr(
+                    lang,
+                    "编辑安全水印文案、杂志级艺术字体或自定义 AI SVG 插件",
+                    "Configure editorial watermarks, typography, or custom AI SVG plugins",
+                ),
             ),
             SettingsTab::Network => (
                 tr(lang, "网络", "Network"),
-                tr(lang, "配置代理服务器、请求超时与 TLS 证书安全校验", "Configure HTTP/SOCKS5 proxies, timeouts, and TLS verification"),
+                tr(
+                    lang,
+                    "配置代理服务器、请求超时与 TLS 证书安全校验",
+                    "Configure HTTP/SOCKS5 proxies, timeouts, and TLS verification",
+                ),
             ),
             SettingsTab::Plugins => (
                 tr(lang, "插件", "Plugins"),
-                tr(lang, "管理本地私有协议插件（JRPC 等）与内置 MCP 服务", "Manage protocol plugins (JRPC) and built-in MCP server"),
+                tr(
+                    lang,
+                    "管理本地私有协议插件（JRPC 等）与内置 MCP 服务",
+                    "Manage protocol plugins (JRPC) and built-in MCP server",
+                ),
             ),
             SettingsTab::Migration => (
                 tr(lang, "数据迁移", "Data & Export"),
-                tr(lang, "导入导出 Postman / OpenAPI / Git 目录与快照备份恢复", "Import/export collections, Git sync, and backup snapshots"),
+                tr(
+                    lang,
+                    "导入导出 Postman / OpenAPI / Git 目录与快照备份恢复",
+                    "Import/export collections, Git sync, and backup snapshots",
+                ),
             ),
             SettingsTab::About => (
                 tr(lang, "关于", "About"),
-                tr(lang, "查看 WePost 版本信息并检查软件更新", "View WePost version details and check for software updates"),
+                tr(
+                    lang,
+                    "查看 WePost 版本信息并检查软件更新",
+                    "View WePost version details and check for software updates",
+                ),
             ),
         };
 
@@ -5338,7 +5450,10 @@ impl WePostApp {
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_secondary)
-                                            .child(format!("WePost v{}", env!("CARGO_PKG_VERSION"))),
+                                            .child(format!(
+                                                "WePost v{}",
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -5410,7 +5525,11 @@ impl WePostApp {
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .child(icon_svg("icons/x.svg", px(14.0), theme.text_muted))
+                                            .child(icon_svg(
+                                                "icons/x.svg",
+                                                px(14.0),
+                                                theme.text_muted,
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -5471,69 +5590,75 @@ impl WePostApp {
                                 .flex_col()
                                 .gap(px(2.0))
                                 .overflow_y_scroll()
-                                .children(SUPPORTED_LOCALES.iter().map(|(code, native_name, en_hint)| {
-                            let sel = cur_norm == *code;
-                            let code_s = (*code).to_string();
-                            div()
-                                .id(SharedString::from(format!("lang-opt-{code}")))
-                                .h(px(34.0))
-                                .px(px(10.0))
-                                .rounded(px(theme.radius_sm))
-                                .bg(if sel {
-                                    theme.accent_soft
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .font_weight(if sel {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if sel {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_primary
-                                                })
-                                                .child(*native_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(theme.text_muted)
-                                                .child(*en_hint),
-                                        ),
-                                )
-                                .when(sel, |x| {
-                                    x.child(icon_svg("icons/check.svg", px(12.0), theme.accent))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.data.language = code_s.clone();
-                                        this.lang_dropdown_open = false;
-                                        this.refresh_native_menus(cx);
-                                        this.persist();
-                                        this.show_toast("已切换界面语言", cx);
-                                        cx.notify();
-                                    }),
-                                )
-                        })),
+                                .children(SUPPORTED_LOCALES.iter().map(
+                                    |(code, native_name, en_hint)| {
+                                        let sel = cur_norm == *code;
+                                        let code_s = (*code).to_string();
+                                        div()
+                                            .id(SharedString::from(format!("lang-opt-{code}")))
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .rounded(px(theme.radius_sm))
+                                            .bg(if sel {
+                                                theme.accent_soft
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .cursor_pointer()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(if sel {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if sel {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_primary
+                                                            })
+                                                            .child(*native_name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child(*en_hint),
+                                                    ),
+                                            )
+                                            .when(sel, |x| {
+                                                x.child(icon_svg(
+                                                    "icons/check.svg",
+                                                    px(12.0),
+                                                    theme.accent,
+                                                ))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.data.language = code_s.clone();
+                                                    this.lang_dropdown_open = false;
+                                                    this.refresh_native_menus(cx);
+                                                    this.persist();
+                                                    this.show_toast("已切换界面语言", cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    },
+                                )),
                         )),
                 )
             })
@@ -5559,7 +5684,9 @@ impl WePostApp {
                         .child(animate_popover(
                             SharedString::from(format!("anim-settings-wm-dd-{dd_key}")),
                             div()
-                                .id(SharedString::from(format!("settings-wm-dd-scroll-{dd_key}")))
+                                .id(SharedString::from(format!(
+                                    "settings-wm-dd-scroll-{dd_key}"
+                                )))
                                 .w(px(pop_w))
                                 .max_h(px(260.0))
                                 .p(px(4.0))
@@ -5573,50 +5700,53 @@ impl WePostApp {
                                 .gap(px(2.0))
                                 .overflow_y_scroll()
                                 .children(options.into_iter().map(|(val_key, opt_lbl)| {
-                            let sel = current_val == val_key;
-                            div()
-                                .id(SharedString::from(format!("wm-dd-{dd_key}-{val_key}")))
-                                .h(px(28.0))
-                                .px(px(9.0))
-                                .rounded(px(5.0))
-                                .bg(if sel {
-                                    theme.accent_soft
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .font_weight(if sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if sel {
-                                    theme.accent
-                                } else {
-                                    theme.text_primary
-                                })
-                                .child(opt_lbl)
-                                .when(sel, |x| {
-                                    x.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.apply_wm_dropdown_choice(dd_key, val_key);
-                                        this.wm_open_dropdown = None;
-                                        cx.notify();
-                                    }),
-                                )
-                        })),
+                                    let sel = current_val == val_key;
+                                    div()
+                                        .id(SharedString::from(format!("wm-dd-{dd_key}-{val_key}")))
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .rounded(px(5.0))
+                                        .bg(if sel {
+                                            theme.accent_soft
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .when(!sel, |x| x.hover(|s| s.bg(theme.bg_hover)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .font_weight(if sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if sel {
+                                            theme.accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(opt_lbl)
+                                        .when(sel, |x| {
+                                            x.child(icon_svg(
+                                                "icons/check.svg",
+                                                px(11.5),
+                                                theme.accent,
+                                            ))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.apply_wm_dropdown_choice(dd_key, val_key);
+                                                this.wm_open_dropdown = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                })),
                         )),
                 )
             })
     }
-
 }

@@ -1,108 +1,110 @@
 //! Extracted UI module `modals.rs` from `src/main.rs`.
 
 #[allow(unused_imports)]
+use crate::WePostApp;
+#[allow(unused_imports)]
 use crate::highlight::{
-    clear_last_caret_bounds, compute_json_fold_ranges, compute_xml_comment_starts,
+    LineHitBox, clear_last_caret_bounds, compute_json_fold_ranges, compute_xml_comment_starts,
     detect_body_lang, estimate_code_line_px, extract_json_fields, extract_json_key,
     last_caret_bounds, render_highlighted_line, render_highlighted_line_with_cursor,
     render_highlighted_line_with_hit, render_highlighted_line_with_wrap, set_last_caret_bounds,
-    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized, LineHitBox,
+    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized,
 };
 #[allow(unused_imports)]
 use crate::icons::icon_svg;
 #[allow(unused_imports)]
 use crate::markdown::{
-    build_inline_styled_parts, build_styled_text, clamp_char_boundary, parse_markdown_blocks,
-    render_markdown, render_markdown_source_line, word_byte_bounds_at, MarkdownBlock,
+    MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
+    parse_markdown_blocks, render_markdown, render_markdown_source_line, word_byte_bounds_at,
 };
 #[allow(unused_imports)]
 use crate::motion::{
-    animate_modal_card, animate_popover, animate_reveal, animate_toast, render_loading_dots,
-    render_loading_sweep_bar, render_pulse_dot, render_spring_switch, set_reduce_motion,
-    SPRING_GENTLE,
+    SPRING_GENTLE, animate_modal_card, animate_popover, animate_reveal, animate_toast,
+    render_loading_dots, render_loading_sweep_bar, render_pulse_dot, render_spring_switch,
+    set_reduce_motion,
 };
 #[allow(unused_imports)]
 use crate::theme::{
-    menu_danger_hover, menu_item_hover, method_color, method_short_label, method_tint_bg,
-    shadow_accent, shadow_canvas, shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm,
-    theme_for, AppTheme, ENTER_KEY, FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS,
+    AppTheme, ENTER_KEY, FONT_MONO, FONT_UI, MOD_KEY, SHIFT_KEY, THEME_PRESETS, menu_danger_hover,
+    menu_item_hover, method_color, method_short_label, method_tint_bg, shadow_accent,
+    shadow_canvas, shadow_focus_ring, shadow_modal, shadow_popover, shadow_sm, theme_for,
 };
 #[allow(unused_imports)]
-use crate::ui::overlays::{tab_tip_fn, tip_fn, DragPreview, DragTabId, DragTreeNode};
+use crate::ui::overlays::{DragPreview, DragTabId, DragTreeNode, tab_tip_fn, tip_fn};
 #[allow(unused_imports)]
 use crate::ui::state::{
-    ActiveField, AiRespViewMode, DocsMode, PopupMenu, PowerTab, ReqTab, RespTab, SettingsTab,
-    SidebarTab, SplitFocus, TabFocusGroup, ALL_METHODS, AUTH_TYPES, BODY_MODES,
+    ALL_METHODS, AUTH_TYPES, ActiveField, AiRespViewMode, BODY_MODES, DocsMode, PopupMenu,
+    PowerTab, ReqTab, RespTab, SettingsTab, SidebarTab, SplitFocus, TabFocusGroup,
 };
 #[allow(unused_imports)]
-use crate::WePostApp;
-#[allow(unused_imports)]
 use gpui::{
-    canvas, div, point, prelude::*, px, size, uniform_list, AnimationExt, App, Bounds,
-    ClipboardItem, Context, EntityInputHandler, ExternalPaths, FocusHandle, FontWeight,
-    KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels,
-    Render, ScrollHandle, SharedString, SpringAnimation, TitlebarOptions, TouchPhase,
-    UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions,
+    AnimationExt, App, Bounds, ClipboardItem, Context, EntityInputHandler, ExternalPaths,
+    FocusHandle, FontWeight, KeyDownEvent, Menu, MenuItem, MouseButton, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, Pixels, Render, ScrollHandle, SharedString, SpringAnimation,
+    TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, div, point, prelude::*, px, size, uniform_list,
 };
 #[allow(unused_imports)]
 use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[allow(unused_imports)]
 use std::sync::Arc;
+#[allow(unused_imports)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[allow(unused_imports)]
 use wepost::ai_stream::format_ms_compact;
 #[allow(unused_imports)]
-use wepost::codegen::{generate_code, CodeLang};
+use wepost::codegen::{CodeLang, generate_code};
 #[allow(unused_imports)]
-use wepost::curl_import::{looks_like_curl, parse_curl_to_node, rebuild_url_with_params, split_url_query};
+use wepost::curl_import::{
+    looks_like_curl, parse_curl_to_node, rebuild_url_with_params, split_url_query,
+};
 #[allow(unused_imports)]
 use wepost::exporters::{
     build_scoped_workspace, export_markdown_docs, export_openapi_3, export_postman_v21,
     export_wepost_json,
 };
 #[allow(unused_imports)]
-use wepost::flow_runner::{execute_flow, FlowStep, FlowStepResult};
+use wepost::flow_runner::{FlowStep, FlowStepResult, execute_flow};
 #[allow(unused_imports)]
 use wepost::http_engine::{
-    build_curl_command, check_latest_release, download_release_asset,
+    BenchReport, ReleaseInfo, build_curl_command, check_latest_release, download_release_asset,
     execute_request_with_options, extract_set_cookies, format_bytes, format_graphql_pretty,
     format_json_pretty, format_xml_pretty, install_and_relaunch_update, run_load_benchmark,
-    test_proxy_connection, BenchReport, ReleaseInfo,
+    test_proxy_connection,
 };
 #[allow(unused_imports)]
 use wepost::i18n::{
-    locale_display_name, normalize_lang_code, theme_preset_label, tr, translate_toast,
-    SUPPORTED_LOCALES,
+    SUPPORTED_LOCALES, locale_display_name, normalize_lang_code, theme_preset_label, tr,
+    translate_toast,
 };
 #[allow(unused_imports)]
 use wepost::importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 #[allow(unused_imports)]
-use wepost::json_tree::{flatten_json_tree, JsonNodeKind};
+use wepost::json_tree::{JsonNodeKind, flatten_json_tree};
 #[allow(unused_imports)]
 use wepost::jsonpath::eval_jsonpath_pretty;
 #[allow(unused_imports)]
 use wepost::mcp_server::{
-    mcp_auth_token, run_mcp_http_server, sanitize_custom_watermark_svg, CachedResponseSnapshot,
-    McpBridge, McpUiMutation,
+    CachedResponseSnapshot, McpBridge, McpUiMutation, mcp_auth_token, run_mcp_http_server,
+    sanitize_custom_watermark_svg,
 };
 #[allow(unused_imports)]
-use wepost::mock_server::{build_mock_routes, run_mock_http_server, MockHitLog, MockRoute};
+use wepost::mock_server::{MockHitLog, MockRoute, build_mock_routes, run_mock_http_server};
 #[allow(unused_imports)]
 use wepost::model::{
-    new_id, AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
-    ProxyProfile, ResponseState, TreeNode, UiStateSnapshot, WatermarkPluginPreset,
-    WorkspaceRecord,
+    AppData, AuthConfig, CookieRecord, EnvConfig, HistoryEntry, HttpResponseData, KVItem,
+    ProxyProfile, ResponseState, TreeNode, UiStateSnapshot, WatermarkPluginPreset, WorkspaceRecord,
+    new_id,
 };
 #[allow(unused_imports)]
-use wepost::model_gen::{generate_model, ModelLang};
+use wepost::model_gen::{ModelLang, generate_model};
 #[allow(unused_imports)]
 use wepost::plugins::{
-    execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
-    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field, InstalledPlugin,
+    InstalledPlugin, execute_plugin_node, install_plugin_from_path, list_plugins, open_plugins_dir,
+    toggle_plugin_enabled, uninstall_plugin, update_plugin_config_field,
 };
 #[allow(unused_imports)]
-use wepost::script_engine::{apply_added_headers, run_script, ScriptExecutionResult};
+use wepost::script_engine::{ScriptExecutionResult, apply_added_headers, run_script};
 #[allow(unused_imports)]
 use wepost::storage::{
     export_workspace_git_dir, flush_storage, import_from_legacy_webview, import_workspace_git_dir,
@@ -122,7 +124,11 @@ use wepost::{
 };
 
 impl WePostApp {
-    pub(crate) fn render_env_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_env_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let env = self.active_env();
         let env_name = env.map(|e| e.name.clone()).unwrap_or_default();
         let mut entries: Vec<(String, String)> = env
@@ -286,7 +292,9 @@ impl WePostApp {
                                                     .text_color(theme.text_primary)
                                                     .whitespace_nowrap()
                                                     .truncate()
-                                                    .child(self.render_with_caret_el(&v, focused, cx))
+                                                    .child(
+                                                        self.render_with_caret_el(&v, focused, cx),
+                                                    )
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
@@ -471,7 +479,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_update_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_update_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = &self.data.language;
         let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
         let is_busy = self.update_downloading || self.update_installing;
@@ -922,7 +934,9 @@ impl WePostApp {
                                                         div()
                                                             .text_size(px(11.0))
                                                             .text_color(theme.text_muted)
-                                                            .child("已是 GitHub Releases 最新稳定版"),
+                                                            .child(
+                                                                "已是 GitHub Releases 最新稳定版",
+                                                            ),
                                                     ),
                                             )
                                         }),
@@ -956,7 +970,11 @@ impl WePostApp {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_secondary)
-                                    .child(icon_svg("icons/refresh.svg", px(12.5), theme.text_muted))
+                                    .child(icon_svg(
+                                        "icons/refresh.svg",
+                                        px(12.5),
+                                        theme.text_muted,
+                                    ))
                                     .child(tr(lang, "重新检查", "Recheck"))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1061,7 +1079,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_prod_confirm_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_prod_confirm_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let env_name = self
             .active_env()
             .map(|e| e.name.clone())
@@ -1187,7 +1209,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_toolbox_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_toolbox_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let focused = self.active_field == ActiveField::ToolboxInput;
         let out_copy = self.toolbox_output.clone();
 
@@ -1553,15 +1579,19 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_save_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_save_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let name_focused = self.active_field == ActiveField::SaveReqName;
         let search_focused = self.active_field == ActiveField::SaveFolderSearch;
         let new_folder_focused = self.active_field == ActiveField::SaveNewFolderName;
 
         // Build breadcrumb path from root -> save_target_parent
-        let mut breadcrumb: Vec<(Option<String>, String)> =
-            vec![(None, "全部集合".to_string())];
-        if let (Some(ws), Some(mut cur_id)) = (self.active_workspace(), self.save_target_parent.clone())
+        let mut breadcrumb: Vec<(Option<String>, String)> = vec![(None, "全部集合".to_string())];
+        if let (Some(ws), Some(mut cur_id)) =
+            (self.active_workspace(), self.save_target_parent.clone())
         {
             let mut chain: Vec<(Option<String>, String)> = Vec::new();
             let mut guard = 0;
@@ -2222,7 +2252,10 @@ impl WePostApp {
             .and_then(|w| w.nodes.iter().find(|n| n.id == target_id))
             .map(|n| (n.name.clone(), n.is_request()))
             .unwrap_or_else(|| ("未知项".to_string(), true));
-        let desc_count = self.collect_descendant_ids(&target_id).len().saturating_sub(1);
+        let desc_count = self
+            .collect_descendant_ids(&target_id)
+            .len()
+            .saturating_sub(1);
 
         div()
             .id("del-confirm-backdrop")
@@ -2407,9 +2440,7 @@ impl WePostApp {
                             .text_size(px(12.5))
                             .line_height(px(19.0))
                             .text_color(theme.text_secondary)
-                            .child(format!(
-                                "「{name}」有尚未保存的修改，关闭前是否需要保存？"
-                            )),
+                            .child(format!("「{name}」有尚未保存的修改，关闭前是否需要保存？")),
                     )
                     .child(
                         div()
@@ -2508,7 +2539,11 @@ impl WePostApp {
             .into_any_element()
     }
 
-    pub(crate) fn render_find_replace_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_find_replace_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let f_foc = self.active_field == ActiveField::FindQuery;
         let r_foc = self.active_field == ActiveField::ReplaceQuery;
         div()
@@ -2677,7 +2712,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_shortcuts_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_shortcuts_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let items = [
             (format!("{MOD_KEY}{ENTER_KEY} / F5"), "发送当前请求"),
             (format!("{MOD_KEY}K"), "全局命令面板 / 搜索接口"),
@@ -2690,7 +2729,10 @@ impl WePostApp {
             (format!("{MOD_KEY}F"), "聚焦侧边栏搜索"),
             (format!("{MOD_KEY}B"), "展开/收起侧边栏"),
             ("F2".to_string(), "重命名当前接口"),
-            (format!("{MOD_KEY}{SHIFT_KEY}H"), "全局查找替换 URL / Header"),
+            (
+                format!("{MOD_KEY}{SHIFT_KEY}H"),
+                "全局查找替换 URL / Header",
+            ),
             (
                 if cfg!(target_os = "macos") {
                     format!("{MOD_KEY}Z / {MOD_KEY}{SHIFT_KEY}Z")
@@ -2773,7 +2815,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_field_note_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_field_note_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some((field_key, draft, shared)) = self.field_note_modal.clone() else {
             return div().into_any_element();
         };
@@ -3030,7 +3076,11 @@ impl WePostApp {
             .into_any_element()
     }
 
-    pub(crate) fn render_codegen_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_codegen_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let code = self
             .active_request()
             .map(|r| generate_code(r, self.active_env(), self.codegen_lang))
@@ -3140,7 +3190,11 @@ impl WePostApp {
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                            .child(icon_svg(
+                                                "icons/x.svg",
+                                                px(13.0),
+                                                theme.text_muted,
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3218,7 +3272,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_cookies_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_cookies_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let dom_f = self.active_field == ActiveField::CookieDomain;
         let name_f = self.active_field == ActiveField::CookieName;
         let val_f = self.active_field == ActiveField::CookieValue;
@@ -3313,7 +3371,11 @@ impl WePostApp {
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                            .child(icon_svg(
+                                                "icons/x.svg",
+                                                px(13.0),
+                                                theme.text_muted,
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3361,7 +3423,11 @@ impl WePostApp {
                                     .child(if self.new_cookie_domain.is_empty() && !dom_f {
                                         div().child("域名 (example.com)").into_any_element()
                                     } else {
-                                        self.render_with_caret_el(&self.new_cookie_domain, dom_f, cx)
+                                        self.render_with_caret_el(
+                                            &self.new_cookie_domain,
+                                            dom_f,
+                                            cx,
+                                        )
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -3606,7 +3672,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_model_gen_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_model_gen_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut merged_notes: HashMap<String, String> = self
             .active_workspace()
             .map(|w| w.shared_field_notes.clone())
@@ -3735,7 +3805,11 @@ impl WePostApp {
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                            .child(icon_svg(
+                                                "icons/x.svg",
+                                                px(13.0),
+                                                theme.text_muted,
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3812,7 +3886,11 @@ impl WePostApp {
             ))
     }
 
-    pub(crate) fn render_trash_modal(&self, theme: &AppTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_trash_modal(
+        &self,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .id("trash-modal-backdrop")
             .occlude()
@@ -3901,7 +3979,11 @@ impl WePostApp {
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .child(icon_svg("icons/x.svg", px(13.0), theme.text_muted))
+                                            .child(icon_svg(
+                                                "icons/x.svg",
+                                                px(13.0),
+                                                theme.text_muted,
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3991,9 +4073,14 @@ impl WePostApp {
                                                     cx.stop_propagation();
                                                     if idx < this.data.trash.len() {
                                                         let mut entry = this.data.trash.remove(idx);
-                                                        if let Some(ws) = this.active_workspace_mut() {
+                                                        if let Some(ws) =
+                                                            this.active_workspace_mut()
+                                                        {
                                                             if let Some(pid) = &entry.parent_id
-                                                                && !ws.nodes.iter().any(|n| &n.id == pid)
+                                                                && !ws
+                                                                    .nodes
+                                                                    .iter()
+                                                                    .any(|n| &n.id == pid)
                                                             {
                                                                 entry.parent_id = ws
                                                                     .nodes
@@ -4013,5 +4100,4 @@ impl WePostApp {
                     ),
             ))
     }
-
 }

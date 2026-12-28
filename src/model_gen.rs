@@ -277,10 +277,8 @@ fn sanitize_rust_field(raw_snake: &str) -> (String, String) {
         | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match"
         | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
         | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become"
-        | "box" | "do" | "final" | "macro" | "override" | "priv" | "try" | "typeof"
-        | "unsized" | "virtual" | "yield" | "gen" => {
-            (format!("r#{raw_snake}"), raw_snake.to_string())
-        }
+        | "box" | "do" | "final" | "macro" | "override" | "priv" | "try" | "typeof" | "unsized"
+        | "virtual" | "yield" | "gen" => (format!("r#{raw_snake}"), raw_snake.to_string()),
         _ => (raw_snake.to_string(), raw_snake.to_string()),
     }
 }
@@ -418,7 +416,10 @@ impl NameAlloc {
         let mut used = HashSet::new();
         used.insert(root_name.to_string());
         // Protect ubiquitous standard library type names across Java / TS / Go / Rust
-        for reserved in ["String", "Object", "List", "Map", "Set", "Array", "Record", "Result", "Option", "Vec", "Error"] {
+        for reserved in [
+            "String", "Object", "List", "Map", "Set", "Array", "Record", "Result", "Option", "Vec",
+            "Error",
+        ] {
             used.insert(reserved.to_string());
         }
         Self { counts, used }
@@ -426,8 +427,8 @@ impl NameAlloc {
 
     fn alloc_nested(&mut self, parent_name: &str, field_key: &str, fallback: &str) -> String {
         let simple = to_pascal_ascii(field_key, fallback);
-        let is_colliding = self.counts.get(&simple).copied().unwrap_or(0) > 1
-            || self.used.contains(&simple);
+        let is_colliding =
+            self.counts.get(&simple).copied().unwrap_or(0) > 1 || self.used.contains(&simple);
         let base_candidate = if is_colliding {
             format!("{parent_name}{simple}")
         } else {
@@ -459,15 +460,25 @@ pub fn generate_model(
         serde_json::from_str(json_str.trim()).map_err(|e| format!("响应不是合法 JSON: {e}"))?;
     let root_obj: Value = match &val {
         Value::Object(_) => val.clone(),
-        Value::Array(arr) => merge_array_objects(arr)
-            .ok_or_else(|| "JSON 数组为空或元素非对象".to_string())?,
+        Value::Array(arr) => {
+            merge_array_objects(arr).ok_or_else(|| "JSON 数组为空或元素非对象".to_string())?
+        }
         _ => return Err("仅支持从 JSON 对象或对象数组生成实体模型".to_string()),
     };
 
     let mut sections: Vec<String> = Vec::new();
     let base_name = to_pascal_ascii(root_name, "RootModel");
     let mut alloc = NameAlloc::new(&base_name, &root_obj);
-    emit_struct(&base_name, "$", &root_obj, notes, lang, true, &mut alloc, &mut sections);
+    emit_struct(
+        &base_name,
+        "$",
+        &root_obj,
+        notes,
+        lang,
+        true,
+        &mut alloc,
+        &mut sections,
+    );
     Ok(sections.join("\n\n"))
 }
 
@@ -574,7 +585,9 @@ fn emit_struct(
 
     out.push(buf);
     for (sub_name, sub_path, sub_val) in nested {
-        emit_struct(&sub_name, &sub_path, &sub_val, notes, lang, false, alloc, out);
+        emit_struct(
+            &sub_name, &sub_path, &sub_val, notes, lang, false, alloc, out,
+        );
     }
 }
 
@@ -649,7 +662,15 @@ fn infer_type(
             if let Some(rep) = representative_array_element(arr) {
                 let item_key = format!("{key}Item");
                 let item_path = format!("{field_path}[]");
-                let inner = infer_type(parent_name, &item_path, &item_key, &rep, lang, alloc, nested);
+                let inner = infer_type(
+                    parent_name,
+                    &item_path,
+                    &item_key,
+                    &rep,
+                    lang,
+                    alloc,
+                    nested,
+                );
                 match lang {
                     ModelLang::Java => format!("List<{inner}>"),
                     ModelLang::TypeScript => format!("{inner}[]"),
@@ -718,7 +739,9 @@ mod tests {
         assert!(rust.contains("pub r#async: bool,"));
         assert!(rust.contains("#[serde(rename = \"self\")]\n    pub self_field: String,"));
         assert!(rust.contains("#[serde(rename = \"user_id\")]\n    pub user_id: i64,"));
-        assert!(rust.contains("#[serde(rename = \"content-type\")]\n    pub content_type: String,"));
+        assert!(
+            rust.contains("#[serde(rename = \"content-type\")]\n    pub content_type: String,")
+        );
         assert!(rust.contains("pub big_id: u64,"));
     }
 

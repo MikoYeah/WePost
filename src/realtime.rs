@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const MAX_REALTIME_EVENTS: usize = 2000;
 const MAX_REALTIME_TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -76,7 +76,14 @@ impl RealtimeSession {
         }
         tx.send(WsOutCommand::Text(text.clone()))
             .map_err(|e| format!("发送失败: {e}"))?;
-        push_event(&self.events, &self.version, None, EventDir::Sent, None, text);
+        push_event(
+            &self.events,
+            &self.version,
+            None,
+            EventDir::Sent,
+            None,
+            text,
+        );
         Ok(())
     }
 
@@ -369,7 +376,10 @@ impl SseByteDecoder {
             self.raw_buf.clear();
         }
         if clean_eof && !self.cur_data.is_empty() {
-            let ev = self.cur_event.take().or_else(|| Some("message".to_string()));
+            let ev = self
+                .cur_event
+                .take()
+                .or_else(|| Some("message".to_string()));
             emitted.push((ev, self.cur_data.join("\n")));
             self.cur_data.clear();
         } else {
@@ -382,7 +392,10 @@ impl SseByteDecoder {
     fn process_line(&mut self, line: String, emitted: &mut Vec<(Option<String>, String)>) {
         if line.is_empty() {
             if !self.cur_data.is_empty() {
-                let ev = self.cur_event.take().or_else(|| Some("message".to_string()));
+                let ev = self
+                    .cur_event
+                    .take()
+                    .or_else(|| Some("message".to_string()));
                 emitted.push((ev, self.cur_data.join("\n")));
                 self.cur_data.clear();
             } else {
@@ -391,7 +404,8 @@ impl SseByteDecoder {
         } else if let Some(ev) = line.strip_prefix("event:") {
             self.cur_event = Some(ev.strip_prefix(' ').unwrap_or(ev).trim().to_string());
         } else if let Some(d) = line.strip_prefix("data:") {
-            self.cur_data.push(d.strip_prefix(' ').unwrap_or(d).to_string());
+            self.cur_data
+                .push(d.strip_prefix(' ').unwrap_or(d).to_string());
         } else if let Some(id) = line.strip_prefix("id:") {
             let clean = id.strip_prefix(' ').unwrap_or(id).trim();
             if !clean.contains('\0') {

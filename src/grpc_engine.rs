@@ -7,10 +7,9 @@
 //! - Schemaless raw Protobuf wire decoding fallback when reflection and `.proto` are unavailable
 
 use crate::grpc_proto::{
-    decode_grpc_frames, decode_varint, decode_wire_to_json, encode_grpc_frame,
-    encode_json_to_wire, encode_string_field, grpc_status_name, parse_file_descriptor_proto,
-    parse_proto_to_schema, read_length_delimited, skip_wire_field, ProtoSchema,
-    MAX_GRPC_FRAME_BYTES,
+    MAX_GRPC_FRAME_BYTES, ProtoSchema, decode_grpc_frames, decode_varint, decode_wire_to_json,
+    encode_grpc_frame, encode_json_to_wire, encode_string_field, grpc_status_name,
+    parse_file_descriptor_proto, parse_proto_to_schema, read_length_delimited, skip_wire_field,
 };
 use crate::model::{AuthConfig, HttpResponseData, RequestTimeline};
 use bytes::{Buf, Bytes};
@@ -119,7 +118,10 @@ pub fn apply_grpc_auth_headers(
         "bearer" if !has_auth => {
             let tok = resolve(auth.token.as_deref().unwrap_or(""));
             if !tok.trim().is_empty() {
-                headers.push(("authorization".to_string(), format!("Bearer {}", tok.trim())));
+                headers.push((
+                    "authorization".to_string(),
+                    format!("Bearer {}", tok.trim()),
+                ));
             }
         }
         "basic" if !has_auth => {
@@ -132,7 +134,9 @@ pub fn apply_grpc_auth_headers(
             let k = resolve(auth.api_key_name.as_deref().unwrap_or("x-api-key"));
             let v = resolve(auth.api_key_value.as_deref().unwrap_or(""));
             if !k.trim().is_empty()
-                && !headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k.trim()))
+                && !headers
+                    .iter()
+                    .any(|(hk, _)| hk.eq_ignore_ascii_case(k.trim()))
             {
                 headers.push((k.trim().to_string(), v));
             }
@@ -265,13 +269,11 @@ async fn connect_h2(
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let server_name = rustls_pki_types::ServerName::try_from(host.clone())
             .map_err(|_| format!("无效 TLS 主机名: {host}"))?;
-        let tls_stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| format!("gRPC TLS 握手超时: {host}"))?
-        .map_err(|e| format!("gRPC TLS 握手失败 ({host}): {e}"))?;
+        let tls_stream =
+            tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| format!("gRPC TLS 握手超时: {host}"))?
+                .map_err(|e| format!("gRPC TLS 握手失败 ({host}): {e}"))?;
 
         let (send_req, conn) = h2::client::handshake(tls_stream)
             .await
@@ -337,7 +339,10 @@ async fn send_h2_grpc_call(
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .header("grpc-accept-encoding", "identity,gzip")
-        .header("user-agent", concat!("WePost-gRPC/", env!("CARGO_PKG_VERSION")));
+        .header(
+            "user-agent",
+            concat!("WePost-gRPC/", env!("CARGO_PKG_VERSION")),
+        );
 
     for (k, v) in custom_headers {
         let kl = k.trim().to_ascii_lowercase();
@@ -468,12 +473,11 @@ fn parse_reflection_services(frame: &[u8]) -> Result<Vec<String>, String> {
                                 let st = decode_varint(sb, &mut sp)?;
                                 match (st >> 3, st & 0x7) {
                                     (1, 2) => {
-                                        let name = String::from_utf8_lossy(
-                                            read_length_delimited(sb, &mut sp)?,
-                                        )
+                                        let name = String::from_utf8_lossy(read_length_delimited(
+                                            sb, &mut sp,
+                                        )?)
                                         .to_string();
-                                        if !name.is_empty()
-                                            && !name.starts_with("grpc.reflection.")
+                                        if !name.is_empty() && !name.starts_with("grpc.reflection.")
                                         {
                                             services.push(name);
                                         }
@@ -587,9 +591,13 @@ pub async fn reflect_grpc_services_async(
     let scheme = if use_tls { "https" } else { "http" };
     let (mut client, authority) = connect_h2(&target, use_tls, verify_ssl).await?;
 
-    let list_resp =
-        reflection_call_with_fallback(&mut client, scheme, &authority, encode_reflection_list_services())
-            .await?;
+    let list_resp = reflection_call_with_fallback(
+        &mut client,
+        scheme,
+        &authority,
+        encode_reflection_list_services(),
+    )
+    .await?;
     if list_resp.grpc_status != 0 {
         return Err(format!(
             "gRPC Server Reflection 失败 [{}]: {}",
@@ -769,15 +777,8 @@ pub async fn execute_grpc_request_with_options(
     }
 
     let path = format!("/{method_clean}");
-    let raw_resp = send_h2_grpc_call(
-        &mut client,
-        scheme,
-        &authority,
-        &path,
-        &headers,
-        req_frames,
-    )
-    .await?;
+    let raw_resp =
+        send_h2_grpc_call(&mut client, scheme, &authority, &path, &headers, req_frames).await?;
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     // 3. Decode Unary or Server-Streaming response frames
@@ -829,10 +830,7 @@ pub async fn execute_grpc_request_with_options(
         ("x-grpc-schema".to_string(), schema_source.to_string()),
         ("x-grpc-target".to_string(), target.clone()),
         ("x-grpc-method".to_string(), method_clean.clone()),
-        (
-            "x-grpc-frames".to_string(),
-            decoded_msgs.len().to_string(),
-        ),
+        ("x-grpc-frames".to_string(), decoded_msgs.len().to_string()),
         (
             "x-grpc-tls".to_string(),
             if use_tls {
@@ -1107,7 +1105,8 @@ mod tests {
                             req_bytes.extend_from_slice(&chunk);
                             let _ = body.flow_control().release_capacity(len);
                         }
-                        let frames = decode_grpc_frames(&req_bytes, 1024 * 1024).unwrap_or_default();
+                        let frames =
+                            decode_grpc_frames(&req_bytes, 1024 * 1024).unwrap_or_default();
                         let first_msg = frames.first().cloned().unwrap_or_default();
 
                         let resp = http::Response::builder()
@@ -1138,11 +1137,14 @@ mod tests {
                             }
                             "/demo.v1.EchoService/Echo" => {
                                 assert_eq!(auth_hdr, "Bearer tok-native");
-                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
+                                let _ = send
+                                    .send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
                             }
                             "/demo.v1.EchoService/Stream" => {
-                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
-                                let _ = send.send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
+                                let _ = send
+                                    .send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
+                                let _ = send
+                                    .send_data(Bytes::from(encode_grpc_frame(&first_msg)), false);
                             }
                             _ => {}
                         }
@@ -1156,9 +1158,15 @@ mod tests {
 
         let url = format!("grpc://{addr}");
         // 1. Live native Server Reflection discovers methods & generates sample JSON
-        let discovered = reflect_grpc_services_async(&url, true, false).await.unwrap();
+        let discovered = reflect_grpc_services_async(&url, true, false)
+            .await
+            .unwrap();
         assert_eq!(discovered.len(), 2);
-        assert!(discovered.iter().any(|m| m.full_name == "demo.v1.EchoService/Echo"));
+        assert!(
+            discovered
+                .iter()
+                .any(|m| m.full_name == "demo.v1.EchoService/Echo")
+        );
 
         // 2. Unary typed call WITHOUT local `.proto` file (auto-fetched via Reflection)
         let auth = AuthConfig {
@@ -1199,10 +1207,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stream_resp.status, 200);
-        assert!(stream_resp
-            .headers
-            .iter()
-            .any(|(k, v)| k == "x-grpc-frames" && v == "2"));
+        assert!(
+            stream_resp
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-grpc-frames" && v == "2")
+        );
 
         server_task.abort();
     }

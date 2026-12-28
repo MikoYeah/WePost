@@ -1,4 +1,4 @@
-use gpui::{point, px, rgba, BoxShadow, Hsla};
+use gpui::{BoxShadow, Hsla, point, px, rgba};
 
 /// Crisp native UI font per OS:
 /// - macOS: SF Pro Text (pairs cleanly with PingFang SC for CJK)
@@ -118,11 +118,7 @@ pub const THEME_PRESETS: &[(&str, &str, &str)] = &[
         "Nordic · 冰川清透",
         "北欧清透雾蓝 · 冷静克制高对比",
     ),
-    (
-        "warm",
-        "Warm · 暖纸陶土",
-        "护眼暖白纸感 · 陶土琥珀温润质感",
-    ),
+    ("warm", "Warm · 暖纸陶土", "护眼暖白纸感 · 陶土琥珀温润质感"),
 ];
 
 fn c(hex: u32) -> Hsla {

@@ -1,12 +1,10 @@
 //! Authentication (Bearer / Basic / API Key / OAuth2 + PKCE S256 / AWS SigV4)
 //! and Plugin configuration panel extracted from `main.rs`.
 
-use crate::theme::{AppTheme, FONT_MONO};
-use crate::ui::state::{ActiveField, AUTH_TYPES};
 use crate::WePostApp;
-use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, FontWeight, MouseButton, SharedString,
-};
+use crate::theme::{AppTheme, FONT_MONO};
+use crate::ui::state::{AUTH_TYPES, ActiveField};
+use gpui::{ClipboardItem, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px};
 use wepost::http_engine::generate_pkce_pair;
 use wepost::model::{AuthConfig, TreeNode};
 use wepost::security;

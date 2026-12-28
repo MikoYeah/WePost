@@ -787,8 +787,8 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
         .map_err(|e| format!("解析导出目录失败: {e}"))?;
 
     let safe_envs = redact_envs_for_export(&ws.envs);
-    let envs_json = to_deterministic_pretty_json(&safe_envs)
-        .map_err(|e| format!("序列化环境失败: {e}"))?;
+    let envs_json =
+        to_deterministic_pretty_json(&safe_envs).map_err(|e| format!("序列化环境失败: {e}"))?;
     fs::write(out_dir.join("environments.json"), envs_json)
         .map_err(|e| format!("写入 environments.json 失败: {e}"))?;
 
@@ -807,7 +807,11 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
         }
         if !node.is_request() {
             // Preserve folder/collection docs, auth, and scripts in `_folder.json`
-            if node.docs.is_some() || node.auth.is_some() || node.pre_script.is_some() || node.post_script.is_some() {
+            if node.docs.is_some()
+                || node.auth.is_some()
+                || node.pre_script.is_some()
+                || node.post_script.is_some()
+            {
                 let mut parts = vec![sanitize_filename(&node.name)];
                 let mut cur_parent = node.parent_id.as_deref();
                 let mut guard = 0;
@@ -874,15 +878,22 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
         } else {
             id_suffix
         };
-        let fname = format!("{}_{}.wepost.json", sanitize_filename(&node.name), id_suffix);
+        let fname = format!(
+            "{}_{}.wepost.json",
+            sanitize_filename(&node.name),
+            id_suffix
+        );
         let mut comps = Path::new(&fname).components();
-        if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
             return Err(format!("非法导出文件名: {fname}"));
         }
 
         let safe_node = redact_node_for_export(node);
-        let content = to_deterministic_pretty_json(&safe_node)
-            .map_err(|e| format!("序列化请求失败: {e}"))?;
+        let content =
+            to_deterministic_pretty_json(&safe_node).map_err(|e| format!("序列化请求失败: {e}"))?;
         fs::write(folder.join(fname), content).map_err(|e| format!("写入文件失败: {e}"))?;
         count += 1;
     }
@@ -1088,9 +1099,7 @@ fn sanitize_filename(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
             } else {
                 c
@@ -1229,7 +1238,8 @@ fn read_sqlite_kv(db_path: &Path, prefix: &str) -> Result<HashMap<String, String
 }
 
 /// Imports workspaces & environments from existing macOS/Linux WePost v0.1 or Vela WebKit storage.
-pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'static str), String> {
+pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'static str), String>
+{
     let home = dirs::home_dir().ok_or_else(|| "Cannot resolve home directory".to_string())?;
 
     let sources: [(&'static str, &'static str, PathBuf); 2] = [
@@ -1402,7 +1412,11 @@ mod tests {
 
         let (imported_nodes, imported_envs) = import_workspace_git_dir_with_envs(&dir).unwrap();
         assert_eq!(imported_envs.len(), 1);
-        assert!(imported_nodes.iter().any(|n| n.node_type == "folder" && n.name == "Orders"));
+        assert!(
+            imported_nodes
+                .iter()
+                .any(|n| n.node_type == "folder" && n.name == "Orders")
+        );
         let req = imported_nodes.iter().find(|n| n.is_request()).unwrap();
         assert_eq!(
             req.auth.as_ref().and_then(|a| a.token.as_deref()),
@@ -1442,10 +1456,11 @@ mod tests {
         assert!(recovered);
         assert_eq!(loaded.workspaces[0].name, "New Backup");
 
-        let has_quarantined = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("data.json.corrupt."));
+        let has_quarantined = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("data.json.corrupt.")
+        });
         assert!(has_quarantined);
 
         let _ = fs::remove_dir_all(&dir);

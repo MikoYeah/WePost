@@ -11,8 +11,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use wepost::diff::{diff_responses, format_unified_diff};
-use wepost::exporters::{export_markdown_docs, export_openapi_3, export_postman_v21, export_wepost_json};
-use wepost::flow_runner::{execute_flow, FlowStep};
+use wepost::exporters::{
+    export_markdown_docs, export_openapi_3, export_postman_v21, export_wepost_json,
+};
+use wepost::flow_runner::{FlowStep, execute_flow};
 use wepost::mcp_client::probe_http_mcp_server;
 use wepost::model::{EnvConfig, ProxyConfig, WorkspaceRecord};
 use wepost::security::scan_workspace_secrets;
@@ -277,7 +279,10 @@ async fn main() {
             };
             let findings = scan_workspace_secrets(&ws);
             if findings.is_empty() {
-                println!("OK: No hardcoded secrets detected in workspace `{}`.", ws.name);
+                println!(
+                    "OK: No hardcoded secrets detected in workspace `{}`.",
+                    ws.name
+                );
             } else {
                 for f in &findings {
                     println!(
