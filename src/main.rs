@@ -9,8 +9,8 @@ mod theme;
 mod ui;
 
 use ui::ux_helpers::{
-    find_resp_matches, http_status_hint, inspect_json_line_insight, jsonpath_at_line,
-    matches_fuzzy_or_pinyin, step_match_index, toggle_url_percent_encoding, validate_json_syntax,
+    find_resp_matches, http_status_hint, matches_fuzzy_or_pinyin, step_match_index,
+    toggle_url_percent_encoding, validate_json_syntax,
 };
 use wepost::{
     ai_stream, codegen, curl_import, exporters, flow_runner, grpc_engine, http_engine, i18n,
@@ -14823,20 +14823,6 @@ impl WePostApp {
                         } else {
                             self.resp_search_match_idx.min(match_total - 1) + 1
                         };
-                        let resp_cursor_row = self
-                            .resp_sel_end
-                            .or(self.resp_sel_anchor)
-                            .map(|(r, _)| r);
-                        let resp_jsonpath_str = if lang == "json" {
-                            resp_cursor_row.and_then(|r| jsonpath_at_line(&lines, r))
-                        } else {
-                            None
-                        };
-                        let resp_line_insight = resp_cursor_row
-                            .and_then(|r| lines.get(r))
-                            .and_then(|l| inspect_json_line_insight(l));
-                        let lines_for_fold_all = Arc::clone(&lines);
-                        let is_json_body = lang == "json";
                         div()
                             .flex_1()
                             .min_h_0()
@@ -16345,135 +16331,6 @@ impl WePostApp {
                                         })
                                         .into_any_element()
                                 }
-                            })
-                            .when(resp_jsonpath_str.is_some() || resp_line_insight.is_some() || is_json_body, |d| {
-                                let jp_copy = resp_jsonpath_str.clone().unwrap_or_default();
-                                let has_folds = !self.resp_folded_lines.is_empty();
-                                d.child(
-                                    div()
-                                        .h(px(26.0))
-                                        .px(px(12.0))
-                                        .flex_shrink_0()
-                                        .border_t_1()
-                                        .border_color(theme.border_hairline)
-                                        .bg(theme.bg_subtle)
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .text_size(px(10.5))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .when_some(resp_jsonpath_str, |el, jp| {
-                                                    el.child(
-                                                        div()
-                                                            .id("btn-copy-resp-jsonpath")
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .hover(|s| s.bg(theme.bg_hover))
-                                                            .cursor_pointer()
-                                                            .font_family(FONT_MONO)
-                                                            .text_color(theme.text_secondary)
-                                                            .tooltip(tip_fn("点击复制 JSONPath", None, theme.is_dark))
-                                                            .child(jp)
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    cx.write_to_clipboard(ClipboardItem::new_string(jp_copy.clone()));
-                                                                    this.show_toast("已复制 JSONPath", cx);
-                                                                }),
-                                                            ),
-                                                    )
-                                                })
-                                                .when_some(resp_line_insight, |el, hint| {
-                                                    el.child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(theme.accent_soft)
-                                                            .font_family(FONT_MONO)
-                                                            .text_size(px(10.0))
-                                                            .text_color(theme.accent)
-                                                            .whitespace_nowrap()
-                                                            .child(hint),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .flex_shrink_0()
-                                                .when(is_json_body && line_count <= 2000, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .id("btn-resp-fold-toggle")
-                                                            .px(px(6.0))
-                                                            .py(px(1.5))
-                                                            .rounded(px(4.0))
-                                                            .hover(|s| s.bg(theme.bg_hover))
-                                                            .cursor_pointer()
-                                                            .text_size(px(10.0))
-                                                            .text_color(theme.text_muted)
-                                                            .child(if has_folds { "展开全部" } else { "折叠二级" })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    if !this.resp_folded_lines.is_empty() {
-                                                                        this.resp_folded_lines.clear();
-                                                                    } else {
-                                                                        let ranges = compute_json_fold_ranges(&lines_for_fold_all);
-                                                                        for &start in ranges.keys() {
-                                                                            if start > 0 {
-                                                                                let indent = lines_for_fold_all
-                                                                                    .get(start)
-                                                                                    .map(|l| l.len() - l.trim_start().len())
-                                                                                    .unwrap_or(0);
-                                                                                if indent >= 2 {
-                                                                                    this.resp_folded_lines.insert(start);
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    cx.notify();
-                                                                }),
-                                                            ),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .id("btn-resp-save-file")
-                                                        .px(px(6.0))
-                                                        .py(px(1.5))
-                                                        .rounded(px(4.0))
-                                                        .hover(|s| s.bg(theme.bg_hover))
-                                                        .cursor_pointer()
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme.text_muted)
-                                                        .tooltip(tip_fn("保存响应到文件", Some(format!("{MOD_KEY}⇧S")), theme.is_dark))
-                                                        .child("保存")
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.save_active_response_to_file(cx);
-                                                            }),
-                                                        ),
-                                                ),
-                                        ),
-                                )
                             })
                             .into_any_element()
                     }
