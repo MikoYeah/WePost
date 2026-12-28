@@ -407,6 +407,119 @@ pub struct ProxyProfile {
     pub config: ProxyConfig,
 }
 
+/// Per-request proxy override ("inherit" | "direct" | "profile" | "custom").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestProxyOverride {
+    #[serde(default = "default_req_proxy_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub custom_url: Option<String>,
+}
+
+fn default_req_proxy_mode() -> String {
+    "inherit".to_string()
+}
+
+impl Default for RequestProxyOverride {
+    fn default() -> Self {
+        Self {
+            mode: "inherit".to_string(),
+            profile_id: None,
+            custom_url: None,
+        }
+    }
+}
+
+impl RequestProxyOverride {
+    pub fn is_overridden(&self) -> bool {
+        self.mode != "inherit"
+    }
+
+    /// Parse an inline proxy URL like `http://10.0.0.1:8080`, `socks5://user:pass@127.0.0.1:1080`,
+    /// or bare `10.0.0.1:8080` (defaults to `http`) into a `ProxyConfig`.
+    pub fn parse_custom_url(raw: &str) -> Option<ProxyConfig> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+            let s_low = s.to_ascii_lowercase();
+            let norm = match s_low.as_str() {
+                "http" | "https" | "socks5" | "socks5h" => {
+                    if s_low == "socks5h" {
+                        "socks5".to_string()
+                    } else {
+                        s_low
+                    }
+                }
+                _ => "http".to_string(),
+            };
+            (norm, r)
+        } else {
+            ("http".to_string(), trimmed)
+        };
+        let rest = rest.split('/').next().unwrap_or(rest);
+        let (auth_part, host_port) = match rest.rsplit_once('@') {
+            Some((a, hp)) => (Some(a), hp),
+            None => (None, rest),
+        };
+        let (username, password) = match auth_part {
+            Some(a) => match a.split_once(':') {
+                Some((u, p)) => (u.to_string(), p.to_string()),
+                None => (a.to_string(), String::new()),
+            },
+            None => (String::new(), String::new()),
+        };
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() => (h.to_string(), p.to_string()),
+            _ => (host_port.to_string(), "8080".to_string()),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(ProxyConfig {
+            scheme,
+            host,
+            port,
+            username,
+            password,
+            no_proxy: String::new(),
+        })
+    }
+
+    /// Resolve effective `(proxy_mode, ProxyConfig)` given global settings & saved profiles.
+    pub fn resolve(
+        &self,
+        global_mode: &str,
+        global_cfg: &ProxyConfig,
+        profiles: &[ProxyProfile],
+    ) -> (String, ProxyConfig) {
+        match self.mode.as_str() {
+            "direct" => ("direct".to_string(), ProxyConfig::default()),
+            "profile" => {
+                if let Some(pid) = self.profile_id.as_deref()
+                    && let Some(p) = profiles.iter().find(|p| p.id == pid)
+                {
+                    return ("manual".to_string(), p.config.clone());
+                }
+                (global_mode.to_string(), global_cfg.clone())
+            }
+            "custom" => {
+                if let Some(raw) = self.custom_url.as_deref()
+                    && let Some(cfg) = Self::parse_custom_url(raw)
+                {
+                    return ("manual".to_string(), cfg);
+                }
+                (global_mode.to_string(), global_cfg.clone())
+            }
+            _ => (global_mode.to_string(), global_cfg.clone()),
+        }
+    }
+}
+
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 fn default_schema_version() -> u32 {
@@ -550,6 +663,9 @@ pub struct AppData {
     /// Resizable key-column ratio (0.18..=0.65) in Params/Headers KV tables.
     #[serde(default = "default_kv_key_ratio")]
     pub kv_key_ratio: f32,
+    /// Per-request proxy overrides keyed by request node ID.
+    #[serde(default)]
+    pub request_proxy_overrides: HashMap<String, RequestProxyOverride>,
 }
 
 fn default_kv_key_ratio() -> f32 {
@@ -791,6 +907,7 @@ impl Default for AppData {
             resp_filter_opts: crate::http_engine::JsonFilterOptions::default(),
             skipped_update_version: None,
             kv_key_ratio: default_kv_key_ratio(),
+            request_proxy_overrides: HashMap::new(),
         }
     }
 }

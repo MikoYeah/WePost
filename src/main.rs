@@ -114,6 +114,10 @@ struct WePostApp {
     resp_search_regex: bool,
     resp_search_match_idx: usize,
     closed_tabs_stack: Vec<String>,
+    req_proxy_draft_url: String,
+    req_proxy_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    docs_scroll: ScrollHandle,
+    docs_code_origin_x: std::rc::Rc<std::cell::Cell<f32>>,
     active_folder_id: Option<String>,
     tab_focus_group: TabFocusGroup,
     resp_wrap: bool,
@@ -506,6 +510,10 @@ impl WePostApp {
             resp_search_regex: false,
             resp_search_match_idx: 0,
             closed_tabs_stack: Vec::new(),
+            req_proxy_draft_url: String::new(),
+            req_proxy_btn_pos: std::rc::Rc::new(std::cell::Cell::new((900.0, 130.0))),
+            docs_scroll: ScrollHandle::new(),
+            docs_code_origin_x: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             active_folder_id: None,
             tab_focus_group: TabFocusGroup::OpenTabs,
             resp_wrap: true,
@@ -3648,8 +3656,18 @@ impl WePostApp {
 
         let env = self.active_env().cloned();
         let post_script = node.post_script.clone().unwrap_or_default();
-        let proxy_mode = self.data.proxy_mode.clone();
-        let proxy_config = self.data.proxy_config.clone();
+        let (proxy_mode, proxy_config) = self
+            .data
+            .request_proxy_overrides
+            .get(&req_id)
+            .map(|ov| {
+                ov.resolve(
+                    &self.data.proxy_mode,
+                    &self.data.proxy_config,
+                    &self.data.proxy_profiles,
+                )
+            })
+            .unwrap_or_else(|| (self.data.proxy_mode.clone(), self.data.proxy_config.clone()));
         let cookies = self.data.cookies.clone();
         let rt = Arc::clone(&self.rt);
         let is_plugin = node.method_str().eq_ignore_ascii_case("PLUGIN");
@@ -5426,6 +5444,7 @@ impl WePostApp {
             ActiveField::None => None,
             ActiveField::Search => Some(self.search_query.clone()),
             ActiveField::RespSearch => Some(self.resp_search.clone()),
+            ActiveField::ReqProxyUrl => Some(self.req_proxy_draft_url.clone()),
             ActiveField::CmdPalette => Some(self.cmd_query.clone()),
             ActiveField::PluginConfig(pid, fkey) => self
                 .plugins
@@ -5676,6 +5695,7 @@ impl WePostApp {
             ActiveField::None => {}
             ActiveField::Search => f(&mut self.search_query),
             ActiveField::RespSearch => f(&mut self.resp_search),
+            ActiveField::ReqProxyUrl => f(&mut self.req_proxy_draft_url),
             ActiveField::CmdPalette => {
                 f(&mut self.cmd_query);
                 self.cmd_selected_idx = 0;
@@ -7318,6 +7338,33 @@ impl WePostApp {
                 cx.notify();
             }
             "enter" => {
+                if self.active_field == ActiveField::ReqProxyUrl {
+                    if let Some(rid) = self.active_req_id.clone() {
+                        let raw = self.req_proxy_draft_url.trim().to_string();
+                        if raw.is_empty() {
+                            self.data.request_proxy_overrides.remove(&rid);
+                            self.show_toast("已恢复跟随全局代理", cx);
+                        } else if model::RequestProxyOverride::parse_custom_url(&raw).is_some() {
+                            self.data.request_proxy_overrides.insert(
+                                rid,
+                                model::RequestProxyOverride {
+                                    mode: "custom".to_string(),
+                                    profile_id: None,
+                                    custom_url: Some(raw.clone()),
+                                },
+                            );
+                            self.show_toast(format!("已为此接口启用独立代理: {raw}"), cx);
+                        } else {
+                            self.show_toast("代理地址格式无效，示例: http://127.0.0.1:7890", cx);
+                            return;
+                        }
+                        self.persist();
+                        self.popup_menu = PopupMenu::None;
+                        self.active_field = ActiveField::None;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if self.active_field == ActiveField::RespSearch {
                     self.jump_resp_search_match(!ks.modifiers.shift, cx);
                     return;
@@ -8876,6 +8923,111 @@ impl WePostApp {
                                             }),
                                         ),
                                 )
+                            })
+                            .child({
+                                let cur_ov = self
+                                    .data
+                                    .request_proxy_overrides
+                                    .get(&req.id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let is_ov = cur_ov.is_overridden();
+                                let proxy_open = self.popup_menu == PopupMenu::ReqProxy;
+                                let pos_cell = self.req_proxy_btn_pos.clone();
+                                let draft_init = cur_ov.custom_url.clone().unwrap_or_default();
+                                let tip_title = match cur_ov.mode.as_str() {
+                                    "direct" => {
+                                        "接口独立设置：强制直连（绕过全局代理）".to_string()
+                                    }
+                                    "profile" => {
+                                        let pname = cur_ov
+                                            .profile_id
+                                            .as_deref()
+                                            .and_then(|pid| {
+                                                self.data
+                                                    .proxy_profiles
+                                                    .iter()
+                                                    .find(|p| p.id == pid)
+                                                    .map(|p| p.name.as_str())
+                                            })
+                                            .unwrap_or("预设代理");
+                                        format!("接口独立代理：{pname}")
+                                    }
+                                    "custom" => format!(
+                                        "接口独立代理：{}",
+                                        cur_ov.custom_url.as_deref().unwrap_or("")
+                                    ),
+                                    _ => "接口独立代理（当前跟随全局）".to_string(),
+                                };
+                                div()
+                                    .id("btn-req-proxy-override")
+                                    .relative()
+                                    .w(px(28.0))
+                                    .h(px(30.0))
+                                    .rounded(r_sm)
+                                    .flex_shrink_0()
+                                    .bg(if proxy_open || is_ov {
+                                        theme.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(theme.bg_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(tip_fn(tip_title, None, theme.is_dark))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                let rx: f32 =
+                                                    (bounds.origin.x + bounds.size.width).into();
+                                                let by: f32 =
+                                                    (bounds.origin.y + bounds.size.height).into();
+                                                pos_cell.set((rx, by + 6.0));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(icon_svg(
+                                        "icons/globe.svg",
+                                        px(13.5),
+                                        if proxy_open || is_ov {
+                                            theme.accent
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .when(is_ov, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(5.0))
+                                                .right(px(4.5))
+                                                .w(px(4.5))
+                                                .h(px(4.5))
+                                                .rounded_full()
+                                                .bg(theme.accent),
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.popup_menu == PopupMenu::ReqProxy {
+                                                this.popup_menu = PopupMenu::None;
+                                                if this.active_field == ActiveField::ReqProxyUrl {
+                                                    this.active_field = ActiveField::None;
+                                                }
+                                            } else {
+                                                this.req_proxy_draft_url = draft_init.clone();
+                                                this.popup_menu = PopupMenu::ReqProxy;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
                             })
                             .child(
                                 div()
@@ -10971,6 +11123,7 @@ impl WePostApp {
                             .min_h(px(240.0))
                             .px(px(16.0))
                             .py(px(14.0))
+                            .overflow_x_scroll()
                             .bg(theme.bg_input)
                             .cursor_text()
                             .font_family(FONT_MONO)
@@ -12921,14 +13074,8 @@ impl WePostApp {
                                                                         }
                                                                     }
                                                                     DocsMode::Edit => {
-                                                                        let last_idx = this
-                                                                            .docs_lines()
-                                                                            .len()
-                                                                            .saturating_sub(1);
                                                                         this.set_active_field(
-                                                                            ActiveField::DocsLine(
-                                                                                last_idx,
-                                                                            ),
+                                                                            ActiveField::Docs,
                                                                         );
                                                                     }
                                                                 }
@@ -13015,97 +13162,270 @@ impl WePostApp {
                             .into_any_element(),
 
                         DocsMode::Edit => {
-                            // Borderless, line-numbered Markdown source editor — click any line to edit directly
-                            let _ = docs_focused;
-                            let src_lines = self.docs_lines();
-                            let last_idx = src_lines.len().saturating_sub(1);
-                            let is_empty_doc = src_lines.len() == 1
-                                && src_lines[0].is_empty()
-                                && !matches!(self.active_field, ActiveField::DocsLine(_));
+                            // Full multi-line selectable Markdown source editor with H/V scrollbars
+                            let docs_full = req.docs.clone().unwrap_or_default();
+                            let src_lines: Vec<String> = if docs_full.is_empty() {
+                                vec![String::new()]
+                            } else {
+                                docs_full.split('\n').map(str::to_string).collect()
+                            };
+                            let total_chars = docs_full.chars().count();
+                            let is_empty_doc = docs_full.is_empty() && !docs_focused;
+                            let sel_range = if docs_focused {
+                                self.body_selection_range()
+                                    .map(|(s, e)| (s.min(total_chars), e.min(total_chars)))
+                            } else {
+                                None
+                            };
+                            let caret_pos = if docs_focused {
+                                Some(self.cursor_pos.min(total_chars))
+                            } else {
+                                None
+                            };
+                            let sel_bg = theme.accent_ring;
+                            let caret_col_color = theme.accent;
+                            let docs_origin_paint = self.docs_code_origin_x.clone();
+                            let docs_origin_hit = self.docs_code_origin_x.clone();
+                            let max_line_px = src_lines
+                                .iter()
+                                .map(|l| estimate_code_line_px(l, 12.5))
+                                .fold(0.0_f32, f32::max);
+                            let content_min_w = 26.0 + 12.0 + max_line_px + 48.0;
+
+                            let mut line_rows: Vec<gpui::AnyElement> =
+                                Vec::with_capacity(src_lines.len());
+                            let mut offset = 0usize;
+                            for (li, line) in src_lines.into_iter().enumerate() {
+                                let line_len = line.chars().count();
+                                let line_start = offset;
+                                let line_end = line_start + line_len;
+                                offset = line_end + 1;
+
+                                let line_caret = caret_pos.and_then(|p| {
+                                    if p >= line_start && p <= line_end {
+                                        Some(p - line_start)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let line_sel = sel_range.and_then(|(s, e)| {
+                                    let a = s.max(line_start);
+                                    let b = e.min(line_end);
+                                    if a < b {
+                                        Some((a - line_start, b - line_start))
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let line_for_down = line.clone();
+                                let line_for_move = line.clone();
+                                let ox_down = docs_origin_hit.clone();
+                                let ox_move = docs_origin_hit.clone();
+
+                                let content_el: gpui::AnyElement =
+                                    if let Some((sa, sb)) = line_sel {
+                                        let pre: String = line.chars().take(sa).collect();
+                                        let mid: String =
+                                            line.chars().skip(sa).take(sb - sa).collect();
+                                        let post: String = line.chars().skip(sb).collect();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .text_color(theme.text_primary)
+                                            .child(pre)
+                                            .child(div().bg(sel_bg).rounded(px(2.0)).child(mid))
+                                            .child(post)
+                                            .into_any_element()
+                                    } else if let Some(cc) = line_caret {
+                                        let pre: String = line.chars().take(cc).collect();
+                                        let post: String = line.chars().skip(cc).collect();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .text_color(theme.text_primary)
+                                            .child(pre)
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(15.0))
+                                                    .rounded(px(1.0))
+                                                    .bg(caret_col_color),
+                                            )
+                                            .child(post)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .whitespace_nowrap()
+                                            .child(render_markdown_source_line(&line, theme))
+                                            .into_any_element()
+                                    };
+
+                                line_rows.push(
+                                    div()
+                                        .id(SharedString::from(format!("md-src-line-{li}")))
+                                        .w_full()
+                                        .min_h(px(22.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
+                                                    let scroll_x: f32 =
+                                                        this.docs_scroll.offset().x.into();
+                                                    let mx: f32 = ev.position.x.into();
+                                                    let text_left = ox_down.get() + 18.0 + 26.0 + 12.0 + scroll_x;
+                                                    let rel_x = (mx - text_left).max(0.0);
+                                                    let col = x_to_char_col_sized(
+                                                        &line_for_down,
+                                                        rel_x,
+                                                        12.5,
+                                                    );
+                                                    this.active_field = ActiveField::Docs;
+                                                    if ev.click_count >= 2 {
+                                                        let (ws, we) =
+                                                            word_bounds_at(&line_for_down, col);
+                                                        this.body_sel_anchor =
+                                                            Some(line_start + ws);
+                                                        this.body_sel_end = Some(line_start + we);
+                                                        this.cursor_pos = line_start + we;
+                                                        this.body_selecting = false;
+                                                    } else {
+                                                        let target = line_start + col;
+                                                        this.cursor_pos = target;
+                                                        this.body_sel_anchor = Some(target);
+                                                        this.body_sel_end = Some(target);
+                                                        this.body_selecting = true;
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_move(cx.listener(
+                                            move |this, ev: &MouseMoveEvent, _, cx| {
+                                                if this.body_selecting
+                                                    && this.active_field == ActiveField::Docs
+                                                {
+                                                    let scroll_x: f32 =
+                                                        this.docs_scroll.offset().x.into();
+                                                    let mx: f32 = ev.position.x.into();
+                                                    let text_left = ox_move.get() + 18.0 + 26.0 + 12.0 + scroll_x;
+                                                    let rel_x = (mx - text_left).max(0.0);
+                                                    let col = x_to_char_col_sized(
+                                                        &line_for_move,
+                                                        rel_x,
+                                                        12.5,
+                                                    );
+                                                    let target = line_start + col;
+                                                    this.body_sel_end = Some(target);
+                                                    this.cursor_pos = target;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(26.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_size(px(10.5))
+                                                .text_color(if line_caret.is_some() {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(format!("{}", li + 1)),
+                                        )
+                                        .child(content_el)
+                                        .into_any_element(),
+                                );
+                            }
+
                             div()
-                                .id("req-docs-editor")
+                                .relative()
                                 .flex_1()
                                 .w_full()
                                 .min_w_0()
                                 .min_h_0()
-                                .px(px(18.0))
-                                .py(px(14.0))
-                                .when(!theme.is_soft_style, |d| d.bg(theme.bg_surface))
-                                .overflow_y_scroll()
-                                .overflow_x_hidden()
-                                .cursor_text()
-                                .font_family(FONT_MONO)
-                                .text_size(px(12.5))
-                                .line_height(px(22.0))
                                 .flex()
                                 .flex_col()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_active_field(ActiveField::DocsLine(last_idx));
-                                        cx.notify();
-                                    }),
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            let left: f32 = bounds.origin.x.into();
+                                            docs_origin_paint.set(left);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
                                 )
                                 .child(
                                     div()
+                                        .id("req-docs-editor")
+                                        .track_scroll(&self.docs_scroll)
+                                        .on_scroll(cx.listener(|this, _, _, cx| {
+                                            this.touch_scrollbar("req-docs", cx);
+                                        }))
+                                        .flex_1()
                                         .w_full()
-                                        .when(self.docs_expanded, |d| d.max_w(px(860.0)).mx_auto())
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .px(px(18.0))
+                                        .py(px(14.0))
+                                        .when(!theme.is_soft_style, |d| d.bg(theme.bg_surface))
+                                        .overflow_scroll()
+                                        .cursor_text()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(12.5))
+                                        .line_height(px(22.0))
                                         .flex()
                                         .flex_col()
-                                        .when(is_empty_doc, |d| {
-                                            d.text_color(theme.text_muted)
-                                                .child("# 接口说明\n\n点击此处编写 Markdown 文档...")
-                                        })
-                                        .when(!is_empty_doc, |d| {
-                                            d.children(src_lines.into_iter().enumerate().map(
-                                                |(li, line)| {
-                                                    let is_line_focused = self.active_field
-                                                        == ActiveField::DocsLine(li);
-                                                    let line_el = if is_line_focused {
-                                                        self.render_with_caret_el(&line, true, cx)
-                                                    } else {
-                                                        render_markdown_source_line(&line, theme)
-                                                    };
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "md-src-line-{li}"
-                                                        )))
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_start()
-                                                        .gap(px(12.0))
-                                                        .cursor_text()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                window.focus(&this.focus_handle, cx);
-                                                                this.set_active_field(
-                                                                    ActiveField::DocsLine(li),
-                                                                );
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w(px(26.0))
-                                                                .flex_shrink_0()
-                                                                .text_right()
-                                                                .text_size(px(10.5))
-                                                                .text_color(if is_line_focused {
-                                                                    theme.accent
-                                                                } else {
-                                                                    theme.text_muted
-                                                                })
-                                                                .child(format!("{}", li + 1)),
-                                                        )
-                                                        .child(line_el)
-                                                },
-                                            ))
-                                        }),
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                window.focus(&this.focus_handle, cx);
+                                                this.active_field = ActiveField::Docs;
+                                                this.cursor_pos = total_chars;
+                                                this.body_sel_anchor = Some(total_chars);
+                                                this.body_sel_end = Some(total_chars);
+                                                this.body_selecting = false;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(content_min_w))
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .when(is_empty_doc, |d| {
+                                                    d.text_color(theme.text_muted).child(
+                                                        "# 接口说明\n\n点击此处编写 Markdown 文档...",
+                                                    )
+                                                })
+                                                .when(!is_empty_doc, |d| d.children(line_rows)),
+                                        ),
                                 )
+                                .child(self.render_v_scrollbar(
+                                    "req-docs",
+                                    &self.docs_scroll,
+                                    theme,
+                                    cx,
+                                ))
+                                .child(self.render_h_scrollbar(
+                                    "req-docs",
+                                    &self.docs_scroll,
+                                    theme,
+                                    cx,
+                                ))
                                 .into_any_element()
                         }
                     })
@@ -21631,6 +21951,355 @@ impl WePostApp {
                                         }),
                                     )
                             }),
+                    ))
+                    .into_any_element()
+            }
+
+            PopupMenu::ReqProxy => {
+                let (rx, by) = self.req_proxy_btn_pos.get();
+                let rid_opt = self.active_req_id.clone();
+                let cur_ov = rid_opt
+                    .as_deref()
+                    .and_then(|rid| self.data.request_proxy_overrides.get(rid))
+                    .cloned()
+                    .unwrap_or_default();
+                let global_label = match self.data.proxy_mode.as_str() {
+                    "direct" => "直连",
+                    "manual" => "手动代理",
+                    _ => "系统代理",
+                };
+                let profiles = self.data.proxy_profiles.clone();
+                let input_focused = self.active_field == ActiveField::ReqProxyUrl;
+
+                div()
+                    .id("popup-req-proxy")
+                    .occlude()
+                    .absolute()
+                    .top(px(by))
+                    .left(px((rx - 220.0).max(12.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(animate_popover(
+                        "anim-popup-req-proxy",
+                        div()
+                            .w(px(260.0))
+                            .p(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .shadow(shadow_popover(theme))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("req-proxy-opt-inherit")
+                                    .h(px(28.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(if cur_ov.mode == "inherit" {
+                                        theme.bg_subtle
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(if cur_ov.mode == "inherit" {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.text_primary)
+                                            .child(format!("跟随全局（{global_label}）")),
+                                    )
+                                    .when(cur_ov.mode == "inherit", |d| {
+                                        d.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(rid) = this.active_req_id.clone() {
+                                                this.data.request_proxy_overrides.remove(&rid);
+                                                this.persist();
+                                                this.show_toast("已恢复跟随全局代理", cx);
+                                            }
+                                            this.popup_menu = PopupMenu::None;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("req-proxy-opt-direct")
+                                    .h(px(28.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(if cur_ov.mode == "direct" {
+                                        theme.bg_subtle
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(if cur_ov.mode == "direct" {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.text_primary)
+                                            .child("强制直连（不走代理）"),
+                                    )
+                                    .when(cur_ov.mode == "direct", |d| {
+                                        d.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(rid) = this.active_req_id.clone() {
+                                                this.data.request_proxy_overrides.insert(
+                                                    rid,
+                                                    model::RequestProxyOverride {
+                                                        mode: "direct".to_string(),
+                                                        profile_id: None,
+                                                        custom_url: None,
+                                                    },
+                                                );
+                                                this.persist();
+                                                this.show_toast("已为此接口设为强制直连", cx);
+                                            }
+                                            this.popup_menu = PopupMenu::None;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .children(profiles.into_iter().map(|prof| {
+                                let sel = cur_ov.mode == "profile"
+                                    && cur_ov.profile_id.as_deref() == Some(prof.id.as_str());
+                                let pid = prof.id.clone();
+                                let pname = prof.name.clone();
+                                let subtitle = format!(
+                                    "{}://{}:{}",
+                                    prof.config.scheme, prof.config.host, prof.config.port
+                                );
+                                div()
+                                    .id(SharedString::from(format!("req-proxy-prof-{}", prof.id)))
+                                    .h(px(28.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(if sel {
+                                        theme.bg_subtle
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .tooltip(tip_fn(subtitle, None, theme.is_dark))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child(prof.name),
+                                    )
+                                    .when(sel, |d| {
+                                        d.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(rid) = this.active_req_id.clone() {
+                                                this.data.request_proxy_overrides.insert(
+                                                    rid,
+                                                    model::RequestProxyOverride {
+                                                        mode: "profile".to_string(),
+                                                        profile_id: Some(pid.clone()),
+                                                        custom_url: None,
+                                                    },
+                                                );
+                                                this.persist();
+                                                this.show_toast(
+                                                    format!("已为此接口切换代理：{pname}"),
+                                                    cx,
+                                                );
+                                            }
+                                            this.popup_menu = PopupMenu::None;
+                                            this.active_field = ActiveField::None;
+                                            cx.notify();
+                                        }),
+                                    )
+                            }))
+                            .child(
+                                div()
+                                    .my(px(3.0))
+                                    .mx(px(4.0))
+                                    .h(px(1.0))
+                                    .bg(theme.border_hairline),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .pb(px(2.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("自定义代理（http / socks5）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .id("req-proxy-custom-input")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(26.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(5.5))
+                                                    .bg(theme.bg_input)
+                                                    .border_1()
+                                                    .border_color(if input_focused {
+                                                        theme.border_focus
+                                                    } else {
+                                                        theme.border_subtle
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_text()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .child(
+                                                                self.render_with_caret_or_placeholder(
+                                                                    &self.req_proxy_draft_url,
+                                                                    "http://127.0.0.1:7890",
+                                                                    input_focused,
+                                                                    theme,
+                                                                    cx,
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            window.focus(&this.focus_handle, cx);
+                                                            this.set_active_field(
+                                                                ActiveField::ReqProxyUrl,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-req-proxy-apply")
+                                                    .h(px(26.0))
+                                                    .px(px(9.0))
+                                                    .rounded(px(5.5))
+                                                    .bg(theme.accent)
+                                                    .hover(|s| s.bg(theme.accent_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(gpui::white())
+                                                    .child("应用")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(rid) =
+                                                                this.active_req_id.clone()
+                                                            {
+                                                                let raw = this
+                                                                    .req_proxy_draft_url
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if raw.is_empty() {
+                                                                    this.data
+                                                                        .request_proxy_overrides
+                                                                        .remove(&rid);
+                                                                    this.show_toast(
+                                                                        "已恢复跟随全局代理",
+                                                                        cx,
+                                                                    );
+                                                                } else if model::RequestProxyOverride::parse_custom_url(&raw)
+                                                                    .is_some()
+                                                                {
+                                                                    this.data
+                                                                        .request_proxy_overrides
+                                                                        .insert(
+                                                                            rid,
+                                                                            model::RequestProxyOverride {
+                                                                                mode: "custom"
+                                                                                    .to_string(),
+                                                                                profile_id: None,
+                                                                                custom_url: Some(
+                                                                                    raw.clone(),
+                                                                                ),
+                                                                            },
+                                                                        );
+                                                                    this.show_toast(
+                                                                        format!(
+                                                                            "已为此接口启用独立代理: {raw}"
+                                                                        ),
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    this.show_toast(
+                                                                        "代理地址格式无效，示例: http://127.0.0.1:7890",
+                                                                        cx,
+                                                                    );
+                                                                    return;
+                                                                }
+                                                                this.persist();
+                                                                this.popup_menu = PopupMenu::None;
+                                                                this.active_field =
+                                                                    ActiveField::None;
+                                                                cx.notify();
+                                                            }
+                                                        }),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
                     ))
                     .into_any_element()
             }

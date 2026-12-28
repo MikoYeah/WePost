@@ -79,6 +79,7 @@ pub enum PopupMenu {
     SidebarAdd,
     PluginPicker,
     RespFilter,
+    ReqProxy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +117,7 @@ pub enum ActiveField {
     None,
     Search,
     RespSearch,
+    ReqProxyUrl,
     CmdPalette,
     ReqName,
     Url,
