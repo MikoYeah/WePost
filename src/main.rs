@@ -13563,10 +13563,7 @@ impl WePostApp {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .min_w_0()
                             .flex_shrink_0()
-                            .max_w(px(268.0))
-                            .overflow_hidden()
                             .child(match &state {
                                 ResponseState::Success(res) => {
                                     let lang = &self.data.language;
@@ -13648,30 +13645,51 @@ impl WePostApp {
                                                     }),
                                                 ),
                                         )
+                                        .child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(12.0))
+                                                .mx(px(2.0))
+                                                .bg(theme.border_hairline)
+                                                .flex_shrink_0(),
+                                        )
                                         .child({
-                                            let hidden_cnt = if self.resp_hide_empty && !self.resp_raw_mode {
+                                            let hidden_cnt = if self.resp_hide_empty
+                                                && !self.resp_raw_mode
+                                            {
                                                 self.active_req_id
                                                     .as_deref()
-                                                    .and_then(|rid| self.filtered_response_for(rid, &res.body))
+                                                    .and_then(|rid| {
+                                                        self.filtered_response_for(rid, &res.body)
+                                                    })
                                                     .map(|(_, _, h)| h)
                                                     .unwrap_or(0)
                                             } else {
                                                 0
                                             };
-                                            let hide_on = self.resp_hide_empty && !self.resp_raw_mode;
-                                            let btn_label = if hide_on && hidden_cnt > 0 {
-                                                format!(
-                                                    "{} -{}",
-                                                    tr(lang, "去空", "Compact"),
-                                                    hidden_cnt
-                                                )
+                                            let hide_on =
+                                                self.resp_hide_empty && !self.resp_raw_mode;
+                                            let tip_title = if hide_on {
+                                                if hidden_cnt > 0 {
+                                                    format!(
+                                                        "已隐藏 {hidden_cnt} 个空值/null（点击恢复全部）"
+                                                    )
+                                                } else {
+                                                    "隐藏空值已开启（点击恢复全部）".to_string()
+                                                }
                                             } else {
-                                                tr(lang, "去空", "Hide Empty").to_string()
+                                                tr(
+                                                    lang,
+                                                    "隐藏空值与 null（保留 false 与 0）",
+                                                    "Hide empty & null fields (keeps false & 0)",
+                                                )
+                                                .to_string()
                                             };
                                             div()
                                                 .id("btn-resp-hide-empty")
+                                                .w(px(22.0))
                                                 .h(px(22.0))
-                                                .px(px(6.5))
+                                                .flex_shrink_0()
                                                 .rounded(px(theme.radius_sm))
                                                 .bg(if hide_on {
                                                     theme.accent_soft
@@ -13683,38 +13701,55 @@ impl WePostApp {
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .text_size(px(10.5))
-                                                .font_weight(if hide_on {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if hide_on {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_muted
-                                                })
-                                                .whitespace_nowrap()
-                                                .tooltip(tip_fn(
-                                                    tr(
-                                                        lang,
-                                                        "隐藏 JSON 中的 null、空字符串、空数组和空对象（保留 false 与 0）",
-                                                        "Hide null, empty strings, empty arrays & empty objects (keeps false and 0)",
-                                                    ),
-                                                    None,
-                                                    theme.is_dark,
+                                                .tooltip(tip_fn(tip_title, None, theme.is_dark))
+                                                .child(icon_svg(
+                                                    "icons/filter.svg",
+                                                    px(12.0),
+                                                    if hide_on {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
                                                 ))
-                                                .child(btn_label)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.resp_tab = RespTab::Body;
                                                         this.resp_raw_mode = false;
-                                                        this.resp_hide_empty = !this.resp_hide_empty;
+                                                        this.resp_hide_empty =
+                                                            !this.resp_hide_empty;
                                                         this.resp_sel_anchor = None;
                                                         this.resp_sel_end = None;
                                                         this.resp_folded_lines.clear();
+                                                        if this.resp_hide_empty {
+                                                            let cnt = this
+                                                                .active_req_id
+                                                                .as_deref()
+                                                                .and_then(|rid| {
+                                                                    let ResponseState::Success(r) =
+                                                                        this.responses.get(rid)?
+                                                                    else {
+                                                                        return None;
+                                                                    };
+                                                                    this.filtered_response_for(
+                                                                        rid, &r.body,
+                                                                    )
+                                                                    .map(|(_, _, h)| h)
+                                                                })
+                                                                .unwrap_or(0);
+                                                            this.show_toast(
+                                                                format!(
+                                                                    "已隐藏 {cnt} 个空值与 null 字段"
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            this.show_toast(
+                                                                "已恢复完整 JSON 响应",
+                                                                cx,
+                                                            );
+                                                        }
                                                         cx.notify();
                                                     }),
                                                 )
@@ -13724,6 +13759,7 @@ impl WePostApp {
                                                 .id("btn-resp-header-search")
                                                 .w(px(22.0))
                                                 .h(px(22.0))
+                                                .flex_shrink_0()
                                                 .rounded(px(theme.radius_sm))
                                                 .bg(if self.resp_search_open || !self.resp_search.is_empty() {
                                                     theme.accent_soft
@@ -13772,6 +13808,7 @@ impl WePostApp {
                                                 .id("btn-resp-header-wrap")
                                                 .w(px(22.0))
                                                 .h(px(22.0))
+                                                .flex_shrink_0()
                                                 .rounded(px(theme.radius_sm))
                                                 .bg(if self.data.code_word_wrap {
                                                     theme.accent_soft
@@ -13829,6 +13866,7 @@ impl WePostApp {
                                                 .id("btn-resp-header-copy")
                                                 .w(px(22.0))
                                                 .h(px(22.0))
+                                                .flex_shrink_0()
                                                 .rounded(px(theme.radius_sm))
                                                 .hover(|s| s.bg(theme.bg_hover))
                                                 .flex()
