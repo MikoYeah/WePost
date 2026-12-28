@@ -130,14 +130,14 @@ impl WePostApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let res = std::fs::write(&path, xml);
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     let _ = this.update(cx, |app, cx| match res {
                         Ok(()) => app.show_toast("已导出 JUnit XML（同时已复制到剪贴板）", cx),
                         Err(e) => app.show_toast(format!("写入 JUnit XML 失败: {e}"), cx),
                     });
                 });
             } else {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     let _ = this.update(cx, |app, cx| {
                         app.show_toast("已复制 JUnit XML 报告到剪贴板", cx);
                     });

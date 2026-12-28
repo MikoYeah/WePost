@@ -46,10 +46,10 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let padded = format!("{clean}{}", "=".repeat(pad));
     let bytes = padded.as_bytes();
 
-    if let Some(first_eq) = bytes.iter().position(|&b| b == b'=') {
-        if first_eq < bytes.len() - 2 || !bytes[first_eq..].iter().all(|&b| b == b'=') {
-            return Err("无效 Base64 填充位置".to_string());
-        }
+    if let Some(first_eq) = bytes.iter().position(|&b| b == b'=')
+        && (first_eq < bytes.len() - 2 || !bytes[first_eq..].iter().all(|&b| b == b'='))
+    {
+        return Err("无效 Base64 填充位置".to_string());
     }
 
     let mut out = Vec::with_capacity(padded.len() * 3 / 4);

@@ -2881,11 +2881,16 @@ pub async fn run_load_benchmark(
 }
 
 /// Per-type JSON empty-value filter switches (always preserves `false` and `0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JsonFilterOptions {
+    #[serde(default)]
     pub hide_null: bool,
+    #[serde(default)]
     pub hide_empty_string: bool,
+    #[serde(default)]
     pub hide_empty_array: bool,
+    #[serde(default)]
     pub hide_empty_object: bool,
 }
 

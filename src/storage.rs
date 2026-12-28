@@ -20,20 +20,20 @@ pub fn app_data_dir() -> PathBuf {
         }
     }
     // 2. Portable mode: check next to executable (and outside `.app` bundle on macOS)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if parent.join("wepost-portable").exists() {
-                return parent.join("wepost-data");
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(app_bundle) = exe
-                .ancestors()
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-                && let Some(bundle_parent) = app_bundle.parent()
-                && bundle_parent.join("wepost-portable").exists()
-            {
-                return bundle_parent.join("wepost-data");
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        if parent.join("wepost-portable").exists() {
+            return parent.join("wepost-data");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(app_bundle) = exe
+            .ancestors()
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            && let Some(bundle_parent) = app_bundle.parent()
+            && bundle_parent.join("wepost-portable").exists()
+        {
+            return bundle_parent.join("wepost-data");
         }
     }
     dirs::data_dir()
@@ -243,10 +243,10 @@ static LAST_STORAGE_WARNINGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn push_storage_warning(msg: String) {
     let lock = LAST_STORAGE_WARNINGS.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut list) = lock.lock() {
-        if list.len() < 16 {
-            list.push(msg);
-        }
+    if let Ok(mut list) = lock.lock()
+        && list.len() < 16
+    {
+        list.push(msg);
     }
 }
 
@@ -553,10 +553,9 @@ fn async_saver() -> &'static Arc<AsyncSaveState> {
                         .take();
                     if let Some((seq, data)) = item
                         && seq > COMMITTED_SEQ.load(Ordering::SeqCst)
+                        && let Err(e) = save_app_data(&data)
                     {
-                        if let Err(e) = save_app_data(&data) {
-                            eprintln!("[WePost storage] Async save error: {e}");
-                        }
+                        eprintln!("[WePost storage] Async save error: {e}");
                     }
 
                     let ui_item = worker_state

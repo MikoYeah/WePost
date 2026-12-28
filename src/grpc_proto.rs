@@ -705,10 +705,9 @@ fn parse_proto_recursive(
             && !line.starts_with('}')
             && let Some(field) = parse_proto_field_def(line, &package, Some(&msg_name))
             && let Some(msg) = schema.messages.get_mut(&msg_name)
+            && !msg.fields.iter().any(|f| f.number == field.number)
         {
-            if !msg.fields.iter().any(|f| f.number == field.number) {
-                msg.fields.push(field);
-            }
+            msg.fields.push(field);
         }
 
         for ch in line.chars() {

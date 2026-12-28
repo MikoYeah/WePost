@@ -46,10 +46,11 @@ static VAULT_WARNINGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn record_vault_warning(msg: String) {
     let lock = VAULT_WARNINGS.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut list) = lock.lock() {
-        if list.len() < 32 && !list.iter().any(|existing| existing == &msg) {
-            list.push(msg);
-        }
+    if let Ok(mut list) = lock.lock()
+        && list.len() < 32
+        && !list.iter().any(|existing| existing == &msg)
+    {
+        list.push(msg);
     }
 }
 

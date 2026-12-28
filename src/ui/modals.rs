@@ -995,6 +995,42 @@ impl WePostApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
+                                    .when(!is_busy && has_update, |d| {
+                                        let skip_ver = self
+                                            .update_available
+                                            .as_ref()
+                                            .map(|u| u.tag.clone())
+                                            .unwrap_or_default();
+                                        d.child(
+                                            div()
+                                                .id("btn-upd-skip-ver")
+                                                .h(px(29.0))
+                                                .px(px(11.0))
+                                                .rounded(px(6.5))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(lang, "跳过此版本", "Skip Version"))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.skipped_update_version =
+                                                            Some(skip_ver.clone());
+                                                        this.update_modal_open = false;
+                                                        this.persist();
+                                                        this.show_toast(
+                                                            format!("已跳过 v{skip_ver}"),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                    })
                                     .when(!is_busy, |d| {
                                         d.child(
                                             div()

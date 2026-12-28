@@ -119,11 +119,13 @@ fn split_comparison_op(expr: &str) -> Option<(&str, CondOp, &str)> {
             continue;
         }
         // Skip `{{...}}` template placeholders when scanning for operators
-        if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = expr[i + 2..].find("}}") {
-                i += 4 + end_rel;
-                continue;
-            }
+        if b == b'{'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(end_rel) = expr[i + 2..].find("}}")
+        {
+            i += 4 + end_rel;
+            continue;
         }
         let rest_bytes = &bytes[i..];
         if rest_bytes.starts_with(b"!=") {

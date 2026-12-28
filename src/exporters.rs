@@ -415,19 +415,19 @@ fn normalize_openapi_path(raw_path: &str) -> (String, Vec<String>) {
                     continue;
                 }
             }
-        } else if bytes[i] == b'{' {
-            if let Some(end_rel) = raw_path[i + 1..].find('}') {
-                let name = raw_path[i + 1..i + 1 + end_rel].trim();
-                if !name.is_empty() && !name.contains('/') && !name.contains('{') {
-                    out.push('{');
-                    out.push_str(name);
-                    out.push('}');
-                    if seen.insert(name.to_string()) {
-                        vars.push(name.to_string());
-                    }
-                    i += 2 + end_rel;
-                    continue;
+        } else if bytes[i] == b'{'
+            && let Some(end_rel) = raw_path[i + 1..].find('}')
+        {
+            let name = raw_path[i + 1..i + 1 + end_rel].trim();
+            if !name.is_empty() && !name.contains('/') && !name.contains('{') {
+                out.push('{');
+                out.push_str(name);
+                out.push('}');
+                if seen.insert(name.to_string()) {
+                    vars.push(name.to_string());
                 }
+                i += 2 + end_rel;
+                continue;
             }
         }
         let ch = raw_path[i..].chars().next().unwrap();

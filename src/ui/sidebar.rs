@@ -268,6 +268,39 @@ impl WePostApp {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .when(self.active_req_id.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-locate-active-req")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(r_sm)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(tip_fn(
+                                            "定位当前接口",
+                                            Some(format!("{MOD_KEY}⇧L")),
+                                            theme.is_dark,
+                                        ))
+                                        .child(icon_svg(
+                                            "icons/crosshair.svg",
+                                            px(13.0),
+                                            theme.text_muted,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(id) = this.active_req_id.clone() {
+                                                    this.locate_request_in_sidebar(&id, cx);
+                                                }
+                                            }),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("btn-collapse-all")

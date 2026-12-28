@@ -23,18 +23,16 @@ pub fn import_postman_or_openapi(raw_input: &str) -> Result<(Vec<TreeNode>, &'st
             let node = parse_bru_content(trimmed, "Imported Request", None)?;
             return Ok((vec![node], "Bruno (.bru)"));
         }
-        if trimmed.contains("openapi:")
+        if (trimmed.contains("openapi:")
             || trimmed.contains("swagger:")
-            || trimmed.contains("paths:")
+            || trimmed.contains("paths:"))
+            && let Ok(yaml_val) = parse_yaml_to_json(trimmed)
+            && (yaml_val.get("openapi").is_some()
+                || yaml_val.get("swagger").is_some()
+                || yaml_val.get("paths").is_some())
         {
-            if let Ok(yaml_val) = parse_yaml_to_json(trimmed)
-                && (yaml_val.get("openapi").is_some()
-                    || yaml_val.get("swagger").is_some()
-                    || yaml_val.get("paths").is_some())
-            {
-                let nodes = import_openapi(&yaml_val)?;
-                return Ok((nodes, "OpenAPI / Swagger (YAML)"));
-            }
+            let nodes = import_openapi(&yaml_val)?;
+            return Ok((nodes, "OpenAPI / Swagger (YAML)"));
         }
         return Err(
             "未识别的格式：请导入 Postman / Apifox / Bruno / OpenAPI (JSON/YAML) / Swagger / HAR / Insomnia / WePost JSON 或 .bru 文件"
@@ -864,10 +862,10 @@ fn synthesize_example_from_schema(
         .filter(|s| s.starts_with('#'))
         .map(str::to_string);
 
-    if let Some(ref rk) = ref_key {
-        if visited.contains(rk) {
-            return json!({});
-        }
+    if let Some(ref rk) = ref_key
+        && visited.contains(rk)
+    {
+        return json!({});
     }
 
     let resolved = resolve_openapi_value(root, schema, visited, depth);
@@ -2354,17 +2352,17 @@ fn import_insomnia_v4(val: &Value) -> Result<Vec<TreeNode>, String> {
         let mut body_type = "none".to_string();
         if let Some(b) = r.get("body") {
             let mime = b.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(txt) = b.get("text").and_then(|v| v.as_str()) {
-                if !txt.is_empty() {
-                    body = Some(txt.to_string());
-                    body_type = if mime.contains("json") {
-                        "json".to_string()
-                    } else if mime.contains("xml") {
-                        "xml".to_string()
-                    } else {
-                        "text".to_string()
-                    };
-                }
+            if let Some(txt) = b.get("text").and_then(|v| v.as_str())
+                && !txt.is_empty()
+            {
+                body = Some(txt.to_string());
+                body_type = if mime.contains("json") {
+                    "json".to_string()
+                } else if mime.contains("xml") {
+                    "xml".to_string()
+                } else {
+                    "text".to_string()
+                };
             }
         }
 

@@ -541,6 +541,19 @@ pub struct AppData {
     pub legacy_plugin_backfilled: bool,
     #[serde(default)]
     pub trash: Vec<TreeNode>,
+    /// Persisted response JSON field filter options (null / "" / [] / {}).
+    #[serde(default)]
+    pub resp_filter_opts: crate::http_engine::JsonFilterOptions,
+    /// Optional skipped release version tag (e.g. "3.1.7") for in-app updater.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    /// Resizable key-column ratio (0.18..=0.65) in Params/Headers KV tables.
+    #[serde(default = "default_kv_key_ratio")]
+    pub kv_key_ratio: f32,
+}
+
+fn default_kv_key_ratio() -> f32 {
+    0.36
 }
 
 fn default_watermark_mode() -> String {
@@ -775,6 +788,9 @@ impl Default for AppData {
             watermark_over_modals: false,
             legacy_plugin_backfilled: false,
             trash: Vec::new(),
+            resp_filter_opts: crate::http_engine::JsonFilterOptions::default(),
+            skipped_update_version: None,
+            kv_key_ratio: default_kv_key_ratio(),
         }
     }
 }
