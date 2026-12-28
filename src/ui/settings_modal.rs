@@ -128,6 +128,30 @@ impl WePostApp {
     -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
         vec![
             (
+                "builtin-sheep-2027",
+                "2027 羊年 · 元气铃铛羊",
+                "2027 Year of the Sheep",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220" viewBox="0 0 320 220"><g transform="rotate({{angle}} 160 110)" fill="none" stroke="black" stroke-linecap="round" stroke-linejoin="round"><path d="M126 94 C118 82, 132 70, 144 74 C150 62, 170 62, 176 74 C188 70, 202 82, 194 94 C205 104, 198 122, 184 124 C178 134, 142 134, 136 124 C122 122, 115 104, 126 94 Z" stroke-width="1.8"/><path d="M128 84 C112 78, 108 92, 118 96 M192 84 C208 78, 212 92, 202 96" stroke-width="1.7"/><path d="M140 72 C134 62, 124 66, 128 74 M180 72 C186 62, 196 66, 192 74" stroke-width="1.6"/><circle cx="148" cy="100" r="2.6" fill="black"/><circle cx="172" cy="100" r="2.6" fill="black"/><path d="M156 108 Q160 113 164 108" stroke-width="1.6"/><path d="M146 128 Q160 135 174 128" stroke-width="1.8"/><circle cx="160" cy="137" r="5.5" stroke-width="1.6"/><circle cx="160" cy="139" r="1.4" fill="black"/><path d="M98 78 L101 84 L107 85 L102 89 L103 95 L98 92 L93 95 L94 89 L89 85 L95 84 Z" stroke-width="1.1" stroke-opacity="0.7"/><circle cx="224" cy="84" r="3" stroke-width="1.2" stroke-opacity="0.65"/><text x="160" y="166" text-anchor="middle" font-family="SF Pro Display, PingFang SC, sans-serif" font-size="13.5" font-weight="600" letter-spacing="2.2" fill="black" stroke="none">2027 丁未羊年 · {{text}}</text></g></svg>"#,
+            ),
+            (
+                "builtin-sleepy-cat",
+                "摸鱼小猫",
+                "Cozy Coding Cat",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="210" viewBox="0 0 320 210"><g transform="rotate({{angle}} 160 105)" fill="none" stroke="black" stroke-linecap="round" stroke-linejoin="round"><path d="M126 118 C124 94, 142 84, 160 84 C178 84, 196 94, 194 118 C194 134, 178 140, 160 140 C142 140, 126 134, 126 118 Z" stroke-width="1.8"/><path d="M132 92 L126 70 L146 84 M188 92 L194 70 L174 84" stroke-width="1.8"/><path d="M144 108 Q149 104 154 108 M166 108 Q171 104 176 108" stroke-width="1.6"/><path d="M156 116 Q160 120 164 116" stroke-width="1.5"/><path d="M114 112 L128 114 M114 120 L128 119 M192 114 L206 112 M192 119 L206 120" stroke-width="1.2" stroke-opacity="0.7"/><path d="M194 126 C214 124, 218 106, 206 102" stroke-width="1.7"/><text x="160" y="166" text-anchor="middle" font-family="SF Pro Display, PingFang SC, sans-serif" font-size="13" font-weight="500" letter-spacing="2.0" fill="black" stroke="none">{{text}}</text></g></svg>"#,
+            ),
+            (
+                "builtin-forest-fox",
+                "林间小狐",
+                "Forest Fox",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="210" viewBox="0 0 320 210"><g transform="rotate({{angle}} 160 105)" fill="none" stroke="black" stroke-linecap="round" stroke-linejoin="round"><polygon points="160,136 126,96 136,68 152,88 168,88 184,68 194,96" stroke-width="1.8"/><path d="M136 96 L152 108 M184 96 L168 108" stroke-width="1.3" stroke-opacity="0.6"/><circle cx="148" cy="104" r="2.2" fill="black"/><circle cx="172" cy="104" r="2.2" fill="black"/><circle cx="160" cy="133" r="2.6" fill="black"/><text x="160" y="164" text-anchor="middle" font-family="SF Pro Display, PingFang SC, sans-serif" font-size="13" font-weight="500" letter-spacing="2.0" fill="black" stroke="none">{{text}}</text></g></svg>"#,
+            ),
+            (
+                "builtin-bamboo-breeze",
+                "青竹护眼纹",
+                "Bamboo Breeze",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="210" viewBox="0 0 320 210"><g transform="rotate({{angle}} 160 105)" fill="none" stroke="black" stroke-linecap="round" stroke-linejoin="round"><path d="M148 54 L148 152 M168 64 L168 152" stroke-width="1.8"/><path d="M144 82 L152 82 M144 116 L152 116 M164 96 L172 96 M164 130 L172 130" stroke-width="1.4"/><path d="M148 82 Q128 70 118 82 Q134 86 148 82 Z M168 96 Q190 82 200 94 Q182 100 168 96 Z M148 116 Q126 108 116 120 Q134 122 148 116 Z" stroke-width="1.4"/><text x="160" y="176" text-anchor="middle" font-family="SF Pro Display, PingFang SC, sans-serif" font-size="12.5" font-weight="500" letter-spacing="2.4" fill="black" stroke="none">{{text}}</text></g></svg>"#,
+            ),
+            (
                 "builtin-minimal-corner",
                 "极简双行角标",
                 "Minimal Corner Tag",

@@ -24,6 +24,7 @@ pub mod plugins;
 pub mod realtime;
 pub mod script_engine;
 pub mod security;
+pub mod ssh_tunnel;
 pub mod storage;
 pub mod toolbox;
 pub mod vault;

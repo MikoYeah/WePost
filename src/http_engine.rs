@@ -1672,10 +1672,18 @@ pub async fn execute_request_with_options(
     let dns_ms: Option<u64> = None;
 
     let send_start = Instant::now();
-    let mut resp = req_builder
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
+    let mut resp = req_builder.send().await.map_err(|e| {
+        let mut chain = vec![e.to_string()];
+        let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(&e);
+        while let Some(src) = cur {
+            let s = src.to_string();
+            if chain.last().is_none_or(|prev| prev != &s) {
+                chain.push(s);
+            }
+            cur = src.source();
+        }
+        format!("请求失败: {}", chain.join(" → "))
+    })?;
     let ttfb_ms = send_start.elapsed().as_millis() as u64;
 
     let status = resp.status().as_u16();

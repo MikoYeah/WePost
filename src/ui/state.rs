@@ -31,6 +31,7 @@ pub enum ReqTab {
     Scripts,
     Docs,
     Example,
+    Proxy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +80,6 @@ pub enum PopupMenu {
     SidebarAdd,
     PluginPicker,
     RespFilter,
-    ReqProxy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +117,15 @@ pub enum ActiveField {
     None,
     Search,
     RespSearch,
-    ReqProxyUrl,
+    ReqProxyHost,
+    ReqProxyPort,
+    ReqProxyUser,
+    ReqProxyPass,
+    ReqSshHost,
+    ReqSshPort,
+    ReqSshUser,
+    ReqSshPass,
+    ReqProxyPresetName,
     CmdPalette,
     ReqName,
     Url,

@@ -114,8 +114,11 @@ struct WePostApp {
     resp_search_regex: bool,
     resp_search_match_idx: usize,
     closed_tabs_stack: Vec<String>,
-    req_proxy_draft_url: String,
-    req_proxy_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    req_proxy_show_pass: bool,
+    req_proxy_form_open: bool,
+    req_proxy_form_anim_seq: u64,
+    req_proxy_editing_id: Option<String>,
+    req_proxy_draft: model::SavedProxyPreset,
     docs_scroll: ScrollHandle,
     docs_code_origin_x: std::rc::Rc<std::cell::Cell<f32>>,
     active_folder_id: Option<String>,
@@ -510,8 +513,20 @@ impl WePostApp {
             resp_search_regex: false,
             resp_search_match_idx: 0,
             closed_tabs_stack: Vec::new(),
-            req_proxy_draft_url: String::new(),
-            req_proxy_btn_pos: std::rc::Rc::new(std::cell::Cell::new((900.0, 130.0))),
+            req_proxy_show_pass: false,
+            req_proxy_form_open: false,
+            req_proxy_form_anim_seq: 0,
+            req_proxy_editing_id: None,
+            req_proxy_draft: model::SavedProxyPreset {
+                id: String::new(),
+                name: String::new(),
+                kind: "ssh".to_string(),
+                scheme: "http".to_string(),
+                host: String::new(),
+                port: "22".to_string(),
+                username: String::new(),
+                password: String::new(),
+            },
             docs_scroll: ScrollHandle::new(),
             docs_code_origin_x: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             active_folder_id: None,
@@ -3656,10 +3671,9 @@ impl WePostApp {
 
         let env = self.active_env().cloned();
         let post_script = node.post_script.clone().unwrap_or_default();
-        let (proxy_mode, proxy_config) = self
-            .data
-            .request_proxy_overrides
-            .get(&req_id)
+        let req_proxy_ov = self.data.request_proxy_overrides.get(&req_id).cloned();
+        let (proxy_mode, proxy_config) = req_proxy_ov
+            .as_ref()
             .map(|ov| {
                 ov.resolve(
                     &self.data.proxy_mode,
@@ -3734,14 +3748,34 @@ impl WePostApp {
         }
         let rt_spawn = Arc::clone(&rt);
         let join_handle = rt_spawn.spawn(async move {
+            let is_ssh_mode = req_proxy_ov.as_ref().is_some_and(|ov| ov.mode == "ssh");
+            let (proxy_mode, proxy_config) = if let Some(ref ov) = req_proxy_ov
+                && ov.mode == "ssh"
+            {
+                let h = ov.ssh_host.clone();
+                let p = ov.ssh_port.clone();
+                let u = ov.ssh_username.clone();
+                let pw = ov.ssh_password.clone();
+                match tokio::task::spawn_blocking(move || {
+                    wepost::ssh_tunnel::ensure_ssh_socks5_tunnel(&h, &p, &u, &pw)
+                })
+                .await
+                {
+                    Ok(Ok((_lp, cfg))) => ("manual".to_string(), cfg),
+                    Ok(Err(e)) => return Err(e),
+                    Err(e) => return Err(format!("SSH 隧道任务异常: {e}")),
+                }
+            } else {
+                (proxy_mode, proxy_config)
+            };
             if is_plugin {
                 drop(stream_tx);
                 let env_vars = env.map(|e| e.vars).unwrap_or_default();
                 execute_plugin_node(node, all_nodes, env_vars, proxy_mode, proxy_config).await
             } else {
-                execute_request_with_options(
-                    node,
-                    env,
+                let res = execute_request_with_options(
+                    node.clone(),
+                    env.clone(),
                     proxy_mode,
                     proxy_config,
                     &cookies,
@@ -3749,7 +3783,36 @@ impl WePostApp {
                     verify_ssl,
                     Some(stream_tx),
                 )
-                .await
+                .await;
+                if let Err(ref err_msg) = res
+                    && is_ssh_mode
+                    && (err_msg.contains("SOCKS") || err_msg.contains("socks"))
+                    && let Some(ref ov) = req_proxy_ov
+                {
+                    // Remote sshd likely has AllowTcpForwarding=no; transparently fall back to remote curl over SSH
+                    let h = ov.ssh_host.clone();
+                    let p = ov.ssh_port.clone();
+                    let u = ov.ssh_username.clone();
+                    let pw = ov.ssh_password.clone();
+                    return match tokio::task::spawn_blocking(move || {
+                        wepost::ssh_tunnel::execute_http_via_ssh_curl(
+                            &node,
+                            env.as_ref(),
+                            &h,
+                            &p,
+                            &u,
+                            &pw,
+                            timeout_secs,
+                            verify_ssl,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => Err(format!("SSH 远程转发异常: {e}")),
+                    };
+                }
+                res
             }
         });
         self.in_flight_aborts
@@ -5444,7 +5507,19 @@ impl WePostApp {
             ActiveField::None => None,
             ActiveField::Search => Some(self.search_query.clone()),
             ActiveField::RespSearch => Some(self.resp_search.clone()),
-            ActiveField::ReqProxyUrl => Some(self.req_proxy_draft_url.clone()),
+            ActiveField::ReqProxyHost | ActiveField::ReqSshHost => {
+                Some(self.req_proxy_draft.host.clone())
+            }
+            ActiveField::ReqProxyPort | ActiveField::ReqSshPort => {
+                Some(self.req_proxy_draft.port.clone())
+            }
+            ActiveField::ReqProxyUser | ActiveField::ReqSshUser => {
+                Some(self.req_proxy_draft.username.clone())
+            }
+            ActiveField::ReqProxyPass | ActiveField::ReqSshPass => {
+                Some(self.req_proxy_draft.password.clone())
+            }
+            ActiveField::ReqProxyPresetName => Some(self.req_proxy_draft.name.clone()),
             ActiveField::CmdPalette => Some(self.cmd_query.clone()),
             ActiveField::PluginConfig(pid, fkey) => self
                 .plugins
@@ -5695,7 +5770,19 @@ impl WePostApp {
             ActiveField::None => {}
             ActiveField::Search => f(&mut self.search_query),
             ActiveField::RespSearch => f(&mut self.resp_search),
-            ActiveField::ReqProxyUrl => f(&mut self.req_proxy_draft_url),
+            ActiveField::ReqProxyHost | ActiveField::ReqSshHost => {
+                f(&mut self.req_proxy_draft.host);
+            }
+            ActiveField::ReqProxyPort | ActiveField::ReqSshPort => {
+                f(&mut self.req_proxy_draft.port);
+            }
+            ActiveField::ReqProxyUser | ActiveField::ReqSshUser => {
+                f(&mut self.req_proxy_draft.username);
+            }
+            ActiveField::ReqProxyPass | ActiveField::ReqSshPass => {
+                f(&mut self.req_proxy_draft.password);
+            }
+            ActiveField::ReqProxyPresetName => f(&mut self.req_proxy_draft.name),
             ActiveField::CmdPalette => {
                 f(&mut self.cmd_query);
                 self.cmd_selected_idx = 0;
@@ -7338,33 +7425,6 @@ impl WePostApp {
                 cx.notify();
             }
             "enter" => {
-                if self.active_field == ActiveField::ReqProxyUrl {
-                    if let Some(rid) = self.active_req_id.clone() {
-                        let raw = self.req_proxy_draft_url.trim().to_string();
-                        if raw.is_empty() {
-                            self.data.request_proxy_overrides.remove(&rid);
-                            self.show_toast("已恢复跟随全局代理", cx);
-                        } else if model::RequestProxyOverride::parse_custom_url(&raw).is_some() {
-                            self.data.request_proxy_overrides.insert(
-                                rid,
-                                model::RequestProxyOverride {
-                                    mode: "custom".to_string(),
-                                    profile_id: None,
-                                    custom_url: Some(raw.clone()),
-                                },
-                            );
-                            self.show_toast(format!("已为此接口启用独立代理: {raw}"), cx);
-                        } else {
-                            self.show_toast("代理地址格式无效，示例: http://127.0.0.1:7890", cx);
-                            return;
-                        }
-                        self.persist();
-                        self.popup_menu = PopupMenu::None;
-                        self.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                    return;
-                }
                 if self.active_field == ActiveField::RespSearch {
                     self.jump_resp_search_match(!ks.modifiers.shift, cx);
                     return;
@@ -8885,150 +8945,6 @@ impl WePostApp {
                                         },
                                     )
                             })
-                            .when(raw_url.contains('?'), |d| {
-                                d.child(
-                                    div()
-                                        .id("btn-url-encode-toggle")
-                                        .w(px(26.0))
-                                        .h(px(30.0))
-                                        .rounded(r_sm)
-                                        .flex_shrink_0()
-                                        .hover(|s| s.bg(theme.bg_subtle))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_muted)
-                                        .tooltip(tip_fn(
-                                            "一键 URL 编码 / 解码查询参数",
-                                            None,
-                                            theme.is_dark,
-                                        ))
-                                        .child("%")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(r) = this.active_request_mut() {
-                                                    let next =
-                                                        toggle_url_percent_encoding(r.url_str());
-                                                    r.url = Some(next);
-                                                    this.mark_active_dirty();
-                                                    this.show_toast("已切换 URL 查询参数编码", cx);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                            })
-                            .child({
-                                let cur_ov = self
-                                    .data
-                                    .request_proxy_overrides
-                                    .get(&req.id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let is_ov = cur_ov.is_overridden();
-                                let proxy_open = self.popup_menu == PopupMenu::ReqProxy;
-                                let pos_cell = self.req_proxy_btn_pos.clone();
-                                let draft_init = cur_ov.custom_url.clone().unwrap_or_default();
-                                let tip_title = match cur_ov.mode.as_str() {
-                                    "direct" => {
-                                        "接口独立设置：强制直连（绕过全局代理）".to_string()
-                                    }
-                                    "profile" => {
-                                        let pname = cur_ov
-                                            .profile_id
-                                            .as_deref()
-                                            .and_then(|pid| {
-                                                self.data
-                                                    .proxy_profiles
-                                                    .iter()
-                                                    .find(|p| p.id == pid)
-                                                    .map(|p| p.name.as_str())
-                                            })
-                                            .unwrap_or("预设代理");
-                                        format!("接口独立代理：{pname}")
-                                    }
-                                    "custom" => format!(
-                                        "接口独立代理：{}",
-                                        cur_ov.custom_url.as_deref().unwrap_or("")
-                                    ),
-                                    _ => "接口独立代理（当前跟随全局）".to_string(),
-                                };
-                                div()
-                                    .id("btn-req-proxy-override")
-                                    .relative()
-                                    .w(px(28.0))
-                                    .h(px(30.0))
-                                    .rounded(r_sm)
-                                    .flex_shrink_0()
-                                    .bg(if proxy_open || is_ov {
-                                        theme.accent_soft
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(theme.bg_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tooltip(tip_fn(tip_title, None, theme.is_dark))
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                let rx: f32 =
-                                                    (bounds.origin.x + bounds.size.width).into();
-                                                let by: f32 =
-                                                    (bounds.origin.y + bounds.size.height).into();
-                                                pos_cell.set((rx, by + 6.0));
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .inset_0(),
-                                    )
-                                    .child(icon_svg(
-                                        "icons/globe.svg",
-                                        px(13.5),
-                                        if proxy_open || is_ov {
-                                            theme.accent
-                                        } else {
-                                            theme.text_muted
-                                        },
-                                    ))
-                                    .when(is_ov, |d| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .top(px(5.0))
-                                                .right(px(4.5))
-                                                .w(px(4.5))
-                                                .h(px(4.5))
-                                                .rounded_full()
-                                                .bg(theme.accent),
-                                        )
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.popup_menu == PopupMenu::ReqProxy {
-                                                this.popup_menu = PopupMenu::None;
-                                                if this.active_field == ActiveField::ReqProxyUrl {
-                                                    this.active_field = ActiveField::None;
-                                                }
-                                            } else {
-                                                this.req_proxy_draft_url = draft_init.clone();
-                                                this.popup_menu = PopupMenu::ReqProxy;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                            })
                             .child(
                                 div()
                                     .id("btn-copy-curl")
@@ -9589,6 +9505,43 @@ impl WePostApp {
                                                             .items_center()
                                                             .gap(px(2.0))
                                                             .flex_shrink_0()
+                                                            .when(!is_header, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .id("btn-params-url-encode")
+                                                                        .w(px(22.0))
+                                                                        .h(px(22.0))
+                                                                        .rounded(px(theme.radius_sm))
+                                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .font_family(FONT_MONO)
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(theme.text_muted)
+                                                                        .tooltip(tip_fn(
+                                                                            "一键 URL 编码 / 解码查询参数",
+                                                                            None,
+                                                                            theme.is_dark,
+                                                                        ))
+                                                                        .child("%")
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(|this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                if let Some(r) = this.active_request_mut() {
+                                                                                    let next = toggle_url_percent_encoding(r.url_str());
+                                                                                    r.url = Some(next);
+                                                                                    this.mark_active_dirty();
+                                                                                    this.show_toast("已切换 URL 查询参数编码", cx);
+                                                                                }
+                                                                                cx.notify();
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .id(SharedString::from(format!(
@@ -13434,6 +13387,7 @@ impl WePostApp {
             ReqTab::Example => self
                 .render_example_and_notes_pane(theme, cx)
                 .into_any_element(),
+            ReqTab::Proxy => self.render_req_proxy_pane(theme, cx),
         };
 
         let lang = &self.data.language;
@@ -13456,6 +13410,11 @@ impl WePostApp {
             false,
         ));
         let has_example = req.saved_example.is_some() || !req.response_notes.is_empty();
+        let has_proxy = self
+            .data
+            .request_proxy_overrides
+            .get(&req.id)
+            .is_some_and(|ov| ov.is_overridden());
         let secondary_defs = [
             (
                 "scripts",
@@ -13471,6 +13430,7 @@ impl WePostApp {
                 tr(lang, "响应示例", "Example"),
                 has_example,
             ),
+            ("proxy", ReqTab::Proxy, tr(lang, "代理", "Proxy"), has_proxy),
         ];
         let mut hidden_secondary_count = 0usize;
         let mut hidden_has_dot = false;
@@ -20817,6 +20777,11 @@ impl WePostApp {
                         )
                     })
                     .unwrap_or((false, false, false, false));
+                let has_proxy = self
+                    .active_req_id
+                    .as_deref()
+                    .and_then(|rid| self.data.request_proxy_overrides.get(rid))
+                    .is_some_and(|ov| ov.is_overridden());
                 let items = [
                     (
                         "scripts",
@@ -20831,6 +20796,12 @@ impl WePostApp {
                         ReqTab::Example,
                         tr(lang, "响应示例", "Response Example"),
                         has_example,
+                    ),
+                    (
+                        "proxy",
+                        ReqTab::Proxy,
+                        tr(lang, "代理 / SSH 跳板机", "Proxy / SSH Jumpbox"),
+                        has_proxy,
                     ),
                 ];
                 div()
@@ -21808,355 +21779,6 @@ impl WePostApp {
                                         }),
                                     )
                             }),
-                    ))
-                    .into_any_element()
-            }
-
-            PopupMenu::ReqProxy => {
-                let (rx, by) = self.req_proxy_btn_pos.get();
-                let rid_opt = self.active_req_id.clone();
-                let cur_ov = rid_opt
-                    .as_deref()
-                    .and_then(|rid| self.data.request_proxy_overrides.get(rid))
-                    .cloned()
-                    .unwrap_or_default();
-                let global_label = match self.data.proxy_mode.as_str() {
-                    "direct" => "直连",
-                    "manual" => "手动代理",
-                    _ => "系统代理",
-                };
-                let profiles = self.data.proxy_profiles.clone();
-                let input_focused = self.active_field == ActiveField::ReqProxyUrl;
-
-                div()
-                    .id("popup-req-proxy")
-                    .occlude()
-                    .absolute()
-                    .top(px(by))
-                    .left(px((rx - 220.0).max(12.0)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(animate_popover(
-                        "anim-popup-req-proxy",
-                        div()
-                            .w(px(260.0))
-                            .p(px(6.0))
-                            .rounded(px(9.0))
-                            .bg(theme.bg_elevated)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .shadow(shadow_popover(theme))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("req-proxy-opt-inherit")
-                                    .h(px(28.0))
-                                    .px(px(9.0))
-                                    .rounded(px(6.0))
-                                    .bg(if cur_ov.mode == "inherit" {
-                                        theme.bg_subtle
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(if cur_ov.mode == "inherit" {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme.text_primary)
-                                            .child(format!("跟随全局（{global_label}）")),
-                                    )
-                                    .when(cur_ov.mode == "inherit", |d| {
-                                        d.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(rid) = this.active_req_id.clone() {
-                                                this.data.request_proxy_overrides.remove(&rid);
-                                                this.persist();
-                                                this.show_toast("已恢复跟随全局代理", cx);
-                                            }
-                                            this.popup_menu = PopupMenu::None;
-                                            this.active_field = ActiveField::None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("req-proxy-opt-direct")
-                                    .h(px(28.0))
-                                    .px(px(9.0))
-                                    .rounded(px(6.0))
-                                    .bg(if cur_ov.mode == "direct" {
-                                        theme.bg_subtle
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(if cur_ov.mode == "direct" {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme.text_primary)
-                                            .child("强制直连（不走代理）"),
-                                    )
-                                    .when(cur_ov.mode == "direct", |d| {
-                                        d.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(rid) = this.active_req_id.clone() {
-                                                this.data.request_proxy_overrides.insert(
-                                                    rid,
-                                                    model::RequestProxyOverride {
-                                                        mode: "direct".to_string(),
-                                                        profile_id: None,
-                                                        custom_url: None,
-                                                    },
-                                                );
-                                                this.persist();
-                                                this.show_toast("已为此接口设为强制直连", cx);
-                                            }
-                                            this.popup_menu = PopupMenu::None;
-                                            this.active_field = ActiveField::None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .children(profiles.into_iter().map(|prof| {
-                                let sel = cur_ov.mode == "profile"
-                                    && cur_ov.profile_id.as_deref() == Some(prof.id.as_str());
-                                let pid = prof.id.clone();
-                                let pname = prof.name.clone();
-                                let subtitle = format!(
-                                    "{}://{}:{}",
-                                    prof.config.scheme, prof.config.host, prof.config.port
-                                );
-                                div()
-                                    .id(SharedString::from(format!("req-proxy-prof-{}", prof.id)))
-                                    .h(px(28.0))
-                                    .px(px(9.0))
-                                    .rounded(px(6.0))
-                                    .bg(if sel {
-                                        theme.bg_subtle
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .tooltip(tip_fn(subtitle, None, theme.is_dark))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_primary)
-                                            .child(prof.name),
-                                    )
-                                    .when(sel, |d| {
-                                        d.child(icon_svg("icons/check.svg", px(11.5), theme.accent))
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(rid) = this.active_req_id.clone() {
-                                                this.data.request_proxy_overrides.insert(
-                                                    rid,
-                                                    model::RequestProxyOverride {
-                                                        mode: "profile".to_string(),
-                                                        profile_id: Some(pid.clone()),
-                                                        custom_url: None,
-                                                    },
-                                                );
-                                                this.persist();
-                                                this.show_toast(
-                                                    format!("已为此接口切换代理：{pname}"),
-                                                    cx,
-                                                );
-                                            }
-                                            this.popup_menu = PopupMenu::None;
-                                            this.active_field = ActiveField::None;
-                                            cx.notify();
-                                        }),
-                                    )
-                            }))
-                            .child(
-                                div()
-                                    .my(px(3.0))
-                                    .mx(px(4.0))
-                                    .h(px(1.0))
-                                    .bg(theme.border_hairline),
-                            )
-                            .child(
-                                div()
-                                    .px(px(4.0))
-                                    .pb(px(2.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child("自定义代理（http / socks5）"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .id("req-proxy-custom-input")
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .h(px(26.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(5.5))
-                                                    .bg(theme.bg_input)
-                                                    .border_1()
-                                                    .border_color(if input_focused {
-                                                        theme.border_focus
-                                                    } else {
-                                                        theme.border_subtle
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_text()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme.text_primary)
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .whitespace_nowrap()
-                                                            .truncate()
-                                                            .child(
-                                                                self.render_with_caret_or_placeholder(
-                                                                    &self.req_proxy_draft_url,
-                                                                    "http://127.0.0.1:7890",
-                                                                    input_focused,
-                                                                    theme,
-                                                                    cx,
-                                                                ),
-                                                            ),
-                                                    )
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            window.focus(&this.focus_handle, cx);
-                                                            this.set_active_field(
-                                                                ActiveField::ReqProxyUrl,
-                                                            );
-                                                            cx.notify();
-                                                        }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-req-proxy-apply")
-                                                    .h(px(26.0))
-                                                    .px(px(9.0))
-                                                    .rounded(px(5.5))
-                                                    .bg(theme.accent)
-                                                    .hover(|s| s.bg(theme.accent_hover))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(gpui::white())
-                                                    .child("应用")
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if let Some(rid) =
-                                                                this.active_req_id.clone()
-                                                            {
-                                                                let raw = this
-                                                                    .req_proxy_draft_url
-                                                                    .trim()
-                                                                    .to_string();
-                                                                if raw.is_empty() {
-                                                                    this.data
-                                                                        .request_proxy_overrides
-                                                                        .remove(&rid);
-                                                                    this.show_toast(
-                                                                        "已恢复跟随全局代理",
-                                                                        cx,
-                                                                    );
-                                                                } else if model::RequestProxyOverride::parse_custom_url(&raw)
-                                                                    .is_some()
-                                                                {
-                                                                    this.data
-                                                                        .request_proxy_overrides
-                                                                        .insert(
-                                                                            rid,
-                                                                            model::RequestProxyOverride {
-                                                                                mode: "custom"
-                                                                                    .to_string(),
-                                                                                profile_id: None,
-                                                                                custom_url: Some(
-                                                                                    raw.clone(),
-                                                                                ),
-                                                                            },
-                                                                        );
-                                                                    this.show_toast(
-                                                                        format!(
-                                                                            "已为此接口启用独立代理: {raw}"
-                                                                        ),
-                                                                        cx,
-                                                                    );
-                                                                } else {
-                                                                    this.show_toast(
-                                                                        "代理地址格式无效，示例: http://127.0.0.1:7890",
-                                                                        cx,
-                                                                    );
-                                                                    return;
-                                                                }
-                                                                this.persist();
-                                                                this.popup_menu = PopupMenu::None;
-                                                                this.active_field =
-                                                                    ActiveField::None;
-                                                                cx.notify();
-                                                            }
-                                                        }),
-                                                    ),
-                                            ),
-                                    ),
-                            ),
                     ))
                     .into_any_element()
             }

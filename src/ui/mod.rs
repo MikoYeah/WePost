@@ -4,6 +4,7 @@ pub mod mcp_eval_tabs;
 pub mod modals;
 pub mod overlays;
 pub mod power_modal;
+pub mod req_proxy_panel;
 pub mod settings_modal;
 pub mod sidebar;
 pub mod state;

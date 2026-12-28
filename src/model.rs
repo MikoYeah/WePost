@@ -407,7 +407,33 @@ pub struct ProxyProfile {
     pub config: ProxyConfig,
 }
 
-/// Per-request proxy override ("inherit" | "direct" | "profile" | "custom").
+/// Reusable saved proxy or SSH jumpbox preset (supports full CRUD in Request Proxy tab).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedProxyPreset {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub name: String,
+    /// "ssh" | "proxy"
+    #[serde(default = "default_saved_preset_kind")]
+    pub kind: String,
+    #[serde(default = "default_proxy_scheme")]
+    pub scheme: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+fn default_saved_preset_kind() -> String {
+    "ssh".to_string()
+}
+
+/// Per-request proxy override ("inherit" | "direct" | "profile" | "proxy" | "ssh" | legacy "custom").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestProxyOverride {
@@ -417,10 +443,38 @@ pub struct RequestProxyOverride {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub custom_url: Option<String>,
+    // Structured HTTP/HTTPS/SOCKS5 proxy fields
+    #[serde(default = "default_proxy_scheme")]
+    pub proxy_scheme: String,
+    #[serde(default)]
+    pub proxy_host: String,
+    #[serde(default = "default_req_proxy_port")]
+    pub proxy_port: String,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub proxy_password: String,
+    // Structured SSH jumpbox / whitelisted server fields
+    #[serde(default)]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: String,
+    #[serde(default)]
+    pub ssh_username: String,
+    #[serde(default)]
+    pub ssh_password: String,
 }
 
 fn default_req_proxy_mode() -> String {
     "inherit".to_string()
+}
+
+fn default_req_proxy_port() -> String {
+    "8080".to_string()
+}
+
+fn default_ssh_port() -> String {
+    "22".to_string()
 }
 
 impl Default for RequestProxyOverride {
@@ -429,6 +483,15 @@ impl Default for RequestProxyOverride {
             mode: "inherit".to_string(),
             profile_id: None,
             custom_url: None,
+            proxy_scheme: "http".to_string(),
+            proxy_host: String::new(),
+            proxy_port: "8080".to_string(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            ssh_host: String::new(),
+            ssh_port: "22".to_string(),
+            ssh_username: String::new(),
+            ssh_password: String::new(),
         }
     }
 }
@@ -490,7 +553,7 @@ impl RequestProxyOverride {
         })
     }
 
-    /// Resolve effective `(proxy_mode, ProxyConfig)` given global settings & saved profiles.
+    /// Resolve effective `(proxy_mode, ProxyConfig)` for non-SSH modes given global settings & saved profiles.
     pub fn resolve(
         &self,
         global_mode: &str,
@@ -504,6 +567,26 @@ impl RequestProxyOverride {
                     && let Some(p) = profiles.iter().find(|p| p.id == pid)
                 {
                     return ("manual".to_string(), p.config.clone());
+                }
+                (global_mode.to_string(), global_cfg.clone())
+            }
+            "proxy" => {
+                if !self.proxy_host.trim().is_empty() {
+                    return (
+                        "manual".to_string(),
+                        ProxyConfig {
+                            scheme: self.proxy_scheme.clone(),
+                            host: self.proxy_host.trim().to_string(),
+                            port: if self.proxy_port.trim().is_empty() {
+                                "8080".to_string()
+                            } else {
+                                self.proxy_port.trim().to_string()
+                            },
+                            username: self.proxy_username.clone(),
+                            password: self.proxy_password.clone(),
+                            no_proxy: String::new(),
+                        },
+                    );
                 }
                 (global_mode.to_string(), global_cfg.clone())
             }
@@ -666,6 +749,9 @@ pub struct AppData {
     /// Per-request proxy overrides keyed by request node ID.
     #[serde(default)]
     pub request_proxy_overrides: HashMap<String, RequestProxyOverride>,
+    /// Reusable saved SSH jumpbox / proxy presets (CRUD in Request Proxy tab).
+    #[serde(default)]
+    pub saved_proxy_presets: Vec<SavedProxyPreset>,
 }
 
 fn default_kv_key_ratio() -> f32 {
@@ -908,6 +994,7 @@ impl Default for AppData {
             skipped_update_version: None,
             kv_key_ratio: default_kv_key_ratio(),
             request_proxy_overrides: HashMap::new(),
+            saved_proxy_presets: Vec::new(),
         }
     }
 }

@@ -171,6 +171,26 @@ pub fn theme_preset_label(lang: &str, id: &str) -> (&'static str, &'static str) 
             ),
             Locale::Ko => ("Nordic · 글레이셔", "북유럽 빙하 블루 · 차분한 고대비 테마"),
         },
+        "matcha" => match loc {
+            Locale::ZhCn => ("Matcha · 青绿护眼", "豆沙青绿护眼画布 · 森林翡翠低疲劳配色"),
+            Locale::ZhTw => ("Matcha · 青綠護眼", "豆沙青綠護眼畫布 · 森林翡翠低疲勞配色"),
+            Locale::En => (
+                "Matcha · Eye-Care Green",
+                "Soothing sage-celadon canvas & botanical emerald accent",
+            ),
+            Locale::Ja => (
+                "Matcha · 抹茶アイケア",
+                "目に優しいセージグリーンと深緑アクセント",
+            ),
+            Locale::Ru => (
+                "Matcha · Зелёный комфорт",
+                "Мягкий шалфейный фон и изумрудный акцент для глаз",
+            ),
+            Locale::Ko => (
+                "Matcha · 그린 아이케어",
+                "눈이 편안한 세이지 그린 캔버스와 에메랄드 포인트",
+            ),
+        },
         "warm" => match loc {
             Locale::ZhCn => ("Warm · 暖纸陶土", "护眼暖白纸感 · 陶土琥珀温润质感"),
             Locale::ZhTw => ("Warm · 暖紙陶土", "護眼暖白紙感 · 陶土琥珀溫潤質感"),
