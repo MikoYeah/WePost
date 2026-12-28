@@ -176,6 +176,7 @@ struct WePostApp {
     req_kv_scroll: ScrollHandle,
     req_body_scroll: ScrollHandle,
     resp_body_scroll: ScrollHandle,
+    resp_vlist_scroll: gpui::UniformListScrollHandle,
     dragging_scrollbar: Option<(ScrollHandle, f32, f32)>,
     dragging_h_scrollbar: Option<(ScrollHandle, f32, f32)>,
     scrollbar_active: HashMap<&'static str, std::time::Instant>,
@@ -553,6 +554,7 @@ impl WePostApp {
             req_kv_scroll: ScrollHandle::new(),
             req_body_scroll: ScrollHandle::new(),
             resp_body_scroll: ScrollHandle::new(),
+            resp_vlist_scroll: gpui::UniformListScrollHandle::new(),
             dragging_scrollbar: None,
             dragging_h_scrollbar: None,
             scrollbar_active: HashMap::new(),
@@ -845,12 +847,11 @@ impl WePostApp {
 
         let mut thumb_col = theme.text_primary;
         thumb_col.a = if is_recently_active {
-            if theme.is_dark { 0.26 } else { 0.22 }
-        } else if cfg!(target_os = "macos") {
-            0.0
+            if theme.is_dark { 0.30 } else { 0.26 }
         } else {
-            // Windows / Linux mouse-wheel ergonomics: keep scrollbar subtly visible at rest
-            if theme.is_dark { 0.14 } else { 0.13 }
+            // Keep scrollbar subtly visible at rest across all platforms (including macOS)
+            // so scrollable response/editor areas are always immediately discoverable and draggable.
+            if theme.is_dark { 0.16 } else { 0.14 }
         };
         let mut thumb_hover = theme.text_primary;
         thumb_hover.a = if theme.is_dark { 0.48 } else { 0.42 };
@@ -15274,13 +15275,23 @@ impl WePostApp {
                                                 .get(last_row)
                                                 .map(|s| s.chars().count())
                                                 .unwrap_or(0);
+                                            let vlist_base_scroll = self
+                                                .resp_vlist_scroll
+                                                .0
+                                                .borrow()
+                                                .base_handle
+                                                .clone();
                                             div()
+                                                .relative()
                                                 .flex_1()
                                                 .min_h_0()
                                                 .w_full()
                                                 .flex()
                                                 .flex_col()
                                                 .cursor_text()
+                                                .on_scroll(cx.listener(|this, _, _, cx| {
+                                                    this.touch_scrollbar("resp-body-vlist", cx);
+                                                }))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, window, cx| {
@@ -15545,9 +15556,16 @@ impl WePostApp {
                                                         .collect()
                                                 },
                                             )
+                                            .track_scroll(&self.resp_vlist_scroll)
                                             .flex_1()
                                             .h_full()
                                             )
+                                            .child(self.render_v_scrollbar(
+                                                "resp-body-vlist",
+                                                &vlist_base_scroll,
+                                                theme,
+                                                cx,
+                                            ))
                                             .into_any_element()
                                         })
                                         .into_any_element()
