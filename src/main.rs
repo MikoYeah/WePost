@@ -7373,9 +7373,7 @@ impl WePostApp {
                         }
                     }
                     ActiveField::FindQuery => self.set_active_field(ActiveField::ReplaceQuery),
-                    ActiveField::ReplaceQuery if ks.modifiers.shift => {
-                        self.set_active_field(ActiveField::FindQuery)
-                    }
+                    ActiveField::ReplaceQuery => self.set_active_field(ActiveField::FindQuery),
                     ActiveField::PluginService => self.set_active_field(ActiveField::PluginMethod),
                     ActiveField::PluginMethod => self.set_active_field(if ks.modifiers.shift {
                         ActiveField::PluginService
@@ -7383,10 +7381,156 @@ impl WePostApp {
                         ActiveField::PluginParams
                     }),
                     ActiveField::NewEnvKey => self.set_active_field(ActiveField::NewEnvVal),
-                    ActiveField::NewEnvVal if ks.modifiers.shift => {
-                        self.set_active_field(ActiveField::NewEnvKey)
+                    ActiveField::NewEnvVal => self.set_active_field(ActiveField::NewEnvKey),
+                    // Per-request SSH / Proxy drawer form
+                    ActiveField::ReqProxyPresetName => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::ReqSshPass
+                        } else {
+                            ActiveField::ReqSshHost
+                        })
                     }
-                    ActiveField::ProxyHost => self.set_active_field(ActiveField::ProxyPort),
+                    ActiveField::ReqSshHost | ActiveField::ReqProxyHost => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::ReqProxyPresetName
+                        } else {
+                            ActiveField::ReqSshPort
+                        })
+                    }
+                    ActiveField::ReqSshPort | ActiveField::ReqProxyPort => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::ReqSshHost
+                        } else {
+                            ActiveField::ReqSshUser
+                        })
+                    }
+                    ActiveField::ReqSshUser | ActiveField::ReqProxyUser => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::ReqSshPort
+                        } else {
+                            ActiveField::ReqSshPass
+                        })
+                    }
+                    ActiveField::ReqSshPass | ActiveField::ReqProxyPass => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::ReqSshUser
+                        } else {
+                            ActiveField::ReqProxyPresetName
+                        })
+                    }
+                    // Auth forms
+                    ActiveField::AuthUser => self.set_active_field(ActiveField::AuthPass),
+                    ActiveField::AuthPass => self.set_active_field(ActiveField::AuthUser),
+                    ActiveField::AuthApiKeyName => {
+                        self.set_active_field(ActiveField::AuthApiKeyVal)
+                    }
+                    ActiveField::AuthApiKeyVal => {
+                        self.set_active_field(ActiveField::AuthApiKeyName)
+                    }
+                    ActiveField::AuthOAuth2Url => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::AuthOAuth2Scope
+                    } else {
+                        ActiveField::AuthOAuth2ClientId
+                    }),
+                    ActiveField::AuthOAuth2ClientId => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AuthOAuth2Url
+                        } else {
+                            ActiveField::AuthOAuth2ClientSecret
+                        })
+                    }
+                    ActiveField::AuthOAuth2ClientSecret => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AuthOAuth2ClientId
+                        } else {
+                            ActiveField::AuthOAuth2Scope
+                        })
+                    }
+                    ActiveField::AuthOAuth2Scope => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::AuthOAuth2ClientSecret
+                    } else {
+                        ActiveField::AuthOAuth2Url
+                    }),
+                    ActiveField::AuthAwsAccessKey => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::AuthAwsService
+                    } else {
+                        ActiveField::AuthAwsSecretKey
+                    }),
+                    ActiveField::AuthAwsSecretKey => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::AuthAwsAccessKey
+                    } else {
+                        ActiveField::AuthAwsSessionToken
+                    }),
+                    ActiveField::AuthAwsSessionToken => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AuthAwsSecretKey
+                        } else {
+                            ActiveField::AuthAwsRegion
+                        })
+                    }
+                    ActiveField::AuthAwsRegion => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::AuthAwsSessionToken
+                    } else {
+                        ActiveField::AuthAwsService
+                    }),
+                    ActiveField::AuthAwsService => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::AuthAwsRegion
+                    } else {
+                        ActiveField::AuthAwsAccessKey
+                    }),
+                    // Cookie modal form
+                    ActiveField::CookieDomain => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::CookieValue
+                    } else {
+                        ActiveField::CookieName
+                    }),
+                    ActiveField::CookieName => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::CookieDomain
+                    } else {
+                        ActiveField::CookieValue
+                    }),
+                    ActiveField::CookieValue => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::CookieName
+                    } else {
+                        ActiveField::CookieDomain
+                    }),
+                    // MCP Client & AI Eval forms
+                    ActiveField::McpClientUrl => self.set_active_field(ActiveField::McpClientToken),
+                    ActiveField::McpClientToken => self.set_active_field(ActiveField::McpClientUrl),
+                    ActiveField::AiEvalTargetLabel(i) => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AiEvalTargetModel(i)
+                        } else {
+                            ActiveField::AiEvalTargetUrl(i)
+                        })
+                    }
+                    ActiveField::AiEvalTargetUrl(i) => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AiEvalTargetLabel(i)
+                        } else {
+                            ActiveField::AiEvalTargetKey(i)
+                        })
+                    }
+                    ActiveField::AiEvalTargetKey(i) => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AiEvalTargetUrl(i)
+                        } else {
+                            ActiveField::AiEvalTargetModel(i)
+                        })
+                    }
+                    ActiveField::AiEvalTargetModel(i) => {
+                        self.set_active_field(if ks.modifiers.shift {
+                            ActiveField::AiEvalTargetKey(i)
+                        } else {
+                            ActiveField::AiEvalTargetLabel(i)
+                        })
+                    }
+                    // Settings → Network Proxy form
+                    ActiveField::ProxyHost => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ProxyNoProxy
+                    } else {
+                        ActiveField::ProxyPort
+                    }),
                     ActiveField::ProxyPort => self.set_active_field(if ks.modifiers.shift {
                         ActiveField::ProxyHost
                     } else {
@@ -7402,19 +7546,57 @@ impl WePostApp {
                     } else {
                         ActiveField::ProxyNoProxy
                     }),
-                    ActiveField::ParamKey(i) => self.set_active_field(ActiveField::ParamVal(i)),
+                    ActiveField::ProxyNoProxy => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ProxyPass
+                    } else {
+                        ActiveField::ProxyHost
+                    }),
+                    // Params / Headers / Form KV tables (with Shift+Tab backward across rows)
+                    ActiveField::ParamKey(i) => {
+                        self.set_active_field(if ks.modifiers.shift && i > 0 {
+                            ActiveField::ParamVal(i - 1)
+                        } else {
+                            ActiveField::ParamVal(i)
+                        })
+                    }
                     ActiveField::ParamVal(i) => self.set_active_field(if ks.modifiers.shift {
                         ActiveField::ParamKey(i)
+                    } else if self.data.show_kv_description {
+                        ActiveField::ParamDesc(i)
                     } else {
                         ActiveField::ParamKey(i + 1)
                     }),
-                    ActiveField::HeaderKey(i) => self.set_active_field(ActiveField::HeaderVal(i)),
+                    ActiveField::ParamDesc(i) => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::ParamVal(i)
+                    } else {
+                        ActiveField::ParamKey(i + 1)
+                    }),
+                    ActiveField::HeaderKey(i) => {
+                        self.set_active_field(if ks.modifiers.shift && i > 0 {
+                            ActiveField::HeaderVal(i - 1)
+                        } else {
+                            ActiveField::HeaderVal(i)
+                        })
+                    }
                     ActiveField::HeaderVal(i) => self.set_active_field(if ks.modifiers.shift {
                         ActiveField::HeaderKey(i)
+                    } else if self.data.show_kv_description {
+                        ActiveField::HeaderDesc(i)
                     } else {
                         ActiveField::HeaderKey(i + 1)
                     }),
-                    ActiveField::FormKey(i) => self.set_active_field(ActiveField::FormVal(i)),
+                    ActiveField::HeaderDesc(i) => self.set_active_field(if ks.modifiers.shift {
+                        ActiveField::HeaderVal(i)
+                    } else {
+                        ActiveField::HeaderKey(i + 1)
+                    }),
+                    ActiveField::FormKey(i) => {
+                        self.set_active_field(if ks.modifiers.shift && i > 0 {
+                            ActiveField::FormVal(i - 1)
+                        } else {
+                            ActiveField::FormVal(i)
+                        })
+                    }
                     ActiveField::FormVal(i) => self.set_active_field(if ks.modifiers.shift {
                         ActiveField::FormKey(i)
                     } else {
@@ -7425,6 +7607,17 @@ impl WePostApp {
                 cx.notify();
             }
             "enter" => {
+                if matches!(
+                    self.active_field,
+                    ActiveField::ReqProxyPresetName
+                        | ActiveField::ReqSshHost
+                        | ActiveField::ReqSshPort
+                        | ActiveField::ReqSshUser
+                        | ActiveField::ReqSshPass
+                ) {
+                    self.save_draft_proxy_preset_and_apply(cx);
+                    return;
+                }
                 if self.active_field == ActiveField::RespSearch {
                     self.jump_resp_search_match(!ks.modifiers.shift, cx);
                     return;

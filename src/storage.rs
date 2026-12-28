@@ -1464,4 +1464,41 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn saved_proxy_presets_and_unknown_fields_persist_across_restarts() {
+        let dir =
+            std::env::temp_dir().join(format!("wepost_proxy_persist_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut data = AppData::default();
+        data.saved_proxy_presets
+            .push(crate::model::SavedProxyPreset {
+                id: "ssh-1".into(),
+                name: "Jumpbox".into(),
+                kind: "ssh".into(),
+                scheme: "ssh".into(),
+                host: "10.0.0.8".into(),
+                port: "22".into(),
+                username: "ops".into(),
+                password: "secret".into(),
+            });
+        data.extra_fields
+            .insert("futureField".into(), serde_json::json!({"ok": true}));
+
+        let json = serde_json::to_string_pretty(&data).unwrap();
+        fs::write(dir.join("data.json"), json).unwrap();
+
+        let (loaded, recovered) = load_app_data_from_dir(&dir);
+        assert!(!recovered);
+        assert_eq!(loaded.saved_proxy_presets.len(), 1);
+        assert_eq!(loaded.saved_proxy_presets[0].name, "Jumpbox");
+        assert_eq!(loaded.saved_proxy_presets[0].host, "10.0.0.8");
+        assert_eq!(
+            loaded.extra_fields.get("futureField"),
+            Some(&serde_json::json!({"ok": true}))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

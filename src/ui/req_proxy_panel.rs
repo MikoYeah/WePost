@@ -37,7 +37,7 @@ impl WePostApp {
         if !entry.is_overridden() {
             self.data.request_proxy_overrides.remove(&rid);
         }
-        self.persist();
+        self.persist_sync();
     }
 
     pub(crate) fn open_new_proxy_preset_form(&mut self, kind: &str, cx: &mut Context<Self>) {
@@ -156,6 +156,8 @@ impl WePostApp {
         }
         self.req_proxy_editing_id = None;
         self.active_field = ActiveField::None;
+        // Always flush saved_proxy_presets synchronously even if no request is active
+        self.persist_sync();
         self.apply_saved_proxy_preset(&saved, cx);
     }
 
@@ -1204,7 +1206,7 @@ impl WePostApp {
                                     this.req_proxy_editing_id = None;
                                     this.req_proxy_form_open = false;
                                 }
-                                this.persist();
+                                this.persist_sync();
                                 this.show_toast(format!("已删除预设「{pname_del}」"), cx);
                                 cx.notify();
                             }),

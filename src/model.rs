@@ -752,6 +752,9 @@ pub struct AppData {
     /// Reusable saved SSH jumpbox / proxy presets (CRUD in Request Proxy tab).
     #[serde(default)]
     pub saved_proxy_presets: Vec<SavedProxyPreset>,
+    /// Preserves unknown future JSON fields so older binaries never strip newer settings.
+    #[serde(flatten, default)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_kv_key_ratio() -> f32 {
@@ -995,6 +998,7 @@ impl Default for AppData {
             kv_key_ratio: default_kv_key_ratio(),
             request_proxy_overrides: HashMap::new(),
             saved_proxy_presets: Vec::new(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
