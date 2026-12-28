@@ -15,7 +15,8 @@ use crate::icons::icon_svg;
 #[allow(unused_imports)]
 use crate::markdown::{
     MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
-    parse_markdown_blocks, render_markdown, render_markdown_source_line, word_byte_bounds_at,
+    highlight_code_block, parse_markdown_blocks, render_markdown, render_markdown_source_line,
+    word_byte_bounds_at,
 };
 #[allow(unused_imports)]
 use crate::motion::{
@@ -3081,11 +3082,66 @@ impl WePostApp {
         theme: &AppTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let code = self
-            .active_request()
+        let ui_lang = &self.data.language;
+        let active_req = self.active_request();
+        let req_method = active_req
+            .map(|r| r.method_str().to_string())
+            .unwrap_or_else(|| "GET".to_string());
+        let req_name = active_req
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| tr(ui_lang, "未选择请求", "No Request Selected").to_string());
+        let code = active_req
             .map(|r| generate_code(r, self.active_env(), self.codegen_lang))
             .unwrap_or_else(|| "// 请先选择一个请求".to_string());
         let code_copy = code.clone();
+
+        let syntax_lang = match self.codegen_lang {
+            CodeLang::Curl => "bash",
+            CodeLang::JavaOkHttp | CodeLang::JavaHutool => "java",
+            CodeLang::PythonRequests | CodeLang::PythonHttpx => "python",
+            CodeLang::JsFetch | CodeLang::TsFetch => "ts",
+            CodeLang::GoHttp => "go",
+            CodeLang::RustReqwest => "rust",
+            CodeLang::CSharpHttpClient => "csharp",
+        };
+        let lang_meta = |lang: CodeLang| -> (&'static str, gpui::Hsla) {
+            match lang {
+                CodeLang::Curl => ("SH", gpui::rgb(0x10b981).into()),
+                CodeLang::JavaOkHttp | CodeLang::JavaHutool => ("JV", gpui::rgb(0xf59e0b).into()),
+                CodeLang::PythonRequests | CodeLang::PythonHttpx => {
+                    ("PY", gpui::rgb(0x3b82f6).into())
+                }
+                CodeLang::JsFetch => ("JS", gpui::rgb(0xeab308).into()),
+                CodeLang::TsFetch => ("TS", gpui::rgb(0x0284c7).into()),
+                CodeLang::GoHttp => ("GO", gpui::rgb(0x06b6d4).into()),
+                CodeLang::RustReqwest => ("RS", gpui::rgb(0xf97316).into()),
+                CodeLang::CSharpHttpClient => ("C#", gpui::rgb(0x8b5cf6).into()),
+            }
+        };
+
+        let line_count = code.lines().count().max(1);
+        let char_count = code.chars().count();
+        let code_hl = highlight_code_block(&code, syntax_lang, theme);
+        let code_blk_idx = self.push_selectable_block(code.clone());
+        let selectable_code = self.render_selectable_ai_text(
+            code_blk_idx,
+            code,
+            &code_hl,
+            &[],
+            12.2,
+            1.66,
+            theme.text_primary,
+            FontWeight::NORMAL,
+            true,
+            theme,
+            cx,
+        );
+        let gutter_nums: String = (1..=line_count)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let m_col = method_color(theme, &req_method);
+        let m_bg = method_tint_bg(theme, &req_method);
 
         div()
             .id("codegen-modal-backdrop")
@@ -3100,174 +3156,370 @@ impl WePostApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.codegen_modal_open = false;
+                    this.clear_ai_selection();
                     cx.notify();
                 }),
             )
             .child(animate_modal_card(
                 "anim-codegen-modal",
                 div()
-                    .w(px(660.0))
-                    .max_h(px(540.0))
+                    .w(px(860.0))
+                    .h(px(560.0))
                     .rounded(px(14.0))
                     .bg(theme.bg_elevated)
                     .border_1()
                     .border_color(theme.border_subtle)
                     .shadow(shadow_modal(theme))
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Left: Sleek Language Rail
                     .child(
                         div()
-                            .h(px(44.0))
-                            .px(px(16.0))
-                            .border_b_1()
+                            .w(px(204.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(theme.bg_window)
+                            .border_r_1()
                             .border_color(theme.border_hairline)
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .child(
                                 div()
+                                    .h(px(48.0))
+                                    .px(px(14.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon_svg("icons/terminal.svg", px(14.0), theme.accent))
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child("生成调用代码 (Code Snippet)"),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(icon_svg(
+                                                "icons/code.svg",
+                                                px(14.0),
+                                                theme.accent,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(tr(ui_lang, "生成代码", "Code Snippet")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(theme.bg_subtle)
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child("10"),
                                     ),
                             )
                             .child(
                                 div()
+                                    .id("codegen-lang-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p(px(8.0))
                                     .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
+                                    .flex_col()
+                                    .gap(px(2.5))
+                                    .children(CodeLang::ALL.iter().copied().map(|lang| {
+                                        let active = self.codegen_lang == lang;
+                                        let (tag, tag_col) = lang_meta(lang);
+                                        let mut tag_bg = tag_col;
+                                        tag_bg.a = if theme.is_dark { 0.16 } else { 0.11 };
                                         div()
-                                            .id("btn-codegen-copy")
-                                            .h(px(26.0))
+                                            .id(SharedString::from(format!("clang-{lang:?}")))
+                                            .relative()
+                                            .h(px(34.0))
                                             .px(px(10.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.accent)
-                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .rounded(px(8.0))
+                                            .bg(if active {
+                                                theme.accent_soft
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(
+                                                |s| {
+                                                    if active { s } else { s.bg(theme.bg_hover) }
+                                                },
+                                            )
                                             .flex()
                                             .items_center()
+                                            .gap(px(9.0))
                                             .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_fg)
-                                            .child("复制代码")
+                                            .when(active, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(2.5))
+                                                        .h(px(14.0))
+                                                        .rounded_full()
+                                                        .bg(theme.accent)
+                                                        .flex_shrink_0(),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(24.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(4.5))
+                                                    .bg(tag_bg)
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(tag_col)
+                                                    .child(tag),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if active {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(lang.label()),
+                                            )
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            code_copy.clone(),
-                                                        ),
-                                                    );
-                                                    this.show_toast(
-                                                        format!(
-                                                            "已复制 {} 代码",
-                                                            this.codegen_lang.label()
-                                                        ),
-                                                        cx,
-                                                    );
+                                                    this.codegen_lang = lang;
+                                                    this.clear_ai_selection();
+                                                    cx.notify();
                                                 }),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(tr(
+                                        ui_lang,
+                                        "↑↓ 切换语言 · Esc 关闭",
+                                        "↑↓ Switch · Esc Close",
+                                    )),
+                            ),
+                    )
+                    // Right: Syntax-Highlighted Selectable Code Editor
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(theme.bg_surface)
+                            .flex()
+                            .flex_col()
+                            // Editor Header
+                            .child(
+                                div()
+                                    .h(px(48.0))
+                                    .px(px(16.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(m_bg)
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(m_col)
+                                                    .flex_shrink_0()
+                                                    .child(method_short_label(&req_method)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(req_name),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .id("btn-close-codegen")
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .rounded(px(6.0))
-                                            .hover(|s| s.bg(theme.bg_hover))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .child(icon_svg(
-                                                "icons/x.svg",
-                                                px(13.0),
-                                                theme.text_muted,
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.codegen_modal_open = false;
-                                                    cx.notify();
-                                                }),
+                                            .gap(px(8.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("btn-codegen-copy")
+                                                    .h(px(28.0))
+                                                    .px(px(12.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.accent)
+                                                    .hover(|s| s.bg(theme.accent_hover))
+                                                    .shadow(shadow_accent(theme))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent_fg)
+                                                    .child(icon_svg(
+                                                        "icons/copy.svg",
+                                                        px(11.5),
+                                                        theme.accent_fg,
+                                                    ))
+                                                    .child(tr(ui_lang, "复制代码", "Copy Code"))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    code_copy.clone(),
+                                                                ),
+                                                            );
+                                                            this.show_toast(
+                                                                format!(
+                                                                    "已复制 {} 代码",
+                                                                    this.codegen_lang.label()
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-close-codegen")
+                                                    .w(px(26.0))
+                                                    .h(px(26.0))
+                                                    .rounded(px(6.0))
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .child(icon_svg(
+                                                        "icons/x.svg",
+                                                        px(13.0),
+                                                        theme.text_muted,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.codegen_modal_open = false;
+                                                            this.clear_ai_selection();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
                                             ),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .children(CodeLang::ALL.iter().copied().map(|lang| {
-                                let active = self.codegen_lang == lang;
+                            )
+                            // Editor Canvas with Gutter + Highlighted Selectable Code
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("clang-{lang:?}")))
-                                    .h(px(24.0))
-                                    .px(px(9.0))
-                                    .rounded(px(6.0))
-                                    .bg(if active {
-                                        theme.accent_soft
-                                    } else {
-                                        theme.bg_subtle
-                                    })
-                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .id("codegen-body-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .px(px(14.0))
+                                    .py(px(14.0))
+                                    .child(animate_reveal(
+                                        SharedString::from(format!(
+                                            "codegen-reveal-{:?}",
+                                            self.codegen_lang
+                                        )),
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .min_w(px(26.0))
+                                                    .flex_shrink_0()
+                                                    .pr(px(6.0))
+                                                    .border_r_1()
+                                                    .border_color(theme.border_hairline)
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.5))
+                                                    .line_height(px(12.2 * 1.66))
+                                                    .text_color(theme.text_muted)
+                                                    .opacity(0.55)
+                                                    .text_right()
+                                                    .child(gutter_nums),
+                                            )
+                                            .child(div().flex_1().min_w_0().child(selectable_code)),
+                                    )),
+                            )
+                            // Editor Footer
+                            .child(
+                                div()
+                                    .h(px(30.0))
+                                    .px(px(16.0))
+                                    .bg(theme.bg_window)
+                                    .border_t_1()
+                                    .border_color(theme.border_hairline)
                                     .flex()
                                     .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        theme.accent
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .child(lang.label())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.codegen_lang = lang;
-                                            cx.notify();
-                                        }),
-                                    )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("codegen-body-scroll")
-                            .flex_1()
-                            .min_h(px(280.0))
-                            .max_h(px(380.0))
-                            .overflow_y_scroll()
-                            .p(px(14.0))
-                            .rounded_b(px(13.0))
-                            .bg(theme.bg_window)
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.0))
-                            .line_height(px(19.0))
-                            .text_color(theme.text_primary)
-                            .child(code),
+                                    .justify_between()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(div().font_family(FONT_MONO).child(format!(
+                                        "{} · {} 行 · {} 字符",
+                                        self.codegen_lang.label(),
+                                        line_count,
+                                        char_count
+                                    )))
+                                    .child(tr(
+                                        ui_lang,
+                                        "支持鼠标拖选部分代码 · ⌘C 复制",
+                                        "Drag to select · ⌘C to copy",
+                                    )),
+                            ),
                     ),
             ))
     }

@@ -39,9 +39,9 @@ use highlight::{
 };
 use http_engine::{
     BenchReport, ReleaseInfo, build_curl_command, check_latest_release, download_release_asset,
-    execute_request_with_options, extract_set_cookies, format_bytes, format_graphql_pretty,
-    format_json_pretty, format_xml_pretty, install_and_relaunch_update, run_load_benchmark,
-    test_proxy_connection,
+    execute_request_with_options, extract_set_cookies, filter_json_empty_values, format_bytes,
+    format_graphql_pretty, format_json_pretty, format_xml_pretty, install_and_relaunch_update,
+    run_load_benchmark, test_proxy_connection,
 };
 use i18n::{tr, translate_toast};
 use icons::{WePostAssets, icon_svg};
@@ -143,6 +143,8 @@ struct WePostApp {
     kv_bulk_text: String,
     resp_tab: RespTab,
     resp_raw_mode: bool,
+    resp_hide_empty: bool,
+    resp_filtered_cache: std::cell::RefCell<Option<(String, u64, String, Arc<Vec<String>>, usize)>>,
     ai_resp_view: AiRespViewMode,
     ai_thinking_collapsed: bool,
     ai_sel_anchor: Option<(usize, usize)>,
@@ -517,6 +519,8 @@ impl WePostApp {
             kv_bulk_text: String::new(),
             resp_tab: RespTab::Body,
             resp_raw_mode: false,
+            resp_hide_empty: false,
+            resp_filtered_cache: std::cell::RefCell::new(None),
             ai_resp_view: AiRespViewMode::Rendered,
             ai_thinking_collapsed: false,
             ai_sel_anchor: None,
@@ -4855,6 +4859,29 @@ impl WePostApp {
         }
     }
 
+    fn filtered_response_for(
+        &self,
+        req_id: &str,
+        body: &str,
+    ) -> Option<(String, Arc<Vec<String>>, usize)> {
+        if let Some((cid, cseq, pretty, lines, hidden)) = &*self.resp_filtered_cache.borrow()
+            && cid == req_id
+            && *cseq == self.response_seq
+        {
+            return Some((pretty.clone(), Arc::clone(lines), *hidden));
+        }
+        let (pretty, hidden) = filter_json_empty_values(body)?;
+        let lines = Arc::new(pretty.lines().map(str::to_string).collect::<Vec<String>>());
+        *self.resp_filtered_cache.borrow_mut() = Some((
+            req_id.to_string(),
+            self.response_seq,
+            pretty.clone(),
+            Arc::clone(&lines),
+            hidden,
+        ));
+        Some((pretty, lines, hidden))
+    }
+
     fn active_response_lines(&self) -> Option<Arc<Vec<String>>> {
         let req_id = self.active_req_id.as_deref()?;
         if self.resp_tab == RespTab::Scripts {
@@ -4869,6 +4896,10 @@ impl WePostApp {
         };
         if self.resp_raw_mode {
             Some(Arc::clone(&res.cached_raw_lines))
+        } else if self.resp_hide_empty
+            && let Some((_, lines, _)) = self.filtered_response_for(req_id, &res.body)
+        {
+            Some(lines)
         } else {
             Some(Arc::clone(&res.cached_pretty_lines))
         }
@@ -4887,14 +4918,14 @@ impl WePostApp {
         matches!(self.responses.get(req_id), Some(ResponseState::Success(_)))
     }
 
-    fn clear_ai_selection(&mut self) {
+    pub(crate) fn clear_ai_selection(&mut self) {
         self.ai_sel_anchor = None;
         self.ai_sel_end = None;
         self.ai_selecting = false;
         self.ai_ctx_menu = None;
     }
 
-    fn push_selectable_block(&self, text: String) -> usize {
+    pub(crate) fn push_selectable_block(&self, text: String) -> usize {
         let mut cache = self.ai_blocks_cache.borrow_mut();
         let idx = cache.len();
         cache.push(text);
@@ -6214,10 +6245,29 @@ impl WePostApp {
             cx.notify();
             return;
         }
-        if self.codegen_modal_open && ks.key == "escape" {
-            self.codegen_modal_open = false;
-            cx.notify();
-            return;
+        if self.codegen_modal_open {
+            if ks.key == "escape" {
+                self.codegen_modal_open = false;
+                self.clear_ai_selection();
+                cx.notify();
+                return;
+            }
+            if matches!(ks.key.as_str(), "up" | "down") && !cmd {
+                let all = CodeLang::ALL;
+                let cur = all
+                    .iter()
+                    .position(|&l| l == self.codegen_lang)
+                    .unwrap_or(0);
+                let next = if ks.key == "up" {
+                    if cur == 0 { all.len() - 1 } else { cur - 1 }
+                } else {
+                    (cur + 1) % all.len()
+                };
+                self.codegen_lang = all[next];
+                self.clear_ai_selection();
+                cx.notify();
+                return;
+            }
         }
         if self.cookies_modal_open && ks.key == "escape" {
             self.cookies_modal_open = false;
@@ -13598,6 +13648,77 @@ impl WePostApp {
                                                     }),
                                                 ),
                                         )
+                                        .child({
+                                            let hidden_cnt = if self.resp_hide_empty && !self.resp_raw_mode {
+                                                self.active_req_id
+                                                    .as_deref()
+                                                    .and_then(|rid| self.filtered_response_for(rid, &res.body))
+                                                    .map(|(_, _, h)| h)
+                                                    .unwrap_or(0)
+                                            } else {
+                                                0
+                                            };
+                                            let hide_on = self.resp_hide_empty && !self.resp_raw_mode;
+                                            let btn_label = if hide_on && hidden_cnt > 0 {
+                                                format!(
+                                                    "{} -{}",
+                                                    tr(lang, "去空", "Compact"),
+                                                    hidden_cnt
+                                                )
+                                            } else {
+                                                tr(lang, "去空", "Hide Empty").to_string()
+                                            };
+                                            div()
+                                                .id("btn-resp-hide-empty")
+                                                .h(px(22.0))
+                                                .px(px(6.5))
+                                                .rounded(px(theme.radius_sm))
+                                                .bg(if hide_on {
+                                                    theme.accent_soft
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .font_weight(if hide_on {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if hide_on {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .whitespace_nowrap()
+                                                .tooltip(tip_fn(
+                                                    tr(
+                                                        lang,
+                                                        "隐藏 JSON 中的 null、空字符串、空数组和空对象（保留 false 与 0）",
+                                                        "Hide null, empty strings, empty arrays & empty objects (keeps false and 0)",
+                                                    ),
+                                                    None,
+                                                    theme.is_dark,
+                                                ))
+                                                .child(btn_label)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.resp_tab = RespTab::Body;
+                                                        this.resp_raw_mode = false;
+                                                        this.resp_hide_empty = !this.resp_hide_empty;
+                                                        this.resp_sel_anchor = None;
+                                                        this.resp_sel_end = None;
+                                                        this.resp_folded_lines.clear();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                        })
                                         .child(
                                             div()
                                                 .id("btn-resp-header-search")
@@ -13692,8 +13813,15 @@ impl WePostApp {
                                                 ),
                                         )
                                         .child({
+                                            let is_filtered_copy = self.resp_hide_empty && !self.resp_raw_mode;
                                             let copy_body_hdr = if self.resp_raw_mode {
                                                 res.body.clone()
+                                            } else if is_filtered_copy
+                                                && let Some(rid) = self.active_req_id.as_deref()
+                                                && let Some((pretty, _, _)) =
+                                                    self.filtered_response_for(rid, &res.body)
+                                            {
+                                                pretty
                                             } else {
                                                 res.formatted_body.clone()
                                             };
@@ -13708,7 +13836,11 @@ impl WePostApp {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .tooltip(tip_fn(
-                                                    tr(lang, "复制响应体", "Copy Response Body"),
+                                                    if is_filtered_copy {
+                                                        tr(lang, "复制去空后的响应体", "Copy Compact JSON")
+                                                    } else {
+                                                        tr(lang, "复制响应体", "Copy Response Body")
+                                                    },
                                                     None,
                                                     theme.is_dark,
                                                 ))
@@ -13727,7 +13859,11 @@ impl WePostApp {
                                                             ),
                                                         );
                                                         this.show_toast(
-                                                            "已复制响应体到剪贴板",
+                                                            if is_filtered_copy {
+                                                                "已复制去空后的响应体"
+                                                            } else {
+                                                                "已复制响应体到剪贴板"
+                                                            },
                                                             cx,
                                                         );
                                                     }),
@@ -13946,8 +14082,17 @@ impl WePostApp {
                     ));
                     let inner = match self.resp_tab {
                     RespTab::Body => {
-                        let content = if self.resp_raw_mode {
+                        let filtered_opt = if !self.resp_raw_mode && self.resp_hide_empty {
+                            self.active_req_id
+                                .as_deref()
+                                .and_then(|rid| self.filtered_response_for(rid, &res.body))
+                        } else {
+                            None
+                        };
+                        let content: &str = if self.resp_raw_mode {
                             &res.body
+                        } else if let Some((ref pretty, _, _)) = filtered_opt {
+                            pretty.as_str()
                         } else {
                             &res.formatted_body
                         };
@@ -13958,6 +14103,8 @@ impl WePostApp {
                             } else {
                                 Arc::new(content.lines().map(str::to_string).collect())
                             }
+                        } else if let Some((_, ref flines, _)) = filtered_opt {
+                            Arc::clone(flines)
                         } else if !res.cached_pretty_lines.is_empty() {
                             Arc::clone(&res.cached_pretty_lines)
                         } else {
@@ -15927,7 +16074,7 @@ impl WePostApp {
             .into_any_element()
     }
 
-    fn render_selectable_ai_text(
+    pub(crate) fn render_selectable_ai_text(
         &self,
         block_idx: usize,
         plain: String,

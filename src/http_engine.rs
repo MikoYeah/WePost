@@ -2880,6 +2880,48 @@ pub async fn run_load_benchmark(
     }
 }
 
+/// Recursively prune `null`, empty strings `""`, empty arrays `[]`, and empty objects `{}`
+/// from JSON objects (strictly preserving `false` and `0` as meaningful values).
+/// Returns `Some((pretty_json, hidden_field_count))` if `raw` is valid JSON.
+pub fn filter_json_empty_values(raw: &str) -> Option<(String, usize)> {
+    fn is_empty_val(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => true,
+            serde_json::Value::String(s) => s.is_empty(),
+            serde_json::Value::Array(a) => a.is_empty(),
+            serde_json::Value::Object(m) => m.is_empty(),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
+        }
+    }
+
+    fn prune(v: serde_json::Value, hidden: &mut usize) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, val) in map {
+                    let cleaned = prune(val, hidden);
+                    if is_empty_val(&cleaned) {
+                        *hidden += 1;
+                    } else {
+                        out.insert(k, cleaned);
+                    }
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.into_iter().map(|item| prune(item, hidden)).collect())
+            }
+            other => other,
+        }
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let mut hidden = 0usize;
+    let pruned = prune(parsed, &mut hidden);
+    let pretty = serde_json::to_string_pretty(&pruned).ok()?;
+    Some((pretty, hidden))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3166,5 +3208,30 @@ mod tests {
         assert!(out.contains("{{userId}}"));
         assert!(out.contains("\"\"\"line 1\n  line 2 { raw }\"\"\""));
         assert!(out.contains("    id name\n  }\n}"));
+    }
+
+    #[test]
+    fn filter_json_empty_values_prunes_empty_and_null_while_keeping_false_and_zero() {
+        let raw = r#"{
+            "id": 0,
+            "firstLogin": false,
+            "name": "alice",
+            "birthday": "",
+            "email": null,
+            "tags": [],
+            "nestedEmpty": { "a": "", "b": null },
+            "nestedKeep": { "x": 1, "y": "" }
+        }"#;
+        let (filtered, hidden) = filter_json_empty_values(raw).unwrap();
+        assert!(filtered.contains("\"id\": 0"));
+        assert!(filtered.contains("\"firstLogin\": false"));
+        assert!(filtered.contains("\"name\": \"alice\""));
+        assert!(filtered.contains("\"x\": 1"));
+        assert!(!filtered.contains("birthday"));
+        assert!(!filtered.contains("email"));
+        assert!(!filtered.contains("tags"));
+        assert!(!filtered.contains("nestedEmpty"));
+        assert!(!filtered.contains("\"y\""));
+        assert_eq!(hidden, 7);
     }
 }
