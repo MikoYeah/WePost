@@ -78,6 +78,7 @@ pub enum PopupMenu {
     BodyMode,
     SidebarAdd,
     PluginPicker,
+    RespFilter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

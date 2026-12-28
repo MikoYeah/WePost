@@ -38,10 +38,10 @@ use highlight::{
     word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized,
 };
 use http_engine::{
-    BenchReport, ReleaseInfo, build_curl_command, check_latest_release, download_release_asset,
-    execute_request_with_options, extract_set_cookies, filter_json_empty_values, format_bytes,
-    format_graphql_pretty, format_json_pretty, format_xml_pretty, install_and_relaunch_update,
-    run_load_benchmark, test_proxy_connection,
+    BenchReport, JsonFilterOptions, ReleaseInfo, build_curl_command, check_latest_release,
+    download_release_asset, execute_request_with_options, extract_set_cookies,
+    filter_json_with_options, format_bytes, format_graphql_pretty, format_json_pretty,
+    format_xml_pretty, install_and_relaunch_update, run_load_benchmark, test_proxy_connection,
 };
 use i18n::{tr, translate_toast};
 use icons::{WePostAssets, icon_svg};
@@ -143,8 +143,17 @@ struct WePostApp {
     kv_bulk_text: String,
     resp_tab: RespTab,
     resp_raw_mode: bool,
-    resp_hide_empty: bool,
-    resp_filtered_cache: std::cell::RefCell<Option<(String, u64, String, Arc<Vec<String>>, usize)>>,
+    resp_filter_opts: JsonFilterOptions,
+    resp_filtered_cache: std::cell::RefCell<
+        Option<(
+            String,
+            u64,
+            JsonFilterOptions,
+            String,
+            Arc<Vec<String>>,
+            usize,
+        )>,
+    >,
     ai_resp_view: AiRespViewMode,
     ai_thinking_collapsed: bool,
     ai_sel_anchor: Option<(usize, usize)>,
@@ -173,6 +182,7 @@ struct WePostApp {
     scrollbar_fade_tasks: HashMap<&'static str, gpui::Task<()>>,
     watermark_svg_cache: std::cell::RefCell<Option<(String, SharedString, Vec<u8>, f32, f32)>>,
     body_mode_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    resp_filter_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     sidebar_add_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     plugin_picker_btn_pos: std::rc::Rc<std::cell::Cell<(f32, f32, f32)>>,
     field_note_modal: Option<(String, String, bool)>,
@@ -519,7 +529,7 @@ impl WePostApp {
             kv_bulk_text: String::new(),
             resp_tab: RespTab::Body,
             resp_raw_mode: false,
-            resp_hide_empty: false,
+            resp_filter_opts: JsonFilterOptions::default(),
             resp_filtered_cache: std::cell::RefCell::new(None),
             ai_resp_view: AiRespViewMode::Rendered,
             ai_thinking_collapsed: false,
@@ -549,6 +559,7 @@ impl WePostApp {
             scrollbar_fade_tasks: HashMap::new(),
             watermark_svg_cache: std::cell::RefCell::new(None),
             body_mode_btn_pos: std::rc::Rc::new(std::cell::Cell::new((280.0, 174.0))),
+            resp_filter_btn_pos: std::rc::Rc::new(std::cell::Cell::new((960.0, 174.0))),
             sidebar_add_btn_pos: std::rc::Rc::new(std::cell::Cell::new((210.0, 80.0))),
             plugin_picker_btn_pos: std::rc::Rc::new(std::cell::Cell::new((420.0, 174.0, 160.0))),
             field_note_modal: None,
@@ -4864,17 +4875,23 @@ impl WePostApp {
         req_id: &str,
         body: &str,
     ) -> Option<(String, Arc<Vec<String>>, usize)> {
-        if let Some((cid, cseq, pretty, lines, hidden)) = &*self.resp_filtered_cache.borrow()
+        let opts = self.resp_filter_opts;
+        if !opts.any_enabled() {
+            return None;
+        }
+        if let Some((cid, cseq, copts, pretty, lines, hidden)) = &*self.resp_filtered_cache.borrow()
             && cid == req_id
             && *cseq == self.response_seq
+            && *copts == opts
         {
             return Some((pretty.clone(), Arc::clone(lines), *hidden));
         }
-        let (pretty, hidden) = filter_json_empty_values(body)?;
+        let (pretty, hidden) = filter_json_with_options(body, opts)?;
         let lines = Arc::new(pretty.lines().map(str::to_string).collect::<Vec<String>>());
         *self.resp_filtered_cache.borrow_mut() = Some((
             req_id.to_string(),
             self.response_seq,
+            opts,
             pretty.clone(),
             Arc::clone(&lines),
             hidden,
@@ -4896,7 +4913,7 @@ impl WePostApp {
         };
         if self.resp_raw_mode {
             Some(Arc::clone(&res.cached_raw_lines))
-        } else if self.resp_hide_empty
+        } else if self.resp_filter_opts.any_enabled()
             && let Some((_, lines, _)) = self.filtered_response_for(req_id, &res.body)
         {
             Some(lines)
@@ -13583,23 +13600,64 @@ impl WePostApp {
                                     } else {
                                         res.status.to_string()
                                     };
-                                    let timing_str = format!(
-                                        "{}ms · {}",
-                                        res.duration_ms,
-                                        format_bytes(res.size_bytes)
-                                    );
+                                    let duration_str = format!("{}ms", res.duration_ms);
+                                    let size_str = format_bytes(res.size_bytes);
+                                    let timing_str = format!("{duration_str} · {size_str}");
+                                    let filter_btn_pos_cell = self.resp_filter_btn_pos.clone();
+                                    let filter_open = self.popup_menu == PopupMenu::RespFilter;
+                                    let hide_on =
+                                        self.resp_filter_opts.any_enabled() && !self.resp_raw_mode;
+                                    let hidden_cnt = if hide_on {
+                                        self.active_req_id
+                                            .as_deref()
+                                            .and_then(|rid| {
+                                                self.filtered_response_for(rid, &res.body)
+                                            })
+                                            .map(|(_, _, h)| h)
+                                            .unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    let filter_tip_title = if hide_on {
+                                        if hidden_cnt > 0 {
+                                            format!("过滤选项（已隐藏 {hidden_cnt} 项）")
+                                        } else {
+                                            "过滤选项（已开启）".to_string()
+                                        }
+                                    } else {
+                                        tr(
+                                            lang,
+                                            "过滤响应字段（null / 空值）",
+                                            "Filter Response Fields (null / empty)",
+                                        )
+                                        .to_string()
+                                    };
+                                    let is_filtered_copy = hide_on;
+                                    let copy_body_hdr = if self.resp_raw_mode {
+                                        res.body.clone()
+                                    } else if is_filtered_copy
+                                        && let Some(rid) = self.active_req_id.as_deref()
+                                        && let Some((pretty, _, _)) =
+                                            self.filtered_response_for(rid, &res.body)
+                                    {
+                                        pretty
+                                    } else {
+                                        res.formatted_body.clone()
+                                    };
+                                    let search_on =
+                                        self.resp_search_open || !self.resp_search.is_empty();
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(6.0))
                                         .min_w_0()
                                         .text_size(px(10.5))
                                         .child(
                                             div()
                                                 .id("resp-status-pill")
                                                 .max_w(px(82.0))
-                                                .px(px(6.0))
-                                                .py(px(2.0))
+                                                .px(px(6.5))
+                                                .py(px(2.5))
                                                 .rounded_full()
                                                 .bg(st_bg)
                                                 .flex()
@@ -13627,15 +13685,42 @@ impl WePostApp {
                                         .child(
                                             div()
                                                 .id("btn-resp-timing-jump")
-                                                .px(px(4.0))
+                                                .px(px(5.0))
                                                 .py(px(1.5))
-                                                .rounded(px(4.5))
+                                                .rounded(px(5.0))
                                                 .hover(|s| s.bg(theme.bg_hover))
                                                 .cursor_pointer()
+                                                .flex()
+                                                .flex_col()
+                                                .items_end()
+                                                .justify_center()
+                                                .gap(px(1.0))
                                                 .font_family(FONT_MONO)
-                                                .text_color(theme.text_muted)
-                                                .whitespace_nowrap()
-                                                .child(timing_str)
+                                                .tooltip(tip_fn(
+                                                    format!("耗时 {duration_str} · 大小 {size_str}"),
+                                                    Some(
+                                                        tr(lang, "点击查看时间线", "View Timeline")
+                                                            .to_string(),
+                                                    ),
+                                                    theme.is_dark,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .line_height(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_secondary)
+                                                        .whitespace_nowrap()
+                                                        .child(duration_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.0))
+                                                        .line_height(px(10.0))
+                                                        .text_color(theme.text_muted)
+                                                        .whitespace_nowrap()
+                                                        .child(size_str),
+                                                )
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
@@ -13647,266 +13732,251 @@ impl WePostApp {
                                         )
                                         .child(
                                             div()
-                                                .w(px(1.0))
-                                                .h(px(12.0))
-                                                .mx(px(2.0))
-                                                .bg(theme.border_hairline)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child({
-                                            let hidden_cnt = if self.resp_hide_empty
-                                                && !self.resp_raw_mode
-                                            {
-                                                self.active_req_id
-                                                    .as_deref()
-                                                    .and_then(|rid| {
-                                                        self.filtered_response_for(rid, &res.body)
-                                                    })
-                                                    .map(|(_, _, h)| h)
-                                                    .unwrap_or(0)
-                                            } else {
-                                                0
-                                            };
-                                            let hide_on =
-                                                self.resp_hide_empty && !self.resp_raw_mode;
-                                            let tip_title = if hide_on {
-                                                if hidden_cnt > 0 {
-                                                    format!(
-                                                        "已隐藏 {hidden_cnt} 个空值/null（点击恢复全部）"
-                                                    )
-                                                } else {
-                                                    "隐藏空值已开启（点击恢复全部）".to_string()
-                                                }
-                                            } else {
-                                                tr(
-                                                    lang,
-                                                    "隐藏空值与 null（保留 false 与 0）",
-                                                    "Hide empty & null fields (keeps false & 0)",
-                                                )
-                                                .to_string()
-                                            };
-                                            div()
-                                                .id("btn-resp-hide-empty")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(theme.radius_sm))
-                                                .bg(if hide_on {
-                                                    theme.accent_soft
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(theme.bg_hover))
                                                 .flex()
                                                 .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(tip_title, None, theme.is_dark))
-                                                .child(icon_svg(
-                                                    "icons/filter.svg",
-                                                    px(12.0),
-                                                    if hide_on {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.text_muted
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.resp_tab = RespTab::Body;
-                                                        this.resp_raw_mode = false;
-                                                        this.resp_hide_empty =
-                                                            !this.resp_hide_empty;
-                                                        this.resp_sel_anchor = None;
-                                                        this.resp_sel_end = None;
-                                                        this.resp_folded_lines.clear();
-                                                        if this.resp_hide_empty {
-                                                            let cnt = this
-                                                                .active_req_id
-                                                                .as_deref()
-                                                                .and_then(|rid| {
-                                                                    let ResponseState::Success(r) =
-                                                                        this.responses.get(rid)?
-                                                                    else {
-                                                                        return None;
-                                                                    };
-                                                                    this.filtered_response_for(
-                                                                        rid, &r.body,
-                                                                    )
-                                                                    .map(|(_, _, h)| h)
-                                                                })
-                                                                .unwrap_or(0);
-                                                            this.show_toast(
-                                                                format!(
-                                                                    "已隐藏 {cnt} 个空值与 null 字段"
-                                                                ),
-                                                                cx,
-                                                            );
+                                                .gap(px(1.5))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(theme.bg_subtle)
+                                                .border_1()
+                                                .border_color(theme.border_hairline)
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .id("btn-resp-hide-empty")
+                                                        .relative()
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.0))
+                                                        .bg(if filter_open || hide_on {
+                                                            theme.accent_soft
                                                         } else {
-                                                            this.show_toast(
-                                                                "已恢复完整 JSON 响应",
-                                                                cx,
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("btn-resp-header-search")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(theme.radius_sm))
-                                                .bg(if self.resp_search_open || !self.resp_search.is_empty() {
-                                                    theme.accent_soft
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(theme.bg_hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    tr(lang, "在响应中搜索", "Search in Response"),
-                                                    Some(format!("{MOD_KEY}F")),
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/search.svg",
-                                                    px(12.0),
-                                                    if self.resp_search_open || !self.resp_search.is_empty() {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.text_muted
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.resp_tab = RespTab::Body;
-                                                        this.resp_search_open = !this.resp_search_open;
-                                                        if this.resp_search_open {
-                                                            this.set_active_field(ActiveField::RespSearch);
-                                                        } else {
-                                                            this.resp_search.clear();
-                                                            if this.active_field == ActiveField::RespSearch {
-                                                                this.active_field = ActiveField::None;
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-resp-header-wrap")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(theme.radius_sm))
-                                                .bg(if self.data.code_word_wrap {
-                                                    theme.accent_soft
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(theme.bg_hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    if self.data.code_word_wrap {
-                                                        "关闭自动换行（横向滚动）"
-                                                    } else {
-                                                        "开启自动换行"
-                                                    },
-                                                    None,
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/wrap-text.svg",
-                                                    px(12.0),
-                                                    if self.data.code_word_wrap {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.text_muted
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.data.code_word_wrap =
-                                                            !this.data.code_word_wrap;
-                                                        this.persist();
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        )
-                                        .child({
-                                            let is_filtered_copy = self.resp_hide_empty && !self.resp_raw_mode;
-                                            let copy_body_hdr = if self.resp_raw_mode {
-                                                res.body.clone()
-                                            } else if is_filtered_copy
-                                                && let Some(rid) = self.active_req_id.as_deref()
-                                                && let Some((pretty, _, _)) =
-                                                    self.filtered_response_for(rid, &res.body)
-                                            {
-                                                pretty
-                                            } else {
-                                                res.formatted_body.clone()
-                                            };
-                                            div()
-                                                .id("btn-resp-header-copy")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(theme.radius_sm))
-                                                .hover(|s| s.bg(theme.bg_hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    if is_filtered_copy {
-                                                        tr(lang, "复制去空后的响应体", "Copy Compact JSON")
-                                                    } else {
-                                                        tr(lang, "复制响应体", "Copy Response Body")
-                                                    },
-                                                    None,
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/copy.svg",
-                                                    px(12.0),
-                                                    theme.text_muted,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copy_body_hdr.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast(
-                                                            if is_filtered_copy {
-                                                                "已复制去空后的响应体"
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .tooltip(tip_fn(
+                                                            filter_tip_title,
+                                                            None,
+                                                            theme.is_dark,
+                                                        ))
+                                                        .child(
+                                                            canvas(
+                                                                move |bounds, _, _| {
+                                                                    let rx: f32 = (bounds.origin.x
+                                                                        + bounds.size.width)
+                                                                        .into();
+                                                                    let by: f32 = (bounds.origin.y
+                                                                        + bounds.size.height)
+                                                                        .into();
+                                                                    filter_btn_pos_cell
+                                                                        .set((rx, by + 6.0));
+                                                                },
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .inset_0(),
+                                                        )
+                                                        .child(icon_svg(
+                                                            "icons/filter.svg",
+                                                            px(12.0),
+                                                            if filter_open || hide_on {
+                                                                theme.accent
                                                             } else {
-                                                                "已复制响应体到剪贴板"
+                                                                theme.text_secondary
                                                             },
-                                                            cx,
-                                                        );
-                                                    }),
+                                                        ))
+                                                        .when(hide_on, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(3.0))
+                                                                    .right(px(3.0))
+                                                                    .w(px(4.5))
+                                                                    .h(px(4.5))
+                                                                    .rounded_full()
+                                                                    .bg(theme.accent),
+                                                            )
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.popup_menu = if this.popup_menu
+                                                                    == PopupMenu::RespFilter
+                                                                {
+                                                                    PopupMenu::None
+                                                                } else {
+                                                                    PopupMenu::RespFilter
+                                                                };
+                                                                cx.notify();
+                                                            }),
+                                                        ),
                                                 )
-                                        })
+                                                .child(
+                                                    div()
+                                                        .id("btn-resp-header-search")
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.0))
+                                                        .bg(if search_on {
+                                                            theme.accent_soft
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .tooltip(tip_fn(
+                                                            tr(
+                                                                lang,
+                                                                "在响应中搜索",
+                                                                "Search in Response",
+                                                            ),
+                                                            Some(format!("{MOD_KEY}F")),
+                                                            theme.is_dark,
+                                                        ))
+                                                        .child(icon_svg(
+                                                            "icons/search.svg",
+                                                            px(12.0),
+                                                            if search_on {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_secondary
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.resp_tab = RespTab::Body;
+                                                                this.resp_search_open =
+                                                                    !this.resp_search_open;
+                                                                if this.resp_search_open {
+                                                                    this.set_active_field(
+                                                                        ActiveField::RespSearch,
+                                                                    );
+                                                                } else {
+                                                                    this.resp_search.clear();
+                                                                    if this.active_field
+                                                                        == ActiveField::RespSearch
+                                                                    {
+                                                                        this.active_field =
+                                                                            ActiveField::None;
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-resp-header-wrap")
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.0))
+                                                        .bg(if self.data.code_word_wrap {
+                                                            theme.accent_soft
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .tooltip(tip_fn(
+                                                            if self.data.code_word_wrap {
+                                                                "关闭自动换行（横向滚动）"
+                                                            } else {
+                                                                "开启自动换行"
+                                                            },
+                                                            None,
+                                                            theme.is_dark,
+                                                        ))
+                                                        .child(icon_svg(
+                                                            "icons/wrap-text.svg",
+                                                            px(12.0),
+                                                            if self.data.code_word_wrap {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_secondary
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.data.code_word_wrap =
+                                                                    !this.data.code_word_wrap;
+                                                                this.persist();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-resp-header-copy")
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.0))
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .tooltip(tip_fn(
+                                                            if is_filtered_copy {
+                                                                tr(
+                                                                    lang,
+                                                                    "复制过滤后的响应体",
+                                                                    "Copy Filtered JSON",
+                                                                )
+                                                            } else {
+                                                                tr(
+                                                                    lang,
+                                                                    "复制响应体",
+                                                                    "Copy Response Body",
+                                                                )
+                                                            },
+                                                            None,
+                                                            theme.is_dark,
+                                                        ))
+                                                        .child(icon_svg(
+                                                            "icons/copy.svg",
+                                                            px(12.0),
+                                                            theme.text_secondary,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        copy_body_hdr.clone(),
+                                                                    ),
+                                                                );
+                                                                this.show_toast(
+                                                                    if is_filtered_copy {
+                                                                        "已复制过滤后的响应体"
+                                                                    } else {
+                                                                        "已复制响应体到剪贴板"
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        ),
+                                                ),
+                                        )
                                         .into_any_element()
                                 }
                                 _ => div().into_any_element(),
@@ -13916,14 +13986,20 @@ impl WePostApp {
                                 let lang = &self.data.language;
                                 div()
                                     .id("btn-resp-pane-expand")
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(5.0))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
                                     .flex_shrink_0()
+                                    .border_1()
+                                    .border_color(if is_resp_max {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_hairline
+                                    })
                                     .bg(if is_resp_max {
                                         theme.accent_soft
                                     } else {
-                                        gpui::transparent_black()
+                                        theme.bg_subtle
                                     })
                                     .hover(|s| s.bg(theme.bg_hover))
                                     .flex()
@@ -13945,11 +14021,11 @@ impl WePostApp {
                                         } else {
                                             "icons/maximize.svg"
                                         },
-                                        px(12.5),
+                                        px(12.0),
                                         if is_resp_max {
                                             theme.accent
                                         } else {
-                                            theme.text_muted
+                                            theme.text_secondary
                                         },
                                     ))
                                     .on_mouse_down(
@@ -14120,13 +14196,14 @@ impl WePostApp {
                     ));
                     let inner = match self.resp_tab {
                     RespTab::Body => {
-                        let filtered_opt = if !self.resp_raw_mode && self.resp_hide_empty {
-                            self.active_req_id
-                                .as_deref()
-                                .and_then(|rid| self.filtered_response_for(rid, &res.body))
-                        } else {
-                            None
-                        };
+                        let filtered_opt =
+                            if !self.resp_raw_mode && self.resp_filter_opts.any_enabled() {
+                                self.active_req_id
+                                    .as_deref()
+                                    .and_then(|rid| self.filtered_response_for(rid, &res.body))
+                            } else {
+                                None
+                            };
                         let content: &str = if self.resp_raw_mode {
                             &res.body
                         } else if let Some((ref pretty, _, _)) = filtered_opt {
@@ -20713,6 +20790,280 @@ impl WePostApp {
                                         }),
                                     )
                             })),
+                    ))
+                    .into_any_element()
+            }
+
+            PopupMenu::RespFilter => {
+                let (rx, by) = self.resp_filter_btn_pos.get();
+                let opts = self.resp_filter_opts;
+                let hidden_cnt = if opts.any_enabled() && !self.resp_raw_mode {
+                    self.active_req_id
+                        .as_deref()
+                        .and_then(|rid| {
+                            let ResponseState::Success(r) = self.responses.get(rid)? else {
+                                return None;
+                            };
+                            self.filtered_response_for(rid, &r.body).map(|(_, _, h)| h)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let items: [(&str, &str, &str, bool); 4] = [
+                    ("null", "隐藏 null", "null", opts.hide_null),
+                    ("str", "隐藏空字符串", "\"\"", opts.hide_empty_string),
+                    ("arr", "隐藏空数组", "[]", opts.hide_empty_array),
+                    ("obj", "隐藏空对象", "{}", opts.hide_empty_object),
+                ];
+                div()
+                    .id("popup-resp-filter")
+                    .occlude()
+                    .absolute()
+                    .top(px(by))
+                    .left(px((rx - 144.0).max(12.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(animate_popover(
+                        "anim-popup-resp-filter",
+                        div()
+                            .w(px(228.0))
+                            .rounded(px(10.0))
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .shadow(shadow_popover(theme))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(icon_svg(
+                                                "icons/filter.svg",
+                                                px(11.5),
+                                                theme.accent,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child("响应字段过滤"),
+                                            ),
+                                    )
+                                    .when(hidden_cnt > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.accent_soft)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent)
+                                                .child(format!("-{hidden_cnt}")),
+                                        )
+                                    }),
+                            )
+                            .child(div().p(px(4.0)).flex().flex_col().gap(px(2.0)).children(
+                                items.into_iter().map(|(key, label, token, checked)| {
+                                    div()
+                                        .id(SharedString::from(format!("resp-filter-opt-{key}")))
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(if checked {
+                                            theme.bg_subtle
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(14.0))
+                                                        .h(px(14.0))
+                                                        .rounded(px(4.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(if checked {
+                                                            theme.accent
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if checked {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.border_subtle
+                                                        })
+                                                        .when(checked, |d| {
+                                                            d.child(icon_svg(
+                                                                "icons/check.svg",
+                                                                px(10.0),
+                                                                gpui::white(),
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(if checked {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if checked {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.bg_subtle)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(token),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.resp_tab = RespTab::Body;
+                                                this.resp_raw_mode = false;
+                                                match key {
+                                                    "null" => {
+                                                        this.resp_filter_opts.hide_null =
+                                                            !this.resp_filter_opts.hide_null
+                                                    }
+                                                    "str" => {
+                                                        this.resp_filter_opts.hide_empty_string =
+                                                            !this.resp_filter_opts.hide_empty_string
+                                                    }
+                                                    "arr" => {
+                                                        this.resp_filter_opts.hide_empty_array =
+                                                            !this.resp_filter_opts.hide_empty_array
+                                                    }
+                                                    "obj" => {
+                                                        this.resp_filter_opts.hide_empty_object =
+                                                            !this.resp_filter_opts.hide_empty_object
+                                                    }
+                                                    _ => {}
+                                                }
+                                                this.resp_sel_anchor = None;
+                                                this.resp_sel_end = None;
+                                                this.resp_folded_lines.clear();
+                                                cx.notify();
+                                            }),
+                                        )
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_hairline)
+                                    .bg(theme.bg_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child("始终保留 false 与 0"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(!opts.all_enabled(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("btn-resp-filter-all")
+                                                        .px(px(5.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .child("全选")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.resp_tab = RespTab::Body;
+                                                                this.resp_raw_mode = false;
+                                                                this.resp_filter_opts =
+                                                                    JsonFilterOptions::all();
+                                                                this.resp_sel_anchor = None;
+                                                                this.resp_sel_end = None;
+                                                                this.resp_folded_lines.clear();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                            })
+                                            .when(opts.any_enabled(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("btn-resp-filter-reset")
+                                                        .px(px(5.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .hover(|s| s.bg(theme.bg_hover))
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_secondary)
+                                                        .child("重置")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.resp_filter_opts =
+                                                                    JsonFilterOptions::default();
+                                                                this.resp_sel_anchor = None;
+                                                                this.resp_sel_end = None;
+                                                                this.resp_folded_lines.clear();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                            }),
+                                    ),
+                            ),
                     ))
                     .into_any_element()
             }

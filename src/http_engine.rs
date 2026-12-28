@@ -2880,27 +2880,63 @@ pub async fn run_load_benchmark(
     }
 }
 
-/// Recursively prune `null`, empty strings `""`, empty arrays `[]`, and empty objects `{}`
-/// from JSON objects (strictly preserving `false` and `0` as meaningful values).
-/// Returns `Some((pretty_json, hidden_field_count))` if `raw` is valid JSON.
-pub fn filter_json_empty_values(raw: &str) -> Option<(String, usize)> {
-    fn is_empty_val(v: &serde_json::Value) -> bool {
+/// Per-type JSON empty-value filter switches (always preserves `false` and `0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JsonFilterOptions {
+    pub hide_null: bool,
+    pub hide_empty_string: bool,
+    pub hide_empty_array: bool,
+    pub hide_empty_object: bool,
+}
+
+impl JsonFilterOptions {
+    pub fn all() -> Self {
+        Self {
+            hide_null: true,
+            hide_empty_string: true,
+            hide_empty_array: true,
+            hide_empty_object: true,
+        }
+    }
+
+    pub fn any_enabled(self) -> bool {
+        self.hide_null || self.hide_empty_string || self.hide_empty_array || self.hide_empty_object
+    }
+
+    pub fn all_enabled(self) -> bool {
+        self.hide_null && self.hide_empty_string && self.hide_empty_array && self.hide_empty_object
+    }
+}
+
+/// Recursively prune JSON object fields matching `opts`
+/// (strictly preserving `false` and `0` as meaningful values).
+/// Returns `Some((pretty_json, hidden_field_count))` if `raw` is valid JSON and at least one option is enabled.
+pub fn filter_json_with_options(raw: &str, opts: JsonFilterOptions) -> Option<(String, usize)> {
+    if !opts.any_enabled() {
+        return None;
+    }
+
+    fn should_hide(v: &serde_json::Value, opts: JsonFilterOptions) -> bool {
         match v {
-            serde_json::Value::Null => true,
-            serde_json::Value::String(s) => s.is_empty(),
-            serde_json::Value::Array(a) => a.is_empty(),
-            serde_json::Value::Object(m) => m.is_empty(),
+            serde_json::Value::Null => opts.hide_null,
+            serde_json::Value::String(s) => opts.hide_empty_string && s.is_empty(),
+            serde_json::Value::Array(a) => opts.hide_empty_array && a.is_empty(),
+            serde_json::Value::Object(m) => opts.hide_empty_object && m.is_empty(),
             serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
         }
     }
 
-    fn prune(v: serde_json::Value, hidden: &mut usize) -> serde_json::Value {
+    fn prune(
+        v: serde_json::Value,
+        opts: JsonFilterOptions,
+        hidden: &mut usize,
+    ) -> serde_json::Value {
         match v {
             serde_json::Value::Object(map) => {
                 let mut out = serde_json::Map::with_capacity(map.len());
                 for (k, val) in map {
-                    let cleaned = prune(val, hidden);
-                    if is_empty_val(&cleaned) {
+                    let cleaned = prune(val, opts, hidden);
+                    if should_hide(&cleaned, opts) {
                         *hidden += 1;
                     } else {
                         out.insert(k, cleaned);
@@ -2908,18 +2944,27 @@ pub fn filter_json_empty_values(raw: &str) -> Option<(String, usize)> {
                 }
                 serde_json::Value::Object(out)
             }
-            serde_json::Value::Array(arr) => {
-                serde_json::Value::Array(arr.into_iter().map(|item| prune(item, hidden)).collect())
-            }
+            serde_json::Value::Array(arr) => serde_json::Value::Array(
+                arr.into_iter()
+                    .map(|item| prune(item, opts, hidden))
+                    .collect(),
+            ),
             other => other,
         }
     }
 
     let parsed: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
     let mut hidden = 0usize;
-    let pruned = prune(parsed, &mut hidden);
+    let pruned = prune(parsed, opts, &mut hidden);
     let pretty = serde_json::to_string_pretty(&pruned).ok()?;
     Some((pretty, hidden))
+}
+
+/// Recursively prune `null`, empty strings `""`, empty arrays `[]`, and empty objects `{}`
+/// from JSON objects (strictly preserving `false` and `0` as meaningful values).
+/// Returns `Some((pretty_json, hidden_field_count))` if `raw` is valid JSON.
+pub fn filter_json_empty_values(raw: &str) -> Option<(String, usize)> {
+    filter_json_with_options(raw, JsonFilterOptions::all())
 }
 
 #[cfg(test)]
@@ -3233,5 +3278,34 @@ mod tests {
         assert!(!filtered.contains("nestedEmpty"));
         assert!(!filtered.contains("\"y\""));
         assert_eq!(hidden, 7);
+    }
+
+    #[test]
+    fn filter_json_with_options_respects_individual_toggles() {
+        let raw = r#"{"a": null, "b": "", "c": [], "d": {}, "e": 0, "f": false}"#;
+        assert!(filter_json_with_options(raw, JsonFilterOptions::default()).is_none());
+
+        let only_null = JsonFilterOptions {
+            hide_null: true,
+            ..Default::default()
+        };
+        let (out, hidden) = filter_json_with_options(raw, only_null).unwrap();
+        assert!(!out.contains("\"a\""));
+        assert!(out.contains("\"b\""));
+        assert!(out.contains("\"c\""));
+        assert!(out.contains("\"d\""));
+        assert_eq!(hidden, 1);
+
+        let str_and_arr = JsonFilterOptions {
+            hide_empty_string: true,
+            hide_empty_array: true,
+            ..Default::default()
+        };
+        let (out2, hidden2) = filter_json_with_options(raw, str_and_arr).unwrap();
+        assert!(out2.contains("\"a\""));
+        assert!(!out2.contains("\"b\""));
+        assert!(!out2.contains("\"c\""));
+        assert!(out2.contains("\"d\""));
+        assert_eq!(hidden2, 2);
     }
 }
