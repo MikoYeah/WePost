@@ -1099,7 +1099,7 @@ pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
 pub fn render_markdown_single_line(raw: &str, theme: &AppTheme) -> AnyElement {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return div().h(px(18.0)).w_full().into_any_element();
+        return div().h(px(21.0)).w_full().into_any_element();
     }
     if trimmed == "---" || trimmed == "***" || trimmed == "___" {
         return div()
@@ -1552,9 +1552,623 @@ pub fn render_markdown_source_line(line: &str, theme: &AppTheme) -> AnyElement {
         .into_any_element()
 }
 
+/// Block-level classification for Typora-style live editing where structural syntax
+/// (`# `, `- `, `1. `, `- [ ] `, `> `) stays visual instead of reverting to raw text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveBlockKind {
+    Heading(u8),
+    Bullet { indent: usize },
+    Ordered { indent: usize, num: String },
+    Task { indent: usize, checked: bool },
+    Quote,
+    Divider,
+    Paragraph,
+}
+
+/// Splits a Markdown line into `(LiveBlockKind, prefix_char_len, body_str)`.
+pub fn parse_live_block_line(line: &str) -> (LiveBlockKind, usize, &str) {
+    let trimmed = line.trim();
+    if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        return (LiveBlockKind::Divider, 0, line);
+    }
+    let lead_bytes = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let lead_chars = line[..lead_bytes].chars().count();
+    let rest = &line[lead_bytes..];
+    let indent = lead_chars / 2;
+
+    // Heading: `# ` .. `###### ` (only at column 0)
+    if lead_bytes == 0 && rest.starts_with('#') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && rest.as_bytes().get(hashes) == Some(&b' ') {
+            return (
+                LiveBlockKind::Heading(hashes as u8),
+                hashes + 1,
+                &rest[hashes + 1..],
+            );
+        }
+    }
+
+    // Blockquote: `> `
+    if let Some(body) = rest.strip_prefix("> ") {
+        return (LiveBlockKind::Quote, lead_chars + 2, body);
+    }
+
+    // Task list: `- [ ] ` / `- [x] ` / `- [X] ` / `* [ ] ` ...
+    for (pat, checked) in [
+        ("- [ ] ", false),
+        ("- [x] ", true),
+        ("- [X] ", true),
+        ("* [ ] ", false),
+        ("* [x] ", true),
+        ("* [X] ", true),
+    ] {
+        if let Some(body) = rest.strip_prefix(pat) {
+            return (
+                LiveBlockKind::Task { indent, checked },
+                lead_chars + 6,
+                body,
+            );
+        }
+    }
+
+    // Unordered list: `- ` / `* `
+    if let Some(body) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
+        return (LiveBlockKind::Bullet { indent }, lead_chars + 2, body);
+    }
+
+    // Ordered list: `1. `
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && rest.as_bytes().get(digits) == Some(&b'.')
+        && rest.as_bytes().get(digits + 1) == Some(&b' ')
+    {
+        let num = rest[..digits].to_string();
+        return (
+            LiveBlockKind::Ordered { indent, num },
+            lead_chars + digits + 2,
+            &rest[digits + 2..],
+        );
+    }
+
+    (LiveBlockKind::Paragraph, 0, line)
+}
+
+/// Token-level Typora inline layout with exact bidirectional mapping between
+/// raw Markdown character indices and visible `StyledText` UTF-8 byte offsets.
+#[derive(Debug, Clone)]
+pub struct TyporaInlineLayout {
+    pub vis_text: String,
+    pub vis_len_without_sentinel: usize,
+    pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub font_overrides: Vec<(Range<usize>, SharedString)>,
+    raw_char_to_vis_byte: Vec<usize>,
+    vis_byte_to_raw_char: Vec<(usize, usize)>,
+}
+
+impl TyporaInlineLayout {
+    pub fn caret_vis_byte(&self, raw_char: usize) -> usize {
+        self.raw_char_to_vis_byte
+            .get(raw_char)
+            .copied()
+            .unwrap_or(self.vis_len_without_sentinel)
+    }
+
+    pub fn selection_vis_bytes(&self, raw_start: usize, raw_end: usize) -> Option<Range<usize>> {
+        if raw_start >= raw_end {
+            return None;
+        }
+        let s = self.caret_vis_byte(raw_start);
+        let e = self.caret_vis_byte(raw_end);
+        if s < e { Some(s..e) } else { None }
+    }
+
+    pub fn vis_byte_to_raw_char(&self, vis_byte: usize) -> usize {
+        if self.vis_byte_to_raw_char.is_empty() {
+            return 0;
+        }
+        let clamped = vis_byte.min(self.vis_len_without_sentinel);
+        match self
+            .vis_byte_to_raw_char
+            .binary_search_by_key(&clamped, |&(vb, _)| vb)
+        {
+            Ok(i) => self.vis_byte_to_raw_char[i].1,
+            Err(0) => self.vis_byte_to_raw_char[0].1,
+            Err(i) => self.vis_byte_to_raw_char[i - 1].1,
+        }
+    }
+}
+
+/// Builds a Typora-style token-level live inline line:
+/// - Only the specific inline token (`code`, **bold**, *italic*, ~~strike~~, [link](url))
+///   that contains `caret_in_body` or intersects `sel_in_body` reveals its Markdown markers
+///   (in muted hint color while preserving semantic styling).
+/// - All other inline tokens on the same line remain cleanly rendered!
+pub fn build_typora_inline_line(
+    raw_body: &str,
+    caret_in_body: Option<usize>,
+    sel_in_body: Option<(usize, usize)>,
+    theme: &AppTheme,
+) -> TyporaInlineLayout {
+    let chars: Vec<char> = raw_body.chars().collect();
+    let total_chars = chars.len();
+
+    let mut vis_text = String::with_capacity(raw_body.len() + 2);
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
+    let mut raw_char_to_vis_byte: Vec<usize> = vec![0; total_chars + 1];
+    let mut vis_byte_to_raw_char: Vec<(usize, usize)> = Vec::with_capacity(total_chars + 2);
+
+    let mut code_bg = theme.bg_subtle;
+    code_bg.a = if theme.is_dark { 0.92 } else { 0.95 };
+    let marker_style = HighlightStyle {
+        color: Some(theme.text_muted),
+        ..Default::default()
+    };
+
+    let token_is_revealed = |start_c: usize, end_c: usize| -> bool {
+        if let Some(c) = caret_in_body
+            && c >= start_c
+            && c <= end_c
+        {
+            return true;
+        }
+        if let Some((sa, sb)) = sel_in_body
+            && sa < end_c
+            && sb > start_c
+        {
+            return true;
+        }
+        false
+    };
+
+    let push_slice_visible = |start_c: usize,
+                              end_c: usize,
+                              chars: &[char],
+                              vis_text: &mut String,
+                              r2v: &mut [usize],
+                              v2r: &mut Vec<(usize, usize)>|
+     -> Range<usize> {
+        let byte_start = vis_text.len();
+        for ci in start_c..end_c {
+            let vb = vis_text.len();
+            r2v[ci] = vb;
+            v2r.push((vb, ci));
+            vis_text.push(chars[ci]);
+        }
+        byte_start..vis_text.len()
+    };
+
+    let mut i = 0usize;
+    while i < total_chars {
+        // 1. Inline code: `...`
+        if chars[i] == '`'
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`')
+            && rel_end > 0
+        {
+            let tok_end = i + 1 + rel_end + 1;
+            let revealed = token_is_revealed(i, tok_end);
+            let code_style = HighlightStyle {
+                color: Some(theme.accent),
+                background_color: Some(code_bg),
+                ..Default::default()
+            };
+            if revealed {
+                let open_r = push_slice_visible(
+                    i,
+                    i + 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let inner_r = push_slice_visible(
+                    i + 1,
+                    tok_end - 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let close_r = push_slice_visible(
+                    tok_end - 1,
+                    tok_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let marker_code = HighlightStyle {
+                    color: Some(theme.text_muted),
+                    background_color: Some(code_bg),
+                    ..Default::default()
+                };
+                highlights.push((open_r.clone(), marker_code));
+                highlights.push((inner_r.clone(), code_style));
+                highlights.push((close_r.clone(), marker_code));
+                font_overrides.push((open_r.start..close_r.end, SharedString::from(FONT_MONO)));
+            } else {
+                raw_char_to_vis_byte[i] = vis_text.len();
+                let inner_r = push_slice_visible(
+                    i + 1,
+                    tok_end - 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                raw_char_to_vis_byte[tok_end - 1] = vis_text.len();
+                highlights.push((inner_r.clone(), code_style));
+                font_overrides.push((inner_r, SharedString::from(FONT_MONO)));
+            }
+            i = tok_end;
+            continue;
+        }
+
+        // 2. Bold: **...**
+        if i + 1 < total_chars
+            && chars[i] == '*'
+            && chars[i + 1] == '*'
+            && let Some(rel_end) = (i + 2..total_chars.saturating_sub(1))
+                .find(|&k| chars[k] == '*' && chars[k + 1] == '*')
+            && rel_end > i + 2
+        {
+            let tok_end = rel_end + 2;
+            let revealed = token_is_revealed(i, tok_end);
+            let bold_style = HighlightStyle {
+                color: Some(theme.text_primary),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            if revealed {
+                let open_r = push_slice_visible(
+                    i,
+                    i + 2,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let inner_r = push_slice_visible(
+                    i + 2,
+                    rel_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let close_r = push_slice_visible(
+                    rel_end,
+                    tok_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                highlights.push((open_r, marker_style));
+                highlights.push((inner_r, bold_style));
+                highlights.push((close_r, marker_style));
+            } else {
+                raw_char_to_vis_byte[i] = vis_text.len();
+                raw_char_to_vis_byte[i + 1] = vis_text.len();
+                let inner_r = push_slice_visible(
+                    i + 2,
+                    rel_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                raw_char_to_vis_byte[rel_end] = vis_text.len();
+                raw_char_to_vis_byte[rel_end + 1] = vis_text.len();
+                highlights.push((inner_r, bold_style));
+            }
+            i = tok_end;
+            continue;
+        }
+
+        // 3. Strikethrough: ~~...~~
+        if i + 1 < total_chars
+            && chars[i] == '~'
+            && chars[i + 1] == '~'
+            && let Some(rel_end) = (i + 2..total_chars.saturating_sub(1))
+                .find(|&k| chars[k] == '~' && chars[k + 1] == '~')
+            && rel_end > i + 2
+        {
+            let tok_end = rel_end + 2;
+            let revealed = token_is_revealed(i, tok_end);
+            let strike_style = HighlightStyle {
+                color: Some(theme.text_muted),
+                strikethrough: Some(gpui::StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.text_muted),
+                }),
+                ..Default::default()
+            };
+            if revealed {
+                let open_r = push_slice_visible(
+                    i,
+                    i + 2,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let inner_r = push_slice_visible(
+                    i + 2,
+                    rel_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let close_r = push_slice_visible(
+                    rel_end,
+                    tok_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                highlights.push((open_r, marker_style));
+                highlights.push((inner_r, strike_style));
+                highlights.push((close_r, marker_style));
+            } else {
+                raw_char_to_vis_byte[i] = vis_text.len();
+                raw_char_to_vis_byte[i + 1] = vis_text.len();
+                let inner_r = push_slice_visible(
+                    i + 2,
+                    rel_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                raw_char_to_vis_byte[rel_end] = vis_text.len();
+                raw_char_to_vis_byte[rel_end + 1] = vis_text.len();
+                highlights.push((inner_r, strike_style));
+            }
+            i = tok_end;
+            continue;
+        }
+
+        // 4. Italic: *...*
+        if chars[i] == '*'
+            && chars.get(i + 1) != Some(&'*')
+            && chars.get(i + 1) != Some(&' ')
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '*')
+            && rel_end > 0
+        {
+            let tok_end = i + 1 + rel_end + 1;
+            let revealed = token_is_revealed(i, tok_end);
+            let italic_style = HighlightStyle {
+                font_style: Some(gpui::FontStyle::Italic),
+                ..Default::default()
+            };
+            if revealed {
+                let open_r = push_slice_visible(
+                    i,
+                    i + 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let inner_r = push_slice_visible(
+                    i + 1,
+                    tok_end - 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let close_r = push_slice_visible(
+                    tok_end - 1,
+                    tok_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                highlights.push((open_r, marker_style));
+                highlights.push((inner_r, italic_style));
+                highlights.push((close_r, marker_style));
+            } else {
+                raw_char_to_vis_byte[i] = vis_text.len();
+                let inner_r = push_slice_visible(
+                    i + 1,
+                    tok_end - 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                raw_char_to_vis_byte[tok_end - 1] = vis_text.len();
+                highlights.push((inner_r, italic_style));
+            }
+            i = tok_end;
+            continue;
+        }
+
+        // 5. Markdown Link: [label](url)
+        if chars[i] == '['
+            && let Some(rb) = (i + 1..total_chars).find(|&k| chars[k] == ']')
+            && rb > i + 1
+            && chars.get(rb + 1) == Some(&'(')
+            && let Some(rp) = (rb + 2..total_chars).find(|&k| chars[k] == ')')
+        {
+            let tok_end = rp + 1;
+            let revealed = token_is_revealed(i, tok_end);
+            let link_style = HighlightStyle {
+                color: Some(theme.accent),
+                underline: Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.accent),
+                    wavy: false,
+                }),
+                ..Default::default()
+            };
+            if revealed {
+                let open_r = push_slice_visible(
+                    i,
+                    i + 1,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let label_r = push_slice_visible(
+                    i + 1,
+                    rb,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let tail_r = push_slice_visible(
+                    rb,
+                    tok_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                highlights.push((open_r, marker_style));
+                highlights.push((label_r, link_style));
+                highlights.push((tail_r, marker_style));
+            } else {
+                raw_char_to_vis_byte[i] = vis_text.len();
+                let label_r = push_slice_visible(
+                    i + 1,
+                    rb,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                for slot in raw_char_to_vis_byte.iter_mut().take(tok_end).skip(rb) {
+                    *slot = vis_text.len();
+                }
+                highlights.push((label_r, link_style));
+            }
+            i = tok_end;
+            continue;
+        }
+
+        // Plain character
+        let vb = vis_text.len();
+        raw_char_to_vis_byte[i] = vb;
+        vis_byte_to_raw_char.push((vb, i));
+        vis_text.push(chars[i]);
+        i += 1;
+    }
+
+    let vis_len_without_sentinel = vis_text.len();
+    raw_char_to_vis_byte[total_chars] = vis_len_without_sentinel;
+    vis_byte_to_raw_char.push((vis_len_without_sentinel, total_chars));
+    // Trailing space sentinel ensures GPUI TextLayout::position_for_index at end-of-line is always exact.
+    vis_text.push(' ');
+
+    TyporaInlineLayout {
+        vis_text,
+        vis_len_without_sentinel,
+        highlights,
+        font_overrides,
+        raw_char_to_vis_byte,
+        vis_byte_to_raw_char,
+    }
+}
+
+/// Returns the `(start_char, end_char)` character range of the fenced code block body
+/// containing `cursor_char` (excluding the opening/closing ``` fence lines), or `None`
+/// if the cursor is outside any fenced code block.
+pub fn fenced_code_block_char_range(doc: &str, cursor_char: usize) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    let mut in_code = false;
+    let mut block_start: Option<usize> = None;
+    let mut last_code_line_end = 0usize;
+
+    for line in doc.split('\n') {
+        let line_len = line.chars().count();
+        let line_start = offset;
+        let line_end = line_start + line_len;
+        offset = line_end + 1;
+
+        if line.trim().starts_with("```") {
+            if !in_code {
+                in_code = true;
+                block_start = Some(offset.min(doc.chars().count()));
+                last_code_line_end = offset.min(doc.chars().count());
+            } else {
+                if let Some(bs) = block_start {
+                    let be = last_code_line_end.max(bs);
+                    if cursor_char >= bs && cursor_char <= be {
+                        return Some((bs, be));
+                    }
+                }
+                in_code = false;
+                block_start = None;
+            }
+        } else if in_code {
+            last_code_line_end = line_end;
+        }
+    }
+
+    if in_code && let Some(bs) = block_start {
+        let be = last_code_line_end.max(bs);
+        if cursor_char >= bs && cursor_char <= be {
+            return Some((bs, be));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typora_inline_reveals_only_token_under_caret() {
+        let theme = crate::theme::theme_for(false, "matcha");
+        let raw = "**底层表**: `TABLE_A`、`TABLE_B`、Redis `CACHE`。";
+
+        // 1. Caret outside all formatted tokens (e.g. on "Redis") -> all tokens stay visual!
+        let redis_pos = raw.chars().position(|c| c == 'R').unwrap();
+        let lay_plain = build_typora_inline_line(raw, Some(redis_pos), None, &theme);
+        assert_eq!(
+            &lay_plain.vis_text[..lay_plain.vis_len_without_sentinel],
+            "底层表: TABLE_A、TABLE_B、Redis CACHE。"
+        );
+
+        // 2. Caret inside `TABLE_A` -> ONLY `TABLE_A` reveals backticks; **底层表**, `TABLE_B`, `CACHE` stay visual!
+        let ta_pos = raw.chars().position(|c| c == 'A').unwrap();
+        let lay_code = build_typora_inline_line(raw, Some(ta_pos), None, &theme);
+        assert_eq!(
+            &lay_code.vis_text[..lay_code.vis_len_without_sentinel],
+            "底层表: `TABLE_A`、TABLE_B、Redis CACHE。"
+        );
+        // Round-trip coordinate mapping
+        let vb = lay_code.caret_vis_byte(ta_pos);
+        assert_eq!(lay_code.vis_byte_to_raw_char(vb), ta_pos);
+
+        // 3. Block prefix parsing keeps bullet visual
+        let (kind, plen, body) = parse_live_block_line("- **底层表**: `TABLE_A`");
+        assert_eq!(kind, LiveBlockKind::Bullet { indent: 0 });
+        assert_eq!(plen, 2);
+        assert_eq!(body, "**底层表**: `TABLE_A`");
+    }
+
+    #[test]
+    fn fenced_code_block_range_scopes_select_all_to_active_code_block() {
+        let doc = "标题\n```json\n{\n  \"a\": 1\n}\n```\n正文";
+        let pos_in_code = doc.chars().position(|c| c == '{').unwrap() + 1;
+        let (s, e) = fenced_code_block_char_range(doc, pos_in_code).expect("inside code block");
+        let selected: String = doc.chars().skip(s).take(e - s).collect();
+        assert_eq!(selected, "{\n  \"a\": 1\n}");
+
+        // Outside code block returns None
+        assert_eq!(fenced_code_block_char_range(doc, 0), None);
+        assert_eq!(fenced_code_block_char_range(doc, doc.chars().count()), None);
+    }
 
     #[test]
     fn parses_headings_h1_through_h6() {

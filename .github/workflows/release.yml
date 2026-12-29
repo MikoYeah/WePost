@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.0"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.1"; fi
           mkdir -p dist/stage/WePost.app/Contents/MacOS dist/stage/WePost.app/Contents/Resources
           cp "target/${{ matrix.target }}/release/WePost" dist/stage/WePost.app/Contents/MacOS/WePost
           chmod 755 dist/stage/WePost.app/Contents/MacOS/WePost
@@ -261,7 +261,7 @@ jobs:
       - name: Package Linux .deb installer (with shlibdeps)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.0"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.1"; fi
           PKG="dist/wepost_${VERSION}_amd64"
           mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" \
             "$PKG/usr/share/doc/wepost" \

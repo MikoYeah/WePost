@@ -155,6 +155,7 @@ pub enum SidebarTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocsMode {
+    Live,
     Preview,
     Edit,
 }
@@ -244,6 +245,7 @@ pub enum ActiveField {
     FieldNoteText,
     FieldNoteInline(String),
     NewWorkspaceName,
+    RenameWorkspaceName,
     FlowCondition(usize),
     GqlVars,
     WsMessageInput,

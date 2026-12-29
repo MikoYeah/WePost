@@ -56,8 +56,10 @@ use importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 use json_tree::{JsonNodeKind, flatten_json_tree};
 use jsonpath::eval_jsonpath_pretty;
 use markdown::{
-    MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
-    highlight_code_block, parse_markdown_blocks, render_markdown_source_line, word_byte_bounds_at,
+    LiveBlockKind, MarkdownBlock, build_inline_styled_parts, build_styled_text,
+    build_typora_inline_line, clamp_char_boundary, fenced_code_block_char_range,
+    highlight_code_block, parse_live_block_line, parse_markdown_blocks,
+    render_markdown_source_line, word_byte_bounds_at,
 };
 use mcp_server::{CachedResponseSnapshot, McpBridge, McpUiMutation, run_mcp_http_server};
 use mock_server::{MockHitLog, MockRoute, build_mock_routes, run_mock_http_server};
@@ -134,6 +136,9 @@ struct WePostApp {
     resp_ctx_menu: Option<(usize, Option<String>, Pixels, Pixels)>,
     sidebar_blank_ctx_menu: Option<(Pixels, Pixels)>,
     new_workspace_name: String,
+    ws_renaming_id: Option<String>,
+    ws_rename_input: String,
+    ws_delete_confirm_id: Option<String>,
     mock_running: Option<Arc<AtomicBool>>,
     mock_port: u16,
     mock_routes: Arc<std::sync::RwLock<Vec<MockRoute>>>,
@@ -545,6 +550,9 @@ impl WePostApp {
             resp_ctx_menu: None,
             sidebar_blank_ctx_menu: None,
             new_workspace_name: String::new(),
+            ws_renaming_id: None,
+            ws_rename_input: String::new(),
+            ws_delete_confirm_id: None,
             mock_running: None,
             mock_port: 4525,
             mock_routes: Arc::new(std::sync::RwLock::new(Vec::new())),
@@ -559,7 +567,7 @@ impl WePostApp {
             dirty_ids: HashSet::new(),
             active_req_id,
             req_tab: initial_tab,
-            docs_mode: DocsMode::Preview,
+            docs_mode: DocsMode::Live,
             docs_expanded: false,
             split_focus: SplitFocus::Both,
             zoom_hud_visible: false,
@@ -1209,6 +1217,12 @@ impl WePostApp {
         self.body_sel_end = None;
         self.body_selecting = false;
         self.marked_range = None;
+        if field != ActiveField::None {
+            self.resp_sel_anchor = None;
+            self.resp_sel_end = None;
+            self.resp_selecting = false;
+            self.clear_ai_selection();
+        }
         clear_last_caret_bounds();
         self.active_field = field;
         let len = self
@@ -2032,7 +2046,7 @@ impl WePostApp {
         self.active_field = ActiveField::None;
         self.marked_range = None;
         self.popup_menu = PopupMenu::None;
-        self.docs_mode = DocsMode::Preview;
+        self.docs_mode = DocsMode::Live;
         self.resp_sel_anchor = None;
         self.resp_sel_end = None;
         self.resp_selecting = false;
@@ -2175,6 +2189,27 @@ impl WePostApp {
         self.expanded.insert(col_id);
         self.select_workspace(ws_id, cx);
         self.show_toast(format!("已新建工作区「{ws_name}」"), cx);
+    }
+
+    fn commit_workspace_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.ws_renaming_id.take() else {
+            return;
+        };
+        let new_name = self.ws_rename_input.trim().to_string();
+        self.ws_rename_input.clear();
+        if self.active_field == ActiveField::RenameWorkspaceName {
+            self.active_field = ActiveField::None;
+        }
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        if let Some(ws) = self.data.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            ws.name = new_name.clone();
+            self.persist_sync();
+            self.show_toast(format!("工作区已重命名为「{new_name}」"), cx);
+        }
+        cx.notify();
     }
 
     fn delete_workspace(&mut self, ws_id: &str, cx: &mut Context<Self>) {
@@ -2435,76 +2470,196 @@ impl WePostApp {
     }
 
     fn docs_apply_format(&mut self, kind: &str, cx: &mut Context<Self>) {
-        // Apply formatting to focused line (or append new line) in Edit mode
-        let mut lines = self.docs_lines();
-        let idx = match self.active_field {
-            ActiveField::DocsLine(i) if i < lines.len() => i,
-            _ => {
-                if lines.len() == 1 && lines[0].is_empty() {
-                    0
-                } else {
-                    lines.push(String::new());
-                    lines.len() - 1
-                }
-            }
+        // Ensure we are in an editable Docs mode
+        if self.docs_mode == DocsMode::Preview {
+            self.docs_mode = DocsMode::Live;
+        }
+        let docs = self
+            .active_request()
+            .and_then(|r| r.docs.clone())
+            .unwrap_or_default();
+        let chars: Vec<char> = docs.chars().collect();
+        let total = chars.len();
+        let pos = if self.active_field == ActiveField::Docs {
+            self.cursor_pos.min(total)
+        } else {
+            total
         };
-        let cur = lines[idx].clone();
-        let stripped = cur
+        let sel = if self.active_field == ActiveField::Docs {
+            self.body_selection_range()
+                .map(|(s, e)| (s.min(total), e.min(total)))
+        } else {
+            None
+        };
+
+        // Inline wrap commands: bold / italic / code
+        if matches!(kind, "bold" | "italic" | "code") {
+            let (marker, placeholder) = match kind {
+                "bold" => ("**", "粗体"),
+                "italic" => ("*", "斜体"),
+                _ => ("`", "code"),
+            };
+            let mlen = marker.chars().count();
+            let (new_docs, new_anchor, new_end) = if let Some((sa, sb)) = sel
+                && sa < sb
+            {
+                let before: String = chars[..sa].iter().collect();
+                let selected: String = chars[sa..sb].iter().collect();
+                let after: String = chars[sb..].iter().collect();
+                // Toggle off if already wrapped
+                if selected.starts_with(marker)
+                    && selected.ends_with(marker)
+                    && selected.chars().count() >= mlen * 2
+                {
+                    let inner_chars: Vec<char> = selected.chars().collect();
+                    let inner: String =
+                        inner_chars[mlen..inner_chars.len() - mlen].iter().collect();
+                    let ilen = inner.chars().count();
+                    (format!("{before}{inner}{after}"), sa, sa + ilen)
+                } else {
+                    let slen = selected.chars().count();
+                    (
+                        format!("{before}{marker}{selected}{marker}{after}"),
+                        sa + mlen,
+                        sa + mlen + slen,
+                    )
+                }
+            } else {
+                let before: String = chars[..pos].iter().collect();
+                let after: String = chars[pos..].iter().collect();
+                let plen = placeholder.chars().count();
+                (
+                    format!("{before}{marker}{placeholder}{marker}{after}"),
+                    pos + mlen,
+                    pos + mlen + plen,
+                )
+            };
+            if let Some(req) = self.active_request_mut() {
+                req.docs = Some(new_docs);
+            }
+            self.mark_active_dirty();
+            self.active_field = ActiveField::Docs;
+            self.cursor_pos = new_end;
+            self.body_sel_anchor = Some(new_anchor);
+            self.body_sel_end = Some(new_end);
+            self.body_selecting = false;
+            cx.notify();
+            return;
+        }
+
+        // Line-based & block-based commands
+        let line_start = chars[..pos]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = chars[pos..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map(|i| pos + i)
+            .unwrap_or(total);
+        let before_line: String = chars[..line_start].iter().collect();
+        let cur: String = chars[line_start..line_end].iter().collect();
+        let after_line: String = chars[line_end..].iter().collect();
+
+        let stripped_heading = cur
             .trim_start_matches('#')
             .trim_start_matches(' ')
             .to_string();
-        match kind {
-            "h1" => lines[idx] = format!("# {stripped}"),
-            "h2" => lines[idx] = format!("## {stripped}"),
-            "h3" => lines[idx] = format!("### {stripped}"),
-            "bold" => lines[idx] = format!("{cur}**粗体**"),
-            "code" => lines[idx] = format!("{cur}`code`"),
-            "list" => {
-                if cur.trim_start().starts_with("- ") {
-                    lines[idx] = cur.trim_start().trim_start_matches("- ").to_string();
+        let (replacement, caret_offset_in_rep) = match kind {
+            "h1" => {
+                let r = if cur.starts_with("# ") {
+                    stripped_heading
                 } else {
-                    lines[idx] = format!("- {cur}");
-                }
+                    format!("# {stripped_heading}")
+                };
+                let l = r.chars().count();
+                (r, l)
+            }
+            "h2" => {
+                let r = if cur.starts_with("## ") {
+                    stripped_heading
+                } else {
+                    format!("## {stripped_heading}")
+                };
+                let l = r.chars().count();
+                (r, l)
+            }
+            "h3" => {
+                let r = if cur.starts_with("### ") {
+                    stripped_heading
+                } else {
+                    format!("### {stripped_heading}")
+                };
+                let l = r.chars().count();
+                (r, l)
+            }
+            "list" => {
+                let r = if cur.trim_start().starts_with("- ") {
+                    cur.trim_start().trim_start_matches("- ").to_string()
+                } else {
+                    format!("- {cur}")
+                };
+                let l = r.chars().count();
+                (r, l)
+            }
+            "task" => {
+                let r = if cur.trim_start().starts_with("- [ ] ") {
+                    cur.trim_start().trim_start_matches("- [ ] ").to_string()
+                } else if cur.trim_start().starts_with("- [x] ") {
+                    cur.trim_start().trim_start_matches("- [x] ").to_string()
+                } else {
+                    format!("- [ ] {cur}")
+                };
+                let l = r.chars().count();
+                (r, l)
             }
             "quote" => {
-                if cur.trim_start().starts_with("> ") {
-                    lines[idx] = cur.trim_start().trim_start_matches("> ").to_string();
+                let r = if cur.trim_start().starts_with("> ") {
+                    cur.trim_start().trim_start_matches("> ").to_string()
                 } else {
-                    lines[idx] = format!("> {cur}");
-                }
+                    format!("> {cur}")
+                };
+                let l = r.chars().count();
+                (r, l)
             }
             "codeblock" => {
-                let insert_at = if cur.is_empty() { idx } else { idx + 1 };
-                if cur.is_empty() {
-                    lines[idx] = "```json".to_string();
+                let block = "```json\n{\n  \n}\n```";
+                if cur.trim().is_empty() {
+                    (block.to_string(), 12)
                 } else {
-                    lines.insert(insert_at, "```json".to_string());
+                    let r = format!("{cur}\n{block}");
+                    (r, cur.chars().count() + 1 + 12)
                 }
-                lines.insert(insert_at + 1, "{}".to_string());
-                lines.insert(insert_at + 2, "```".to_string());
-                self.set_docs_lines(lines);
-                self.set_active_field(ActiveField::DocsLine(insert_at + 1));
-                cx.notify();
-                return;
             }
             "table" => {
-                let insert_at = if cur.is_empty() { idx } else { idx + 1 };
-                if cur.is_empty() {
-                    lines[idx] = "| 字段 | 类型 | 说明 |".to_string();
+                let tbl = "| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| id | string | 唯一标识 |";
+                if cur.trim().is_empty() {
+                    let l = tbl.chars().count();
+                    (tbl.to_string(), l)
                 } else {
-                    lines.insert(insert_at, "| 字段 | 类型 | 说明 |".to_string());
+                    let r = format!("{cur}\n{tbl}");
+                    let l = r.chars().count();
+                    (r, l)
                 }
-                lines.insert(insert_at + 1, "| --- | --- | --- |".to_string());
-                lines.insert(insert_at + 2, "| id | string | 唯一标识 |".to_string());
-                self.set_docs_lines(lines);
-                self.set_active_field(ActiveField::DocsLine(insert_at + 2));
-                cx.notify();
-                return;
             }
-            _ => {}
+            _ => {
+                let l = cur.chars().count();
+                (cur, l)
+            }
+        };
+
+        let new_docs = format!("{before_line}{replacement}{after_line}");
+        let new_cursor = line_start + caret_offset_in_rep;
+        if let Some(req) = self.active_request_mut() {
+            req.docs = Some(new_docs);
         }
-        self.set_docs_lines(lines);
-        self.set_active_field(ActiveField::DocsLine(idx));
+        self.mark_active_dirty();
+        self.active_field = ActiveField::Docs;
+        self.cursor_pos = new_cursor;
+        self.body_sel_anchor = None;
+        self.body_sel_end = None;
+        self.body_selecting = false;
         cx.notify();
     }
 
@@ -5756,6 +5911,7 @@ impl WePostApp {
                     .unwrap_or_default(),
             ),
             ActiveField::NewWorkspaceName => Some(self.new_workspace_name.clone()),
+            ActiveField::RenameWorkspaceName => Some(self.ws_rename_input.clone()),
             ActiveField::FlowCondition(idx) => {
                 self.flow_steps.get(*idx).map(|s| s.condition.clone())
             }
@@ -6230,6 +6386,7 @@ impl WePostApp {
                 modified_req = true;
             }
             ActiveField::NewWorkspaceName => f(&mut self.new_workspace_name),
+            ActiveField::RenameWorkspaceName => f(&mut self.ws_rename_input),
             ActiveField::FlowCondition(idx) => {
                 if let Some(step) = self.flow_steps.get_mut(idx) {
                     f(&mut step.condition);
@@ -6329,6 +6486,30 @@ impl WePostApp {
         if !modal_open && cmd && ks.key.eq_ignore_ascii_case("d") {
             self.duplicate_active_request(cx);
             return;
+        }
+        // Typora-style Markdown shortcuts when editing Docs
+        if !modal_open && cmd && self.active_field == ActiveField::Docs {
+            if ks.key.eq_ignore_ascii_case("b") {
+                self.docs_apply_format("bold", cx);
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("i") {
+                self.docs_apply_format("italic", cx);
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("e") {
+                self.docs_apply_format("code", cx);
+                return;
+            }
+            if matches!(ks.key.as_str(), "1" | "2" | "3") {
+                let fmt = match ks.key.as_str() {
+                    "1" => "h1",
+                    "2" => "h2",
+                    _ => "h3",
+                };
+                self.docs_apply_format(fmt, cx);
+                return;
+            }
         }
         if !modal_open && cmd && matches!(ks.key.as_str(), "1" | "2" | "3" | "4" | "5") {
             let is_plugin = self
@@ -6723,6 +6904,7 @@ impl WePostApp {
             }
             if self.popup_menu != PopupMenu::None
                 && self.active_field != ActiveField::NewWorkspaceName
+                && self.active_field != ActiveField::RenameWorkspaceName
             {
                 return;
             }
@@ -6785,6 +6967,19 @@ impl WePostApp {
         if cmd && ks.key.eq_ignore_ascii_case("a") && self.active_field != ActiveField::None {
             if let Some(text) = self.current_field_text() {
                 let len = text.chars().count();
+                // Typora progressive Select All: inside a fenced code block, first Cmd/Ctrl+A
+                // selects only the code block body; pressing Cmd/Ctrl+A again selects the full document.
+                if self.active_field == ActiveField::Docs
+                    && self.docs_mode == DocsMode::Live
+                    && let Some((cs, ce)) = fenced_code_block_char_range(&text, self.cursor_pos)
+                    && self.body_selection_range() != Some((cs, ce))
+                {
+                    self.body_sel_anchor = Some(cs);
+                    self.body_sel_end = Some(ce);
+                    self.cursor_pos = ce;
+                    cx.notify();
+                    return;
+                }
                 self.body_sel_anchor = Some(0);
                 self.body_sel_end = Some(len);
                 self.cursor_pos = len;
@@ -7668,6 +7863,8 @@ impl WePostApp {
                 }
                 if self.active_field == ActiveField::NewWorkspaceName {
                     self.create_workspace(cx);
+                } else if self.active_field == ActiveField::RenameWorkspaceName {
+                    self.commit_workspace_rename(cx);
                 } else if self.active_field == ActiveField::FieldNoteText {
                     self.commit_field_note_modal(cx);
                 } else if matches!(self.active_field, ActiveField::FieldNoteInline(_)) {
@@ -7724,6 +7921,99 @@ impl WePostApp {
                     ActiveField::FindQuery | ActiveField::ReplaceQuery
                 ) {
                     self.run_global_find_replace(cx);
+                } else if self.active_field == ActiveField::Docs {
+                    // Typora-style smart Enter continuation for lists, tasks, ordered lists & blockquotes
+                    let docs_txt = self.current_field_text().unwrap_or_default();
+                    let chars: Vec<char> = docs_txt.chars().collect();
+                    let pos = self.cursor_pos.min(chars.len());
+                    let ls = chars[..pos]
+                        .iter()
+                        .rposition(|&c| c == '\n')
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    let line_before: String = chars[ls..pos].iter().collect();
+                    let lead_ws: String = line_before
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let trimmed = line_before.trim_start();
+                    let empty_prefix = trimmed == "-"
+                        || trimmed == "- "
+                        || trimmed == "*"
+                        || trimmed == "* "
+                        || trimmed == ">"
+                        || trimmed == "> "
+                        || trimmed == "- [ ]"
+                        || trimmed == "- [ ] "
+                        || trimmed == "- [x]"
+                        || trimmed == "- [x] "
+                        || trimmed
+                            .strip_suffix(". ")
+                            .or_else(|| trimmed.strip_suffix('.'))
+                            .is_some_and(|n| {
+                                !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+                            });
+                    if trimmed.starts_with("```")
+                        && pos
+                            == chars[ls..]
+                                .iter()
+                                .position(|&c| c == '\n')
+                                .map(|i| ls + i)
+                                .unwrap_or(chars.len())
+                    {
+                        // Typora instant code block: typing ``` or ```json + Enter creates a closed visual code card
+                        // and places the caret inside its first code line!
+                        let before: String = chars[..pos].iter().collect();
+                        let after: String = chars[pos..].iter().collect();
+                        if let Some(req) = self.active_request_mut() {
+                            req.docs = Some(format!("{before}\n\n```{after}"));
+                        }
+                        self.cursor_pos = pos + 1;
+                        self.body_sel_anchor = None;
+                        self.body_sel_end = None;
+                        self.mark_active_dirty();
+                        cx.notify();
+                    } else if empty_prefix
+                        && pos
+                            == chars[ls..]
+                                .iter()
+                                .position(|&c| c == '\n')
+                                .map(|i| ls + i)
+                                .unwrap_or(chars.len())
+                    {
+                        // Exit list / quote cleanly by clearing the empty prefix
+                        let before: String = chars[..ls].iter().collect();
+                        let after: String = chars[pos..].iter().collect();
+                        if let Some(req) = self.active_request_mut() {
+                            req.docs = Some(format!("{before}{after}"));
+                        }
+                        self.cursor_pos = ls;
+                        self.body_sel_anchor = None;
+                        self.body_sel_end = None;
+                        self.mark_active_dirty();
+                        cx.notify();
+                    } else {
+                        let next_prefix =
+                            if trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") {
+                                format!("{lead_ws}- [ ] ")
+                            } else if trimmed.starts_with("- ") {
+                                format!("{lead_ws}- ")
+                            } else if trimmed.starts_with("* ") {
+                                format!("{lead_ws}* ")
+                            } else if trimmed.starts_with("> ") {
+                                format!("{lead_ws}> ")
+                            } else if let Some((num_str, _)) = trimmed.split_once(". ")
+                                && !num_str.is_empty()
+                                && num_str.chars().all(|c| c.is_ascii_digit())
+                                && let Ok(n) = num_str.parse::<usize>()
+                            {
+                                format!("{lead_ws}{}. ", n + 1)
+                            } else {
+                                String::new()
+                            };
+                        self.insert_at_cursor(&format!("\n{next_prefix}"));
+                        cx.notify();
+                    }
                 } else if Self::is_multiline_field(&self.active_field) {
                     let indent = if matches!(
                         self.active_field,
@@ -10846,7 +11136,12 @@ impl WePostApp {
                                     let col = hb_click
                                         .char_col_for_pos(ev.position, 0.0, code_fs)
                                         .min(line_len);
-                                    if ev.click_count >= 2 {
+                                    if ev.click_count >= 3 {
+                                        this.body_sel_anchor = Some(start_c);
+                                        this.body_sel_end = Some(start_c + line_len);
+                                        this.cursor_pos = start_c + line_len;
+                                        this.body_selecting = false;
+                                    } else if ev.click_count == 2 {
                                         let (ws, we) = word_bounds_at(&line_click, col);
                                         this.body_sel_anchor = Some(start_c + ws);
                                         this.body_sel_end = Some(start_c + we);
@@ -11340,7 +11635,7 @@ impl WePostApp {
                                     .into_any_element()
                             }
                         }
-                        DocsMode::Edit => div()
+                        DocsMode::Live | DocsMode::Edit => div()
                             .id("folder-docs-editor")
                             .w_full()
                             .min_h(px(240.0))
@@ -13037,7 +13332,15 @@ impl WePostApp {
                                                                         code_fs,
                                                                     )
                                                                     .min(line_len);
-                                                                if ev.click_count >= 2 {
+                                                                if ev.click_count >= 3 {
+                                                                    this.body_sel_anchor =
+                                                                        Some(start_c);
+                                                                    this.body_sel_end =
+                                                                        Some(start_c + line_len);
+                                                                    this.cursor_pos =
+                                                                        start_c + line_len;
+                                                                    this.body_selecting = false;
+                                                                } else if ev.click_count == 2 {
                                                                     let (ws, we) = word_bounds_at(
                                                                         &line_for_click,
                                                                         col,
@@ -13187,8 +13490,10 @@ impl WePostApp {
                                                 ("h2", "H2"),
                                                 ("h3", "H3"),
                                                 ("bold", "B"),
+                                                ("italic", "I"),
                                                 ("code", "</>"),
                                                 ("list", "列表"),
+                                                ("task", "待办"),
                                                 ("quote", "引用"),
                                                 ("codeblock", "代码块"),
                                                 ("table", "表格"),
@@ -13245,8 +13550,9 @@ impl WePostApp {
                                             .gap(px(2.0))
                                             .children(
                                                 [
-                                                    (DocsMode::Preview, "预览"),
-                                                    (DocsMode::Edit, "编辑"),
+                                                    (DocsMode::Preview, "阅读"),
+                                                    (DocsMode::Live, "编辑"),
+                                                    (DocsMode::Edit, "源码"),
                                                 ]
                                                 .into_iter()
                                                 .map(|(mode, lbl)| {
@@ -13296,7 +13602,8 @@ impl WePostApp {
                                                                                 ActiveField::None;
                                                                         }
                                                                     }
-                                                                    DocsMode::Edit => {
+                                                                    DocsMode::Live
+                                                                    | DocsMode::Edit => {
                                                                         this.set_active_field(
                                                                             ActiveField::Docs,
                                                                         );
@@ -13352,6 +13659,842 @@ impl WePostApp {
                             ),
                     )
                     .child(match self.docs_mode {
+                        DocsMode::Live => {
+                            // Typora-style live inline-preview Markdown editor (100% theme-adapted, soft-wrapped)
+                            let docs_full = req.docs.clone().unwrap_or_default();
+                            let src_lines: Vec<String> = if docs_full.is_empty() {
+                                vec![String::new()]
+                            } else {
+                                docs_full.split('\n').map(str::to_string).collect()
+                            };
+                            let total_chars = docs_full.chars().count();
+                            let is_empty_doc = docs_full.is_empty() && !docs_focused;
+                            let sel_range = if docs_focused {
+                                self.body_selection_range()
+                                    .map(|(s, e)| (s.min(total_chars), e.min(total_chars)))
+                            } else {
+                                None
+                            };
+                            let caret_pos = if docs_focused {
+                                Some(self.cursor_pos.min(total_chars))
+                            } else {
+                                None
+                            };
+                            let sel_bg = theme.accent_ring;
+                            let caret_col_color = theme.accent;
+                            let docs_origin_paint = self.docs_code_origin_x.clone();
+
+                            let mut line_rows: Vec<gpui::AnyElement> =
+                                Vec::with_capacity(src_lines.len());
+                            let mut offset = 0usize;
+                            let mut in_code_block = false;
+                            let mut code_lang = String::new();
+                            let all_lines_for_copy: Arc<Vec<String>> = Arc::new(src_lines.clone());
+
+                            for (li, line) in src_lines.into_iter().enumerate() {
+                                let line_len = line.chars().count();
+                                let line_start = offset;
+                                let line_end = line_start + line_len;
+                                offset = line_end + 1;
+
+                                let trimmed = line.trim();
+                                let is_fence = trimmed.starts_with("```");
+                                let was_in_code = in_code_block;
+                                if is_fence {
+                                    if !in_code_block {
+                                        code_lang =
+                                            trimmed.trim_start_matches('`').trim().to_string();
+                                        in_code_block = true;
+                                    } else {
+                                        in_code_block = false;
+                                    }
+                                }
+
+                                let line_caret = caret_pos.and_then(|p| {
+                                    if p >= line_start && p <= line_end {
+                                        Some(p - line_start)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let line_sel = sel_range.and_then(|(s, e)| {
+                                    let a = s.max(line_start);
+                                    let b = e.min(line_end);
+                                    if a < b {
+                                        Some((a - line_start, b - line_start))
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                                // 1. Visual Fenced Code Block Opening Header — NEVER shows raw ``` in Typora Edit mode
+                                if is_fence && !was_in_code {
+                                    let lang_display = if code_lang.is_empty() {
+                                        "TEXT".to_string()
+                                    } else {
+                                        code_lang.to_uppercase()
+                                    };
+                                    let cur_lang = code_lang.clone();
+                                    // Collect code block body for one-click Copy
+                                    let block_code_copy: String = all_lines_for_copy
+                                        .iter()
+                                        .skip(li + 1)
+                                        .take_while(|l| !l.trim().starts_with("```"))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    line_rows.push(
+                                        div()
+                                            .id(SharedString::from(format!("md-code-hdr-{li}")))
+                                            .w_full()
+                                            .mt(px(6.0))
+                                            .px(px(12.0))
+                                            .py(px(4.5))
+                                            .rounded_t(px(7.0))
+                                            .bg(theme.bg_subtle)
+                                            .border_1()
+                                            .border_color(theme.border_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "md-code-lang-{li}"
+                                                    )))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .line_height(px(15.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_muted)
+                                                    .tooltip(tip_fn(
+                                                        "点击切换代码块语言",
+                                                        None,
+                                                        theme.is_dark,
+                                                    ))
+                                                    .child(lang_display)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            const LANGS: &[&str] = &[
+                                                                "json", "shell", "sql", "curl",
+                                                                "http", "rust", "java", "ts",
+                                                                "python", "yaml", "text",
+                                                            ];
+                                                            let cur_l =
+                                                                cur_lang.to_ascii_lowercase();
+                                                            let next_idx = LANGS
+                                                                .iter()
+                                                                .position(|&x| x == cur_l)
+                                                                .map(|idx| (idx + 1) % LANGS.len())
+                                                                .unwrap_or(0);
+                                                            let next_lang = LANGS[next_idx];
+                                                            let mut ls = this.docs_lines();
+                                                            if let Some(l) = ls.get_mut(li) {
+                                                                *l = format!("```{next_lang}");
+                                                                this.set_docs_lines(ls);
+                                                                cx.notify();
+                                                            }
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "md-code-copy-{li}"
+                                                    )))
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(icon_svg(
+                                                        "icons/copy.svg",
+                                                        px(10.0),
+                                                        theme.text_muted,
+                                                    ))
+                                                    .child("复制")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    block_code_copy.clone(),
+                                                                ),
+                                                            );
+                                                            this.show_toast("已复制代码块", cx);
+                                                        }),
+                                                    ),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                    continue;
+                                }
+
+                                // 2. Visual Fenced Code Block Closing Cap — NEVER shows raw ``` in Typora Edit mode
+                                if is_fence && was_in_code {
+                                    let jump_target = (line_end + 1).min(total_chars);
+                                    line_rows.push(
+                                        div()
+                                            .id(SharedString::from(format!("md-code-cap-{li}")))
+                                            .w_full()
+                                            .mb(px(6.0))
+                                            .h(px(8.0))
+                                            .rounded_b(px(7.0))
+                                            .bg(theme.bg_subtle)
+                                            .border_b_1()
+                                            .border_l_1()
+                                            .border_r_1()
+                                            .border_color(theme.border_hairline)
+                                            .cursor_text()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
+                                                    this.set_active_field(ActiveField::Docs);
+                                                    this.cursor_pos = jump_target;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                    continue;
+                                }
+
+                                // 3. Code Line Inside Fenced Block (zero vertical gap + Typora full-width seamless multi-line selection)
+                                if was_in_code {
+                                    let display_text = format!("{line} ");
+                                    let hl = highlight_code_block(&display_text, &code_lang, theme);
+                                    let full_row_selected = sel_range
+                                        .is_some_and(|(s, e)| s <= line_start && e > line_end);
+                                    let tail_extends_right = sel_range.is_some_and(|(s, e)| {
+                                        s > line_start && s <= line_end && e > line_end
+                                    });
+                                    let sel_byte_range = if full_row_selected {
+                                        None
+                                    } else {
+                                        line_sel.map(|(sa, sb)| {
+                                            let bs = line
+                                                .char_indices()
+                                                .nth(sa)
+                                                .map(|(i, _)| i)
+                                                .unwrap_or(line.len());
+                                            let be = line
+                                                .char_indices()
+                                                .nth(sb)
+                                                .map(|(i, _)| i)
+                                                .unwrap_or(line.len());
+                                            bs..be
+                                        })
+                                    };
+                                    let st = build_styled_text(
+                                        &display_text,
+                                        &hl,
+                                        &[],
+                                        sel_byte_range,
+                                        sel_bg,
+                                    );
+                                    let layout_caret = st.layout().clone();
+                                    let layout_tail = st.layout().clone();
+                                    let layout_down = st.layout().clone();
+                                    let layout_move = st.layout().clone();
+                                    let line_for_down = line.clone();
+                                    let line_for_move = line.clone();
+                                    let line_byte_len = line.len();
+
+                                    let tail_sel_overlay = tail_extends_right.then(|| {
+                                        div().absolute().inset_0().child(gpui::canvas(
+                                            move |bounds, _, _| {
+                                                let pt = layout_tail
+                                                    .position_for_index(line_byte_len)
+                                                    .unwrap_or(bounds.origin);
+                                                (pt, bounds)
+                                            },
+                                            move |_bounds, (pt, text_bounds), window, _| {
+                                                let rx = pt.x.max(text_bounds.origin.x);
+                                                let w = (text_bounds.right() - rx).max(px(0.0));
+                                                if w > px(0.5) {
+                                                    window.paint_quad(gpui::fill(
+                                                        gpui::Bounds::new(
+                                                            gpui::point(rx, pt.y),
+                                                            gpui::size(w, px(21.0)),
+                                                        ),
+                                                        sel_bg,
+                                                    ));
+                                                }
+                                            },
+                                        ))
+                                    });
+
+                                    let caret_overlay = line_caret.map(|cc| {
+                                        let caret_byte_idx = line
+                                            .char_indices()
+                                            .nth(cc)
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(line.len());
+                                        div().absolute().inset_0().child(gpui::canvas(
+                                            move |bounds, _, _| {
+                                                let pt = layout_caret
+                                                    .position_for_index(caret_byte_idx)
+                                                    .unwrap_or(bounds.origin);
+                                                (pt, bounds)
+                                            },
+                                            move |_bounds, (pt, text_bounds), window, _| {
+                                                let cx = pt
+                                                    .x
+                                                    .max(text_bounds.origin.x)
+                                                    .min(text_bounds.right() - px(2.0));
+                                                let cy = pt.y + px(2.5);
+                                                window.paint_quad(gpui::fill(
+                                                    gpui::Bounds::new(
+                                                        gpui::point(cx, cy),
+                                                        gpui::size(px(1.8), px(16.0)),
+                                                    ),
+                                                    caret_col_color,
+                                                ));
+                                            },
+                                        ))
+                                    });
+
+                                    line_rows.push(
+                                        div()
+                                            .id(SharedString::from(format!("md-live-line-{li}")))
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .px(px(12.0))
+                                            .bg(theme.bg_subtle)
+                                            .border_l_1()
+                                            .border_r_1()
+                                            .border_color(theme.border_hairline)
+                                            .cursor_text()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this,
+                                                          ev: &gpui::MouseDownEvent,
+                                                          window,
+                                                          cx| {
+                                                        cx.stop_propagation();
+                                                        window.focus(&this.focus_handle, cx);
+                                                        this.resp_sel_anchor = None;
+                                                        this.resp_sel_end = None;
+                                                        this.resp_selecting = false;
+                                                        this.clear_ai_selection();
+                                                        let raw_ix = match layout_down
+                                                            .index_for_position(ev.position)
+                                                        {
+                                                            Ok(ix) | Err(ix) => ix,
+                                                        };
+                                                        let col = Self::safe_byte_to_char(
+                                                            &line_for_down,
+                                                            raw_ix.min(line_for_down.len()),
+                                                        );
+                                                        this.active_field = ActiveField::Docs;
+                                                        if ev.click_count >= 3 {
+                                                            this.body_sel_anchor = Some(line_start);
+                                                            this.body_sel_end = Some(line_end);
+                                                            this.cursor_pos = line_end;
+                                                            this.body_selecting = false;
+                                                        } else if ev.click_count == 2 {
+                                                            let (ws, we) =
+                                                                word_bounds_at(&line_for_down, col);
+                                                            this.body_sel_anchor =
+                                                                Some(line_start + ws);
+                                                            this.body_sel_end =
+                                                                Some(line_start + we);
+                                                            this.cursor_pos = line_start + we;
+                                                            this.body_selecting = false;
+                                                        } else {
+                                                            let target = line_start + col;
+                                                            this.cursor_pos = target;
+                                                            this.body_sel_anchor = Some(target);
+                                                            this.body_sel_end = Some(target);
+                                                            this.body_selecting = true;
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                move |this, ev: &MouseMoveEvent, _, cx| {
+                                                    if this.body_selecting
+                                                        && this.active_field == ActiveField::Docs
+                                                    {
+                                                        let raw_ix = match layout_move
+                                                            .index_for_position(ev.position)
+                                                        {
+                                                            Ok(ix) | Err(ix) => ix,
+                                                        };
+                                                        let col = Self::safe_byte_to_char(
+                                                            &line_for_move,
+                                                            raw_ix.min(line_for_move.len()),
+                                                        );
+                                                        let target = line_start + col;
+                                                        this.body_sel_end = Some(target);
+                                                        this.cursor_pos = target;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .when(full_row_selected, |d| d.bg(sel_bg))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(12.0))
+                                                    .line_height(px(21.0))
+                                                    .text_color(theme.text_primary)
+                                                    .when_some(tail_sel_overlay, |d, t| d.child(t))
+                                                    .child(st)
+                                                    .when_some(caret_overlay, |d, c| d.child(c)),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                    continue;
+                                }
+
+                                // 4. Regular Markdown Line — ALWAYS visual block container + token-level inline reveal!
+                                let (block_kind, prefix_chars, body_str) =
+                                    parse_live_block_line(&line);
+
+                                if block_kind == LiveBlockKind::Divider && line_caret.is_none() {
+                                    line_rows.push(
+                                        div()
+                                            .id(SharedString::from(format!("md-live-line-{li}")))
+                                            .w_full()
+                                            .py(px(9.5))
+                                            .cursor_text()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
+                                                    this.set_active_field(ActiveField::Docs);
+                                                    this.cursor_pos = line_end;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div().h(px(1.0)).w_full().bg(theme.border_hairline),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                    continue;
+                                }
+
+                                let caret_in_body =
+                                    line_caret.map(|c| c.saturating_sub(prefix_chars));
+                                let sel_in_body = line_sel.and_then(|(sa, sb)| {
+                                    let a = sa.saturating_sub(prefix_chars);
+                                    let b = sb.saturating_sub(prefix_chars);
+                                    if a < b { Some((a, b)) } else { None }
+                                });
+
+                                let full_row_selected = sel_range
+                                    .is_some_and(|(s, e)| s <= line_start && e > line_end);
+                                let inline_layout = Arc::new(build_typora_inline_line(
+                                    body_str,
+                                    caret_in_body,
+                                    if full_row_selected { None } else { sel_in_body },
+                                    theme,
+                                ));
+                                let sel_vis_range = if full_row_selected {
+                                    None
+                                } else {
+                                    sel_in_body
+                                        .and_then(|(sa, sb)| inline_layout.selection_vis_bytes(sa, sb))
+                                };
+                                let st = build_styled_text(
+                                    &inline_layout.vis_text,
+                                    &inline_layout.highlights,
+                                    &inline_layout.font_overrides,
+                                    sel_vis_range,
+                                    sel_bg,
+                                );
+                                let layout_caret = st.layout().clone();
+                                let layout_down = st.layout().clone();
+                                let layout_move = st.layout().clone();
+                                let il_down = Arc::clone(&inline_layout);
+                                let il_move = Arc::clone(&inline_layout);
+                                let body_for_dbl = body_str.to_string();
+
+                                let (font_sz, font_wt, base_color) = match &block_kind {
+                                    LiveBlockKind::Heading(1) => {
+                                        (16.0_f32, FontWeight::BOLD, theme.text_primary)
+                                    }
+                                    LiveBlockKind::Heading(2) => {
+                                        (14.5_f32, FontWeight::SEMIBOLD, theme.text_primary)
+                                    }
+                                    LiveBlockKind::Heading(3) => {
+                                        (13.5_f32, FontWeight::SEMIBOLD, theme.text_primary)
+                                    }
+                                    LiveBlockKind::Heading(4) => {
+                                        (12.5_f32, FontWeight::SEMIBOLD, theme.text_primary)
+                                    }
+                                    LiveBlockKind::Heading(_) => {
+                                        (12.0_f32, FontWeight::SEMIBOLD, theme.text_secondary)
+                                    }
+                                    LiveBlockKind::Quote => {
+                                        (12.0_f32, FontWeight::NORMAL, theme.text_secondary)
+                                    }
+                                    LiveBlockKind::Task { checked: true, .. } => {
+                                        (12.5_f32, FontWeight::NORMAL, theme.text_muted)
+                                    }
+                                    _ => (12.5_f32, FontWeight::NORMAL, theme.text_primary),
+                                };
+                                let lh_px = (font_sz * 1.68).round();
+
+                                let caret_overlay = caret_in_body.map(|cb| {
+                                    let vis_byte = inline_layout.caret_vis_byte(cb);
+                                    div().absolute().inset_0().child(gpui::canvas(
+                                        move |bounds, _, _| {
+                                            let pt = layout_caret
+                                                .position_for_index(vis_byte)
+                                                .unwrap_or(bounds.origin);
+                                            (pt, bounds)
+                                        },
+                                        move |_bounds, (pt, text_bounds), window, _| {
+                                            let caret_h = px((lh_px - 3.0).max(14.0));
+                                            let cx = pt
+                                                .x
+                                                .max(text_bounds.origin.x)
+                                                .min(text_bounds.right() - px(2.0));
+                                            let cy = pt.y + px(1.5);
+                                            window.paint_quad(gpui::fill(
+                                                gpui::Bounds::new(
+                                                    gpui::point(cx, cy),
+                                                    gpui::size(px(1.8), caret_h),
+                                                ),
+                                                caret_col_color,
+                                            ));
+                                        },
+                                    ))
+                                });
+
+                                let is_checked_task = matches!(
+                                    block_kind,
+                                    LiveBlockKind::Task { checked: true, .. }
+                                );
+                                let text_box = div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .when(full_row_selected, |d| d.bg(sel_bg))
+                                    .text_size(px(font_sz))
+                                    .line_height(px(lh_px))
+                                    .font_weight(font_wt)
+                                    .text_color(base_color)
+                                    .when(is_checked_task, |d| d.line_through())
+                                    .child(st)
+                                    .when_some(caret_overlay, |d, c| d.child(c));
+
+                                let visual_row: gpui::AnyElement = match block_kind {
+                                    LiveBlockKind::Heading(lvl) => {
+                                        let (with_border, mt, mb, pb) = match lvl {
+                                            1 => (true, 4.0, 4.0, 4.0),
+                                            2 => (true, 8.0, 3.0, 3.0),
+                                            3 => (false, 6.0, 1.0, 0.0),
+                                            4 => (false, 5.0, 1.0, 0.0),
+                                            _ => (false, 4.0, 1.0, 0.0),
+                                        };
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .py(px(2.5))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .mt(px(mt))
+                                                    .mb(px(mb))
+                                                    .pb(px(pb))
+                                                    .when(with_border, |d| {
+                                                        d.border_b_1()
+                                                            .border_color(theme.border_hairline)
+                                                    })
+                                                    .child(text_box),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    LiveBlockKind::Bullet { indent } => div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(2.5))
+                                        .pl(px(4.0 + (indent as f32) * 16.0))
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .mt(px(8.0))
+                                                .w(px(4.5))
+                                                .h(px(4.5))
+                                                .rounded_full()
+                                                .bg(theme.text_muted)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(text_box)
+                                        .into_any_element(),
+                                    LiveBlockKind::Ordered { indent, num } => div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(2.5))
+                                        .pl(px(2.0 + (indent as f32) * 16.0))
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .min_w(px(16.0))
+                                                .flex_shrink_0()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.5))
+                                                .line_height(px(lh_px))
+                                                .text_color(theme.text_muted)
+                                                .child(format!("{num}.")),
+                                        )
+                                        .child(text_box)
+                                        .into_any_element(),
+                                    LiveBlockKind::Task { indent, checked } => div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(2.5))
+                                        .pl(px((indent as f32) * 16.0))
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("md-task-cb-{li}")))
+                                                .mt(px(3.5))
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(3.5))
+                                                .flex_shrink_0()
+                                                .border_1()
+                                                .border_color(if checked {
+                                                    theme.accent
+                                                } else {
+                                                    theme.border_subtle
+                                                })
+                                                .bg(if checked {
+                                                    theme.accent
+                                                } else {
+                                                    theme.bg_input
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .when(checked, |d| {
+                                                    d.child(icon_svg(
+                                                        "icons/check.svg",
+                                                        px(9.5),
+                                                        theme.accent_fg,
+                                                    ))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let mut ls = this.docs_lines();
+                                                        if let Some(l) = ls.get_mut(li) {
+                                                            if let Some(pos) = l.find("- [ ] ") {
+                                                                l.replace_range(
+                                                                    pos..pos + 6,
+                                                                    "- [x] ",
+                                                                );
+                                                            } else if let Some(pos) = l
+                                                                .find("- [x] ")
+                                                                .or_else(|| l.find("- [X] "))
+                                                            {
+                                                                l.replace_range(
+                                                                    pos..pos + 6,
+                                                                    "- [ ] ",
+                                                                );
+                                                            }
+                                                            this.set_docs_lines(ls);
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                ),
+                                        )
+                                        .child(text_box)
+                                        .into_any_element(),
+                                    LiveBlockKind::Quote => div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(2.5))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .pl(px(10.0))
+                                                .pr(px(8.0))
+                                                .py(px(3.0))
+                                                .border_l_2()
+                                                .border_color(theme.accent)
+                                                .bg(theme.bg_subtle)
+                                                .rounded_r(px(4.0))
+                                                .child(text_box),
+                                        )
+                                        .into_any_element(),
+                                    LiveBlockKind::Divider | LiveBlockKind::Paragraph => div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(2.5))
+                                        .child(text_box)
+                                        .into_any_element(),
+                                };
+
+                                line_rows.push(
+                                    div()
+                                        .id(SharedString::from(format!("md-live-line-{li}")))
+                                        .w_full()
+                                        .min_w_0()
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
+                                                    this.resp_sel_anchor = None;
+                                                    this.resp_sel_end = None;
+                                                    this.resp_selecting = false;
+                                                    this.clear_ai_selection();
+                                                    let raw_ix = match layout_down
+                                                        .index_for_position(ev.position)
+                                                    {
+                                                        Ok(ix) | Err(ix) => ix,
+                                                    };
+                                                    let body_col =
+                                                        il_down.vis_byte_to_raw_char(raw_ix);
+                                                    this.active_field = ActiveField::Docs;
+                                                    if ev.click_count >= 3 {
+                                                        this.body_sel_anchor =
+                                                            Some(line_start + prefix_chars);
+                                                        this.body_sel_end = Some(line_end);
+                                                        this.cursor_pos = line_end;
+                                                        this.body_selecting = false;
+                                                    } else if ev.click_count == 2 {
+                                                        let (ws, we) =
+                                                            word_bounds_at(&body_for_dbl, body_col);
+                                                        this.body_sel_anchor =
+                                                            Some(line_start + prefix_chars + ws);
+                                                        this.body_sel_end =
+                                                            Some(line_start + prefix_chars + we);
+                                                        this.cursor_pos =
+                                                            line_start + prefix_chars + we;
+                                                        this.body_selecting = false;
+                                                    } else {
+                                                        let target =
+                                                            line_start + prefix_chars + body_col;
+                                                        this.cursor_pos = target;
+                                                        this.body_sel_anchor = Some(target);
+                                                        this.body_sel_end = Some(target);
+                                                        this.body_selecting = true;
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_move(cx.listener(
+                                            move |this, ev: &MouseMoveEvent, _, cx| {
+                                                if this.body_selecting
+                                                    && this.active_field == ActiveField::Docs
+                                                {
+                                                    let raw_ix = match layout_move
+                                                        .index_for_position(ev.position)
+                                                    {
+                                                        Ok(ix) | Err(ix) => ix,
+                                                    };
+                                                    let body_col =
+                                                        il_move.vis_byte_to_raw_char(raw_ix);
+                                                    let target =
+                                                        line_start + prefix_chars + body_col;
+                                                    this.body_sel_end = Some(target);
+                                                    this.cursor_pos = target;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child(visual_row)
+                                        .into_any_element(),
+                                );
+                            }
+
+                            div()
+                                .id("req-docs-live-scroll")
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .when(!theme.is_soft_style, |d| d.bg(theme.bg_surface))
+                                .overflow_y_scroll()
+                                .overflow_x_hidden()
+                                .track_scroll(&self.docs_scroll)
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus_handle, cx);
+                                        this.set_active_field(ActiveField::Docs);
+                                        this.cursor_pos = total_chars;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(24.0))
+                                        .py(px(16.0))
+                                        .when(self.docs_expanded, |d| {
+                                            d.max_w(px(820.0)).mx_auto()
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .child(gpui::canvas(
+                                            move |bounds, _, _| {
+                                                let x: f32 = bounds.origin.x.into();
+                                                docs_origin_paint.set(x);
+                                            },
+                                            |_, _, _, _| {},
+                                        ))
+                                        .when(is_empty_doc, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(
+                                                        "点击开始撰写接口文档，支持 Markdown 实时渲染（# 标题、**加粗**、`代码`、- 列表、> 引用、```代码块）...",
+                                                    ),
+                                            )
+                                        })
+                                        .when(!is_empty_doc, |d| d.children(line_rows))
+                                        .child(div().h(px(64.0)).w_full()),
+                                )
+                                .into_any_element()
+                        }
                         DocsMode::Preview => div()
                             .id("req-docs-readonly")
                             .flex_1()
@@ -13408,7 +14551,6 @@ impl WePostApp {
                             let sel_bg = theme.accent_ring;
                             let caret_col_color = theme.accent;
                             let docs_origin_paint = self.docs_code_origin_x.clone();
-                            let docs_origin_hit = self.docs_code_origin_x.clone();
                             let max_line_px = src_lines
                                 .iter()
                                 .map(|l| estimate_code_line_px(l, 12.5))
@@ -13442,8 +14584,8 @@ impl WePostApp {
                                 });
                                 let line_for_down = line.clone();
                                 let line_for_move = line.clone();
-                                let ox_down = docs_origin_hit.clone();
-                                let ox_move = docs_origin_hit.clone();
+                                let ox_down = docs_origin_paint.clone();
+                                let ox_move = docs_origin_paint.clone();
 
                                 let content_el: gpui::AnyElement =
                                     if let Some((sa, sb)) = line_sel {
@@ -13511,7 +14653,12 @@ impl WePostApp {
                                                         12.5,
                                                     );
                                                     this.active_field = ActiveField::Docs;
-                                                    if ev.click_count >= 2 {
+                                                    if ev.click_count >= 3 {
+                                                        this.body_sel_anchor = Some(line_start);
+                                                        this.body_sel_end = Some(line_end);
+                                                        this.cursor_pos = line_end;
+                                                        this.body_selecting = false;
+                                                    } else if ev.click_count == 2 {
                                                         let (ws, we) =
                                                             word_bounds_at(&line_for_down, col);
                                                         this.body_sel_anchor =
@@ -16027,7 +17174,11 @@ impl WePostApp {
                                         .resp_sel_anchor
                                         .zip(self.resp_sel_end)
                                         .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
-                                    let caret_pos = self.resp_sel_end;
+                                    let caret_pos = if self.active_field == ActiveField::None {
+            self.resp_sel_end
+        } else {
+            None
+        };
                                     let origin_x_paint = self.resp_code_origin_x.clone();
                                     let origin_x_hit = self.resp_code_origin_x.clone();
                                     let view_entity = cx.entity().clone();
@@ -17141,7 +18292,11 @@ impl WePostApp {
                                     (Some(a), Some(b)) => Some(if a <= b { (a, b) } else { (b, a) }),
                                     _ => None,
                                 };
-                                let caret_pos = self.resp_sel_end.or(self.resp_sel_anchor);
+                                let caret_pos = if self.active_field == ActiveField::None {
+                                    self.resp_sel_end.or(self.resp_sel_anchor)
+                                } else {
+                                    None
+                                };
                                 let log_fs = 11.5_f32;
                                 d.child(
                                     div()
@@ -21064,6 +22219,9 @@ impl WePostApp {
                 let active_ws = self.data.active_workspace_id.clone();
                 let ws_count = self.data.workspaces.len();
                 let new_ws_focused = self.active_field == ActiveField::NewWorkspaceName;
+                let rename_ws_focused = self.active_field == ActiveField::RenameWorkspaceName;
+                let renaming_id = self.ws_renaming_id.clone();
+                let confirm_del_id = self.ws_delete_confirm_id.clone();
                 div()
                     .id("popup-ws")
                     .occlude()
@@ -21074,8 +22232,8 @@ impl WePostApp {
                     .child(animate_popover(
                         "anim-popup-ws",
                         div()
-                            .w(px(248.0))
-                            .p(px(6.0))
+                            .w(px(276.0))
+                            .p(px(8.0))
                             .rounded(px(10.0))
                             .bg(theme.bg_elevated)
                             .border_1()
@@ -21083,24 +22241,156 @@ impl WePostApp {
                             .shadow(shadow_popover(theme))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pb(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_muted)
+                                            .child("工作区管理"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{ws_count} 个")),
+                                    ),
+                            )
                             .children(self.data.workspaces.iter().map(|ws| {
                                 let sel = ws.id == active_ws;
+                                let is_renaming = renaming_id.as_deref() == Some(ws.id.as_str());
+                                let is_confirm_del =
+                                    confirm_del_id.as_deref() == Some(ws.id.as_str());
                                 let ws_id = ws.id.clone();
+                                let ws_id_ren = ws.id.clone();
+                                let ws_name_ren = ws.name.clone();
                                 let ws_id_del = ws.id.clone();
                                 let count = ws.nodes.iter().filter(|n| n.is_request()).count();
+                                if is_renaming {
+                                    return div()
+                                        .id(SharedString::from(format!("rename-ws-row-{}", ws.id)))
+                                        .h(px(30.0))
+                                        .px(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("input-rename-ws")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(24.0))
+                                                .px(px(6.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.bg_input)
+                                                .border_1()
+                                                .border_color(if rename_ws_focused {
+                                                    theme.border_focus
+                                                } else {
+                                                    theme.border_subtle
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .cursor_text()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_primary)
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(self.render_with_caret_el(
+                                                    &self.ws_rename_input,
+                                                    rename_ws_focused,
+                                                    cx,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_active_field(
+                                                            ActiveField::RenameWorkspaceName,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-commit-ws-rename")
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.accent)
+                                                .hover(|s| s.bg(theme.accent_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .child(icon_svg(
+                                                    "icons/check.svg",
+                                                    px(11.0),
+                                                    theme.accent_fg,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.commit_workspace_rename(cx);
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-cancel-ws-rename")
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .child(icon_svg(
+                                                    "icons/x.svg",
+                                                    px(11.0),
+                                                    theme.text_muted,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.ws_renaming_id = None;
+                                                        this.ws_rename_input.clear();
+                                                        if this.active_field
+                                                            == ActiveField::RenameWorkspaceName
+                                                        {
+                                                            this.active_field = ActiveField::None;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .into_any_element();
+                                }
                                 div()
                                     .id(SharedString::from(format!("pick-ws-{}", ws.id)))
-                                    .group("ws-item")
-                                    .h(px(28.0))
+                                    .h(px(30.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
                                     .bg(if sel {
-                                        theme.bg_subtle
+                                        theme.accent_soft
                                     } else {
                                         gpui::transparent_black()
                                     })
-                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .hover(|s| if sel { s } else { s.bg(theme.bg_hover) })
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -21110,73 +22400,179 @@ impl WePostApp {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_primary)
-                                            .whitespace_nowrap()
-                                            .truncate()
-                                            .child(ws.name.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(if sel {
+                                                        theme.accent
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(if sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(ws.name.clone()),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(3.0))
                                             .flex_shrink_0()
                                             .child(
                                                 div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.bg_subtle)
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(10.0))
                                                     .text_color(theme.text_muted)
                                                     .child(format!("{count}")),
                                             )
-                                            .when(sel, |d| {
-                                                d.child(icon_svg(
-                                                    "icons/check.svg",
-                                                    px(12.0),
-                                                    theme.accent,
-                                                ))
-                                            })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ren-ws-{}",
+                                                        ws.id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme.bg_active))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(tip_fn(
+                                                        "重命名工作区",
+                                                        None,
+                                                        theme.is_dark,
+                                                    ))
+                                                    .child(icon_svg(
+                                                        "icons/pencil.svg",
+                                                        px(10.5),
+                                                        theme.text_muted,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.ws_delete_confirm_id = None;
+                                                            this.ws_renaming_id =
+                                                                Some(ws_id_ren.clone());
+                                                            this.ws_rename_input =
+                                                                ws_name_ren.clone();
+                                                            this.set_active_field(
+                                                                ActiveField::RenameWorkspaceName,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
                                             .when(ws_count > 1, |d| {
-                                                d.child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "del-ws-{}",
-                                                            ws.id
-                                                        )))
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
-                                                        .rounded(px(4.0))
-                                                        .opacity(0.0)
-                                                        .group_hover("ws-item", |s| s.opacity(1.0))
-                                                        .hover(|s| s.bg(theme.bg_active))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .cursor_pointer()
-                                                        .child(icon_svg(
-                                                            "icons/x.svg",
-                                                            px(10.5),
-                                                            theme.text_muted,
-                                                        ))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.delete_workspace(
-                                                                    &ws_id_del, cx,
-                                                                );
-                                                            }),
-                                                        ),
-                                                )
+                                                if is_confirm_del {
+                                                    d.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "del-ws-confirm-{}",
+                                                                ws.id
+                                                            )))
+                                                            .h(px(20.0))
+                                                            .px(px(6.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.status_err)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(gpui::white())
+                                                            .child("确认删")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.ws_delete_confirm_id =
+                                                                            None;
+                                                                        this.delete_workspace(
+                                                                            &ws_id_del, cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                } else {
+                                                    d.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "del-ws-{}",
+                                                                ws.id
+                                                            )))
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(4.0))
+                                                            .hover(|s| s.bg(theme.bg_active))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .tooltip(tip_fn(
+                                                                "删除工作区",
+                                                                None,
+                                                                theme.is_dark,
+                                                            ))
+                                                            .child(icon_svg(
+                                                                "icons/trash.svg",
+                                                                px(10.5),
+                                                                theme.text_muted,
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.ws_renaming_id = None;
+                                                                        this.ws_delete_confirm_id =
+                                                                            Some(ws_id_del.clone());
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                }
                                             }),
                                     )
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.ws_renaming_id = None;
+                                            this.ws_delete_confirm_id = None;
                                             this.select_workspace(ws_id.clone(), cx);
                                         }),
                                     )
+                                    .into_any_element()
                             }))
                             .child(div().h(px(1.0)).my(px(4.0)).bg(theme.border_hairline))
                             .child(
