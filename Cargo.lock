@@ -6140,7 +6140,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wepost"
-version = "3.1.10"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6171,7 +6171,15 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "webpki-roots 1.0.12",
+ "wepost-core",
  "zeroize",
+]
+
+[[package]]
+name = "wepost-core"
+version = "3.2.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

@@ -15,6 +15,10 @@ const MAX_EXTRACT_DEPTH: usize = 32;
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
+fn default_executor_mode() -> String {
+    "oneshot".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginExecutorConfig {
@@ -23,6 +27,15 @@ pub struct PluginExecutorConfig {
     pub default_command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Execution mode: `"oneshot"` (spawn per call) or `"daemon"` (persistent stdio NDJSON/JSON-RPC worker pool).
+    #[serde(default = "default_executor_mode")]
+    pub mode: String,
+    /// Optional extra args appended when starting in daemon mode (e.g. `["--daemon"]`).
+    #[serde(default)]
+    pub daemon_args: Vec<String>,
+    /// Health heartbeat interval in seconds for daemon workers (default: 30s).
+    #[serde(default)]
+    pub heartbeat_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +65,9 @@ pub struct PluginManifest {
     pub protocol_label: String,
     #[serde(default)]
     pub protocol_badge: Option<String>,
+    /// Declared capability permissions (e.g. `exec`, `network`, `fs:read`, `secret:read`).
+    #[serde(default)]
+    pub permissions: Vec<String>,
     pub executor: PluginExecutorConfig,
     #[serde(default)]
     pub config_fields: Vec<PluginFieldDef>,
@@ -227,7 +243,32 @@ fn save_registry_atomic_unlocked(root: &Path, reg: &PluginRegistry) -> Result<()
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(root).map_err(|e| format!("{e}"))?;
     let p = root.join("registry.json");
-    let raw = serde_json::to_string_pretty(reg).map_err(|e| format!("{e}"))?;
+    let mut encrypted_reg = reg.clone();
+    for (pid, entry) in &mut encrypted_reg.plugins {
+        let manifest_path = root.join(pid).join("plugin.json");
+        let secret_keys: std::collections::HashSet<String> = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PluginManifest>(&s).ok())
+            .map(|m| {
+                m.config_fields
+                    .into_iter()
+                    .filter(|f| f.field_type.eq_ignore_ascii_case("secret"))
+                    .map(|f| f.key)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (k, v) in &mut entry.config {
+            if secret_keys.contains(k)
+                && let Some(plain) = v.as_str()
+                && !plain.is_empty()
+                && !crate::vault::is_encrypted_value(plain)
+            {
+                let aad = format!("plugin:{pid}:config:{k}");
+                *v = serde_json::Value::String(crate::vault::encrypt_secret_aad(plain, &aad));
+            }
+        }
+    }
+    let raw = serde_json::to_string_pretty(&encrypted_reg).map_err(|e| format!("{e}"))?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = root.join(format!("registry.{}.{seq}.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();
@@ -284,7 +325,20 @@ pub fn list_plugins() -> Vec<InstalledPlugin> {
         }
         if let Some(saved) = reg_entry {
             for (k, v) in &saved.config {
-                config.insert(k.clone(), v.clone());
+                let is_secret = manifest
+                    .config_fields
+                    .iter()
+                    .any(|f| f.key == *k && f.field_type.eq_ignore_ascii_case("secret"));
+                if is_secret
+                    && let Some(s) = v.as_str()
+                    && crate::vault::is_encrypted_value(s)
+                {
+                    let aad = format!("plugin:{}:config:{k}", manifest.id);
+                    let plain = crate::vault::decrypt_secret_aad(s, &aad);
+                    config.insert(k.clone(), serde_json::Value::String(plain));
+                } else {
+                    config.insert(k.clone(), v.clone());
+                }
             }
         }
         out.push(InstalledPlugin {
@@ -668,6 +722,167 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok((buf, truncated))
 }
 
+struct DaemonWorker {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    last_healthy: Instant,
+}
+
+static DAEMON_POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, DaemonWorker>>> =
+    std::sync::OnceLock::new();
+
+fn daemon_pool() -> &'static tokio::sync::Mutex<HashMap<String, DaemonWorker>> {
+    DAEMON_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// Gracefully shut down all persistent plugin daemon workers (e.g. on plugin config change or app exit).
+pub async fn shutdown_all_plugin_daemons() {
+    let mut pool = daemon_pool().lock().await;
+    for (_, mut worker) in pool.drain() {
+        let _ = worker.child.kill().await;
+    }
+}
+
+/// Execute a single NDJSON/JSON-RPC request against a persistent plugin daemon worker,
+/// with automatic health heartbeat (`__PING__`) and crash respawn.
+pub async fn execute_daemon_stdio_request(
+    pool_key: &str,
+    cmd_str: &str,
+    args: &[String],
+    env_vars: &[(String, String)],
+    payload_line: &str,
+    timeout_ms: u64,
+    heartbeat_secs: u64,
+) -> Result<String, String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut pool = daemon_pool().lock().await;
+
+    let mut need_spawn = match pool.get_mut(pool_key) {
+        None => true,
+        Some(worker) => {
+            if worker.child.try_wait().ok().flatten().is_some() {
+                true
+            } else if worker.last_healthy.elapsed() >= Duration::from_secs(heartbeat_secs.max(5)) {
+                // Health heartbeat probe
+                let ping_ok = tokio::time::timeout(Duration::from_secs(3), async {
+                    worker.stdin.write_all(b"__PING__\n").await.ok()?;
+                    worker.stdin.flush().await.ok()?;
+                    let mut pong = String::new();
+                    let n = worker.stdout.read_line(&mut pong).await.ok()?;
+                    if n > 0 && (pong.contains("pong") || pong.contains("result")) {
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+                if ping_ok {
+                    worker.last_healthy = Instant::now();
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        }
+    };
+
+    if need_spawn {
+        if let Some(mut old) = pool.remove(pool_key) {
+            let _ = old.child.kill().await;
+        }
+        let mut cmd = tokio::process::Command::new(cmd_str);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动常驻插件进程 `{cmd_str}` 失败: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法获取常驻插件 stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法获取常驻插件 stdout".to_string())?;
+        pool.insert(
+            pool_key.to_string(),
+            DaemonWorker {
+                child,
+                stdin,
+                stdout: tokio::io::BufReader::new(stdout),
+                last_healthy: Instant::now(),
+            },
+        );
+        need_spawn = false;
+    }
+    let _ = need_spawn;
+
+    let worker = pool
+        .get_mut(pool_key)
+        .ok_or_else(|| "常驻插件进程池初始化失败".to_string())?;
+    let single_line = payload_line.replace(['\r', '\n'], " ");
+    let exec_res = tokio::time::timeout(Duration::from_millis(timeout_ms + 5_000), async {
+        worker
+            .stdin
+            .write_all(format!("{single_line}\n").as_bytes())
+            .await
+            .map_err(|e| format!("写入常驻插件 stdin 失败: {e}"))?;
+        worker
+            .stdin
+            .flush()
+            .await
+            .map_err(|e| format!("刷新常驻插件 stdin 失败: {e}"))?;
+        let mut line = String::new();
+        let n = worker
+            .stdout
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("读取常驻插件响应失败: {e}"))?;
+        if n == 0 {
+            return Err("常驻插件进程意外关闭 stdout".to_string());
+        }
+        Ok::<String, String>(line.trim().to_string())
+    })
+    .await;
+
+    match exec_res {
+        Ok(Ok(resp_line)) => {
+            worker.last_healthy = Instant::now();
+            Ok(resp_line)
+        }
+        Ok(Err(e)) => {
+            if let Some(mut dead) = pool.remove(pool_key) {
+                let _ = dead.child.kill().await;
+            }
+            Err(e)
+        }
+        Err(_) => {
+            if let Some(mut dead) = pool.remove(pool_key) {
+                let _ = dead.child.kill().await;
+            }
+            Err(format!("常驻插件执行超时 ({}ms)", timeout_ms))
+        }
+    }
+}
+
 pub async fn execute_plugin_node(
     node: TreeNode,
     all_nodes: Vec<TreeNode>,
@@ -760,10 +975,20 @@ pub async fn execute_plugin_node(
         })
     };
 
+    let timeout_ms: u64 = plugin
+        .config
+        .get("defaultTimeoutMs")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(30_000)
+        .clamp(3_000, 300_000);
+
     let stdin_json = serde_json::json!({
         "url": url,
         "headers": headers,
-        "timeoutMs": 30000,
+        "timeoutMs": timeout_ms,
         "config": plugin.config,
         "pluginConfig": plugin.config,
         "payload": payload,
@@ -828,72 +1053,137 @@ pub async fn execute_plugin_node(
         }
     }
 
-    cmd.args(&final_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动插件进程 `{cmd_str}` 失败: {e}"))?;
-
-    let child_stdin = child.stdin.take();
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法获取插件 stdout 管道".to_string())?;
-    let child_stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "无法获取插件 stderr 管道".to_string())?;
-
-    // Write stdin in a concurrent task to avoid stdin/stdout pipe deadlocks
-    let stdin_task = tokio::spawn(async move {
-        if let Some(mut stdin) = child_stdin {
-            let _ = stdin.write_all(stdin_json.as_bytes()).await;
-            let _ = stdin.shutdown().await;
+    let is_daemon = plugin.manifest.executor.mode.eq_ignore_ascii_case("daemon");
+    let (stdout, stderr, stdout_truncated, exit_ok, exit_desc) = if is_daemon {
+        let mut daemon_args = final_args.clone();
+        if !plugin.manifest.executor.daemon_args.is_empty() {
+            for da in &plugin.manifest.executor.daemon_args {
+                daemon_args.push(resolve_template(da, &plugin.plugin_dir, &plugin.config));
+            }
+        } else if !daemon_args.iter().any(|a| a == "--daemon") {
+            daemon_args.push("--daemon".to_string());
         }
-    });
-
-    let run_res = tokio::time::timeout(Duration::from_secs(35), async {
-        let (out_res, err_res, status_res) = tokio::join!(
-            read_capped(child_stdout, MAX_PLUGIN_OUTPUT_BYTES),
-            read_capped(child_stderr, MAX_PLUGIN_OUTPUT_BYTES),
-            child.wait()
+        let mut env_pairs = Vec::new();
+        if proxy_mode == "manual" && !proxy_config.host.trim().is_empty() {
+            let scheme = if proxy_config.scheme.trim().is_empty() {
+                "http"
+            } else {
+                proxy_config.scheme.trim()
+            };
+            let auth_part = if !proxy_config.username.is_empty() {
+                let enc_user = percent_encode_userinfo(&proxy_config.username);
+                let enc_pass = percent_encode_userinfo(&proxy_config.password);
+                format!("{enc_user}:{enc_pass}@")
+            } else {
+                String::new()
+            };
+            let host_port = if proxy_config.port.trim().is_empty() {
+                proxy_config.host.trim().to_string()
+            } else {
+                format!("{}:{}", proxy_config.host.trim(), proxy_config.port.trim())
+            };
+            let proxy_url = format!("{scheme}://{auth_part}{host_port}");
+            env_pairs.push(("HTTP_PROXY".to_string(), proxy_url.clone()));
+            env_pairs.push(("HTTPS_PROXY".to_string(), proxy_url));
+            if !proxy_config.no_proxy.trim().is_empty() {
+                env_pairs.push((
+                    "NO_PROXY".to_string(),
+                    proxy_config.no_proxy.trim().to_string(),
+                ));
+            }
+        }
+        let pool_key = format!(
+            "{}:{}:{}:{}",
+            plugin.manifest.id,
+            cmd_str,
+            daemon_args.join("|"),
+            proxy_mode
         );
-        (out_res, err_res, status_res)
-    })
-    .await;
-
-    stdin_task.abort();
-
-    let (out_res, err_res, status_res) = match run_res {
-        Ok(triple) => triple,
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err("插件执行超时 (35s)".to_string());
+        let hb = plugin.manifest.executor.heartbeat_secs.unwrap_or(30);
+        let line = execute_daemon_stdio_request(
+            &pool_key,
+            &cmd_str,
+            &daemon_args,
+            &env_pairs,
+            &stdin_json,
+            timeout_ms,
+            hb,
+        )
+        .await?;
+        (line, String::new(), false, true, "daemon".to_string())
+    } else {
+        cmd.args(&final_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动插件进程 `{cmd_str}` 失败: {e}"))?;
+
+        let child_stdin = child.stdin.take();
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法获取插件 stdout 管道".to_string())?;
+        let child_stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "无法获取插件 stderr 管道".to_string())?;
+
+        // Write stdin in a concurrent task to avoid stdin/stdout pipe deadlocks
+        let stdin_task = tokio::spawn(async move {
+            if let Some(mut stdin) = child_stdin {
+                let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        });
+
+        let run_res = tokio::time::timeout(Duration::from_millis(timeout_ms + 5_000), async {
+            let (out_res, err_res, status_res) = tokio::join!(
+                read_capped(child_stdout, MAX_PLUGIN_OUTPUT_BYTES),
+                read_capped(child_stderr, MAX_PLUGIN_OUTPUT_BYTES),
+                child.wait()
+            );
+            (out_res, err_res, status_res)
+        })
+        .await;
+
+        stdin_task.abort();
+
+        let (out_res, err_res, status_res) = match run_res {
+            Ok(triple) => triple,
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(format!("插件执行超时 ({}ms)", timeout_ms));
+            }
+        };
+
+        let status_exit = status_res.map_err(|e| format!("等待插件进程失败: {e}"))?;
+        let (stdout_bytes, stdout_truncated) =
+            out_res.map_err(|e| format!("读取插件 stdout 失败: {e}"))?;
+        let (stderr_bytes, _) = err_res.map_err(|e| format!("读取插件 stderr 失败: {e}"))?;
+        (
+            String::from_utf8_lossy(&stdout_bytes).trim().to_string(),
+            String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+            stdout_truncated,
+            status_exit.success(),
+            format!("{status_exit}"),
+        )
     };
 
-    let status_exit = status_res.map_err(|e| format!("等待插件进程失败: {e}"))?;
-    let (stdout_bytes, stdout_truncated) =
-        out_res.map_err(|e| format!("读取插件 stdout 失败: {e}"))?;
-    let (stderr_bytes, _) = err_res.map_err(|e| format!("读取插件 stderr 失败: {e}"))?;
-
     let duration_ms = started.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
     if stdout.is_empty() {
         return Err(if stderr.is_empty() {
-            format!("插件无输出 (exit={status_exit})")
+            format!("插件无输出 (exit={exit_desc})")
         } else {
             format!("插件执行失败:\n{stderr}")
         });
@@ -905,7 +1195,7 @@ pub async fn execute_plugin_node(
         let ok = parsed
             .get("ok")
             .and_then(|v| v.as_bool())
-            .unwrap_or(status_exit.success());
+            .unwrap_or(exit_ok);
         let raw_status = parsed
             .get("status")
             .and_then(|v| v.as_u64())
@@ -986,6 +1276,7 @@ pub async fn execute_plugin_node(
             final_url: url,
             timeline: Some(timeline),
             ai_metrics: None,
+            raw_bytes: None,
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,
@@ -1006,12 +1297,8 @@ pub async fn execute_plugin_node(
         fallback_headers.push(("x-plugin-stderr".into(), stderr));
     }
     Ok(HttpResponseData {
-        status: if status_exit.success() { 200 } else { 500 },
-        status_text: if status_exit.success() {
-            "OK".into()
-        } else {
-            "Error".into()
-        },
+        status: if exit_ok { 200 } else { 500 },
+        status_text: if exit_ok { "OK".into() } else { "Error".into() },
         duration_ms,
         size_bytes,
         headers: fallback_headers,
@@ -1021,12 +1308,179 @@ pub async fn execute_plugin_node(
         final_url: url,
         timeline: None,
         ai_metrics: None,
+        raw_bytes: None,
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
         leak_warnings: Vec::new(),
     }
     .with_caches())
+}
+
+/// Pure-Rust ZIP/JAR contract scanner listing fully-qualified Java class names inside JAR files (#041).
+pub fn scan_jar_service_classes(jar_paths: &[String], max_classes: usize) -> Vec<String> {
+    let mut classes = Vec::new();
+    for jp in jar_paths {
+        let p = Path::new(jp.trim());
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(p) else {
+            continue;
+        };
+        // Scan ZIP Central Directory entries (PK\x01\x02) for `.class` names without external zip crate
+        let mut i = 0usize;
+        while i + 46 <= bytes.len() {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                let name_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+                let extra_len = u16::from_le_bytes([bytes[i + 30], bytes[i + 31]]) as usize;
+                let comment_len = u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+                let name_start = i + 46;
+                let name_end = name_start + name_len;
+                if name_end <= bytes.len() {
+                    let entry_name = String::from_utf8_lossy(&bytes[name_start..name_end]);
+                    if entry_name.ends_with(".class")
+                        && !entry_name.contains('$')
+                        && !entry_name.starts_with("META-INF/")
+                    {
+                        let fqcn = entry_name.trim_end_matches(".class").replace('/', ".");
+                        if !classes.contains(&fqcn) {
+                            classes.push(fqcn);
+                            if classes.len() >= max_classes {
+                                return classes;
+                            }
+                        }
+                    }
+                }
+                i = name_end + extra_len + comment_len;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    classes.sort();
+    classes
+}
+
+/// Plugin Manifest v2 compatibility & validation helper (#456, #457, #461, #462, #463).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryItem {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub extension_points: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegistryIndex {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub plugins: Vec<PluginRegistryItem>,
+}
+
+/// Parse a decentralized Plugin Registry JSON index (#464).
+pub fn parse_plugin_registry_json(raw: &str) -> Result<PluginRegistryIndex, String> {
+    serde_json::from_str(raw).map_err(|e| format!("解析插件市场索引 JSON 失败: {e}"))
+}
+
+/// Validate a `PluginManifest` against v2 security & schema rules (#456, #460).
+pub fn validate_plugin_manifest(manifest: &PluginManifest) -> Vec<String> {
+    let mut errs = Vec::new();
+    if manifest.id.trim().is_empty()
+        || !manifest
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        errs.push("manifest.id 只能包含字母、数字、连字符或下划线".to_string());
+    }
+    if manifest.name.trim().is_empty() {
+        errs.push("manifest.name 不能为空".to_string());
+    }
+    if manifest.version.trim().is_empty() {
+        errs.push("manifest.version 不能为空".to_string());
+    }
+    if manifest.protocol_id.trim().is_empty() {
+        errs.push("manifest.protocolId 不能为空".to_string());
+    }
+    if manifest.executor.command.trim().is_empty() && manifest.executor.default_command.is_none() {
+        errs.push("manifest.executor.command 与 defaultCommand 不能同时为空".to_string());
+    }
+    errs
+}
+
+/// Streaming NDJSON event parsed from long-running plugin stdout (#458).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginStreamEvent {
+    Chunk(String),
+    Progress(u8, String),
+    Done(String),
+}
+
+pub fn parse_plugin_stream_line(line: &str) -> Option<PluginStreamEvent> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let ev = v.get("event").and_then(|x| x.as_str())?;
+    match ev {
+        "chunk" => Some(PluginStreamEvent::Chunk(
+            v.get("data")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )),
+        "progress" => Some(PluginStreamEvent::Progress(
+            v.get("percent")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .min(100) as u8,
+            v.get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )),
+        "done" => Some(PluginStreamEvent::Done(
+            v.get("body")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// Scaffold a starter `plugin.json` manifest for `wepost-cli plugin init` (#459, #460).
+pub fn scaffold_plugin_manifest_json(id: &str, lang: &str) -> String {
+    let (cmd, args) = match lang.to_ascii_lowercase().as_str() {
+        "python" | "py" => ("python3", vec!["{{pluginDir}}/main.py"]),
+        "node" | "ts" | "js" => ("node", vec!["{{pluginDir}}/index.mjs"]),
+        _ => ("{{pluginDir}}/plugin-bin", vec![]),
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "id": id,
+        "name": format!("WePost Plugin · {id}"),
+        "version": "0.1.0",
+        "description": "Custom protocol / auth / viewer plugin for WePost",
+        "protocolId": id,
+        "protocolLabel": id.to_uppercase(),
+        "permissions": ["exec", "network"],
+        "executor": {
+            "command": cmd,
+            "mode": "oneshot",
+            "args": args
+        },
+        "configFields": [],
+        "requestFields": []
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 #[cfg(test)]

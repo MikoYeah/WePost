@@ -145,6 +145,16 @@ pub async fn probe_http_mcp_server(
         .unwrap_or("2024-11-05")
         .to_string();
 
+    // Send `notifications/initialized` per MCP lifecycle specification (best-effort)
+    let _ = mcp_http_rpc(
+        endpoint_url,
+        bearer_token,
+        "notifications/initialized",
+        json!({}),
+        0,
+    )
+    .await;
+
     let tools = mcp_http_rpc(endpoint_url, bearer_token, "tools/list", json!({}), 2)
         .await
         .ok()
@@ -193,6 +203,150 @@ pub async fn probe_http_mcp_server(
         prompts,
         latency_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// Reads a resource (`resources/read`) from an external HTTP MCP Server.
+pub async fn read_http_mcp_resource(
+    endpoint_url: &str,
+    bearer_token: Option<&str>,
+    uri: &str,
+) -> Result<McpCallResult, String> {
+    let started = Instant::now();
+    let resp = mcp_http_rpc(
+        endpoint_url,
+        bearer_token,
+        "resources/read",
+        json!({ "uri": uri }),
+        11,
+    )
+    .await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let contents = resp
+        .pointer("/result/contents")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("blob")
+                                .and_then(|b| b.as_str())
+                                .map(|b| format!("[binary base64: {} bytes]", b.len()))
+                        })
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_else(|| serde_json::to_string_pretty(&resp).unwrap_or_default());
+    Ok(McpCallResult {
+        ok: resp.get("error").is_none(),
+        text: contents,
+        raw: resp,
+        duration_ms: latency_ms,
+    })
+}
+
+/// Renders a prompt (`prompts/get`) from an external HTTP MCP Server.
+pub async fn get_http_mcp_prompt(
+    endpoint_url: &str,
+    bearer_token: Option<&str>,
+    name: &str,
+    arguments: Value,
+) -> Result<McpCallResult, String> {
+    let started = Instant::now();
+    let resp = mcp_http_rpc(
+        endpoint_url,
+        bearer_token,
+        "prompts/get",
+        json!({ "name": name, "arguments": arguments }),
+        12,
+    )
+    .await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let content_text =
+        serde_json::to_string_pretty(resp.get("result").unwrap_or(&resp)).unwrap_or_default();
+    Ok(McpCallResult {
+        ok: resp.get("error").is_none(),
+        text: content_text,
+        raw: resp,
+        duration_ms: latency_ms,
+    })
+}
+
+/// Calls a tool (`tools/call`) on an external Stdio MCP Server via NDJSON JSON-RPC.
+pub async fn call_stdio_mcp_tool(
+    command: &str,
+    args: &[String],
+    tool_name: &str,
+    arguments: Value,
+) -> Result<McpCallResult, String> {
+    let started = Instant::now();
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 Stdio MCP 进程 `{command}` 失败: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("无法打开 MCP stdin")?;
+    let stdout = child.stdout.take().ok_or("无法打开 MCP stdout")?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "WePost MCP Client", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": arguments }
+        }),
+    ];
+    for r in &reqs {
+        stdin
+            .write_all(format!("{r}\n").as_bytes())
+            .await
+            .map_err(|e| format!("写入 MCP stdin 失败: {e}"))?;
+    }
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("刷新 MCP stdin 失败: {e}"))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err("Stdio MCP 工具调用超时 (20s)".to_string());
+        }
+        let line = match tokio::time::timeout(remain, reader.next_line()).await {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => return Err("Stdio MCP 进程提前关闭".to_string()),
+            Ok(Err(e)) => return Err(format!("读取 Stdio MCP 输出失败: {e}")),
+            Err(_) => return Err("Stdio MCP 工具调用超时 (20s)".to_string()),
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && val.get("id").and_then(|v| v.as_u64()) == Some(10)
+        {
+            return Ok(extract_call_result(
+                val,
+                started.elapsed().as_millis() as u64,
+            ));
+        }
+    }
 }
 
 /// Calls a tool on an external HTTP MCP Server.

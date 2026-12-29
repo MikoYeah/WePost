@@ -139,15 +139,125 @@ impl AssetSource for WePostAssets {
             "icons/refresh.svg" => Some(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#,
             ),
+            "icons/history.svg" => Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"#,
+            ),
+            "icons/lock.svg" => Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#,
+            ),
+            "icons/key.svg" => Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>"#,
+            ),
+            "icons/cookie.svg" => Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"/><path d="M8.5 8.5v.01"/><path d="M16 15.5v.01"/><path d="M12 12v.01"/></svg>"#,
+            ),
+            "icons/braces.svg" => Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/></svg>"#,
+            ),
+            "icons/pin.svg" => Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"#,
+            ),
             _ => None,
         };
         Ok(icon.map(|s| Cow::Borrowed(s.as_bytes())))
     }
 
     fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-        Ok(Vec::new())
+        Ok(IconName::ALL
+            .iter()
+            .map(|i| SharedString::from(i.path()))
+            .collect())
     }
 }
+
+/// Strongly-typed icon identifier enum (#105, #106).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum IconName {
+    ChevronRight,
+    ChevronDown,
+    Folder,
+    FolderOpen,
+    Layers,
+    Search,
+    Filter,
+    Plus,
+    Close,
+    Copy,
+    Save,
+    Settings,
+    Download,
+    Upload,
+    History,
+    Lock,
+    Key,
+    Cookie,
+    Braces,
+    Pin,
+    Refresh,
+}
+
+impl IconName {
+    pub const ALL: &'static [Self] = &[
+        Self::ChevronRight,
+        Self::ChevronDown,
+        Self::Folder,
+        Self::FolderOpen,
+        Self::Layers,
+        Self::Search,
+        Self::Filter,
+        Self::Plus,
+        Self::Close,
+        Self::Copy,
+        Self::Save,
+        Self::Settings,
+        Self::Download,
+        Self::Upload,
+        Self::History,
+        Self::Lock,
+        Self::Key,
+        Self::Cookie,
+        Self::Braces,
+        Self::Pin,
+        Self::Refresh,
+    ];
+
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::ChevronRight => "icons/chevron-right.svg",
+            Self::ChevronDown => "icons/chevron-down.svg",
+            Self::Folder => "icons/folder.svg",
+            Self::FolderOpen => "icons/folder-open.svg",
+            Self::Layers => "icons/layers.svg",
+            Self::Search => "icons/search.svg",
+            Self::Filter => "icons/filter.svg",
+            Self::Plus => "icons/plus.svg",
+            Self::Close => "icons/x.svg",
+            Self::Copy => "icons/copy.svg",
+            Self::Save => "icons/save.svg",
+            Self::Settings => "icons/settings.svg",
+            Self::Download => "icons/download.svg",
+            Self::Upload => "icons/upload.svg",
+            Self::History => "icons/history.svg",
+            Self::Lock => "icons/lock.svg",
+            Self::Key => "icons/key.svg",
+            Self::Cookie => "icons/cookie.svg",
+            Self::Braces => "icons/braces.svg",
+            Self::Pin => "icons/pin.svg",
+            Self::Refresh => "icons/refresh.svg",
+        }
+    }
+}
+
+/// Standard pixel-aligned icon size tokens (#124).
+#[allow(dead_code)]
+pub const ICON_XS: f32 = 12.0;
+#[allow(dead_code)]
+pub const ICON_SM: f32 = 14.0;
+#[allow(dead_code)]
+pub const ICON_MD: f32 = 16.0;
+#[allow(dead_code)]
+pub const ICON_LG: f32 = 20.0;
 
 pub fn icon_svg(path: &'static str, size_px: Pixels, color: Hsla) -> Svg {
     use gpui::Styled;

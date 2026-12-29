@@ -3847,6 +3847,7 @@ impl WePostApp {
                                                     http_only: false,
                                                     same_site: None,
                                                     expires_at: None,
+                                                    host_only: false,
                                                 });
                                             }
                                             this.new_cookie_name.clear();

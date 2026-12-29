@@ -26,6 +26,25 @@ impl WePostApp {
                             field: ActiveField,
                             cx: &mut Context<Self>| {
             let focused = self.active_field == field;
+            let is_secret_field = matches!(
+                field,
+                ActiveField::AuthPass
+                    | ActiveField::AuthToken
+                    | ActiveField::AuthApiKeyVal
+                    | ActiveField::AuthOAuth2ClientSecret
+                    | ActiveField::AuthAwsSecretKey
+                    | ActiveField::AuthAwsSessionToken
+            );
+            let display_val = if is_secret_field
+                && !focused
+                && !val.is_empty()
+                && !val.trim().starts_with("{{")
+            {
+                let count = val.chars().count().clamp(6, 18);
+                "•".repeat(count)
+            } else {
+                val.clone()
+            };
             div()
                 .flex()
                 .flex_col()
@@ -64,7 +83,7 @@ impl WePostApp {
                         .child(if val.is_empty() && !focused {
                             div().child(placeholder.to_string()).into_any_element()
                         } else {
-                            self.render_with_caret_el(&val, focused, cx)
+                            self.render_with_caret_el(&display_val, focused, cx)
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -192,27 +211,97 @@ impl WePostApp {
                         cx,
                     ))
                     .into_any_element(),
-                "apikey" => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(render_input(
-                        "auth-ak-name",
-                        "Key Name",
-                        auth.api_key_name.unwrap_or_else(|| "X-API-Key".to_string()),
-                        "X-API-Key",
-                        ActiveField::AuthApiKeyName,
-                        cx,
-                    ))
-                    .child(render_input(
-                        "auth-ak-val",
-                        "Value",
-                        auth.api_key_value.unwrap_or_default(),
-                        "{{apiKey}}",
-                        ActiveField::AuthApiKeyVal,
-                        cx,
-                    ))
-                    .into_any_element(),
+                "apikey" => {
+                    let cur_in = auth.api_key_in.as_deref().unwrap_or("header");
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Add to"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .p(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_subtle)
+                                        .children([("header", "Header"), ("query", "Query Params")].into_iter().map(
+                                            |(val, lbl)| {
+                                                let sel = cur_in.eq_ignore_ascii_case(val);
+                                                div()
+                                                    .id(SharedString::from(format!("auth-ak-in-{val}")))
+                                                    .px(px(9.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.5))
+                                                    .bg(if sel {
+                                                        theme.bg_surface
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if sel {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(lbl)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(r) =
+                                                                this.active_request_mut()
+                                                            {
+                                                                let a = r.auth.get_or_insert_with(
+                                                                    AuthConfig::default,
+                                                                );
+                                                                a.auth_type = "apikey".to_string();
+                                                                a.api_key_in =
+                                                                    Some(val.to_string());
+                                                                this.mark_active_dirty();
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(render_input(
+                            "auth-ak-name",
+                            "Key Name",
+                            auth.api_key_name.unwrap_or_else(|| "X-API-Key".to_string()),
+                            "X-API-Key",
+                            ActiveField::AuthApiKeyName,
+                            cx,
+                        ))
+                        .child(render_input(
+                            "auth-ak-val",
+                            "Value",
+                            auth.api_key_value.unwrap_or_default(),
+                            "{{apiKey}}",
+                            ActiveField::AuthApiKeyVal,
+                            cx,
+                        ))
+                        .into_any_element()
+                }
                 "oauth2" => {
                     let verifier = auth.oauth2_pkce_verifier.unwrap_or_default();
                     let challenge = auth.oauth2_pkce_challenge.unwrap_or_default();
@@ -463,10 +552,32 @@ impl WePostApp {
                             .child("发送时自动对最终 URL 与请求体计算 AWS4-HMAC-SHA256 签名并注入 Authorization / x-amz-date / x-amz-content-sha256。"),
                     )
                     .into_any_element(),
+                "inherit" => {
+                    let inherited = self.active_workspace().and_then(|ws| {
+                        wepost::http_engine::resolve_effective_auth(req, &ws.nodes)
+                    });
+                    let desc = match inherited {
+                        Some((eff, Some(parent_name))) => format!(
+                            "继承自上级目录「{parent_name}」的 {} 认证",
+                            eff.auth_type.to_uppercase()
+                        ),
+                        _ => "当前上级集合/目录尚未配置认证，发送时将按 No Auth 处理".to_string(),
+                    };
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(theme.bg_subtle)
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(desc)
+                        .into_any_element()
+                }
                 _ => div()
                     .text_size(px(12.0))
                     .text_color(theme.text_muted)
-                    .child("当前请求未配置独立认证（可在上方选择 Bearer / Basic / API Key / OAuth 2.0 / AWS SigV4）")
+                    .child("当前请求未配置独立认证（可在上方选择 Inherit / Bearer / Basic / API Key / OAuth 2.0 / AWS SigV4）")
                     .into_any_element(),
             })
     }

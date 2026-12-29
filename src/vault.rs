@@ -461,6 +461,38 @@ pub fn decrypt_secret(value: &str) -> String {
     }
 }
 
+/// Encrypts a secret with field-level AAD context binding; if the vault is degraded, leaves untouched.
+pub fn encrypt_secret_aad(plain: &str, aad: &str) -> String {
+    match encrypt_secret_with_aad(plain, aad) {
+        Ok(v) => v,
+        Err(e) => {
+            record_vault_warning(format!("加密跳过（保护原数据不丢失）: {e}"));
+            plain.to_string()
+        }
+    }
+}
+
+/// Decrypts a secret with field-level AAD, falling back to empty AAD for legacy ciphertexts.
+pub fn decrypt_secret_aad(value: &str, aad: &str) -> String {
+    if !is_encrypted_value(value) {
+        return value.to_string();
+    }
+    match decrypt_secret_with_aad_checked(value, aad) {
+        Ok(plain) => plain,
+        Err(VaultError::MacMismatch) if !aad.is_empty() => match decrypt_secret_checked(value) {
+            Ok(plain) => plain,
+            Err(e) => {
+                record_vault_warning(format!("凭据解密失败: {e}"));
+                value.to_string()
+            }
+        },
+        Err(e) => {
+            record_vault_warning(format!("凭据解密失败: {e}"));
+            value.to_string()
+        }
+    }
+}
+
 pub fn is_sensitive_env_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.contains("token")
@@ -500,84 +532,86 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
         || n.ends_with("-api-key")
 }
 
-fn encrypt_node_secrets(node: &mut TreeNode) {
+fn encrypt_node_secrets(scope: &str, node: &mut TreeNode) {
+    let nid = &node.id;
     if let Some(auth) = node.auth.as_mut() {
         if let Some(t) = auth.token.as_mut() {
-            *t = encrypt_secret(t);
+            *t = encrypt_secret_aad(t, &format!("{scope}:{nid}:auth:token"));
         }
         if let Some(p) = auth.password.as_mut() {
-            *p = encrypt_secret(p);
+            *p = encrypt_secret_aad(p, &format!("{scope}:{nid}:auth:password"));
         }
         if let Some(v) = auth.api_key_value.as_mut() {
-            *v = encrypt_secret(v);
+            *v = encrypt_secret_aad(v, &format!("{scope}:{nid}:auth:api_key_value"));
         }
         if let Some(s) = auth.oauth2_client_secret.as_mut() {
-            *s = encrypt_secret(s);
+            *s = encrypt_secret_aad(s, &format!("{scope}:{nid}:auth:oauth2_client_secret"));
         }
         if let Some(s) = auth.aws_secret_key.as_mut() {
-            *s = encrypt_secret(s);
+            *s = encrypt_secret_aad(s, &format!("{scope}:{nid}:auth:aws_secret_key"));
         }
         if let Some(s) = auth.aws_session_token.as_mut() {
-            *s = encrypt_secret(s);
+            *s = encrypt_secret_aad(s, &format!("{scope}:{nid}:auth:aws_session_token"));
         }
         if let Some(s) = auth.oauth2_pkce_verifier.as_mut() {
-            *s = encrypt_secret(s);
+            *s = encrypt_secret_aad(s, &format!("{scope}:{nid}:auth:oauth2_pkce_verifier"));
         }
     }
     for h in &mut node.headers {
         if is_sensitive_header_name(&h.key) && !h.value.trim().starts_with("{{") {
-            h.value = encrypt_secret(&h.value);
+            h.value = encrypt_secret_aad(&h.value, &format!("{scope}:{nid}:hdr:{}", h.key));
         }
     }
     for p in &mut node.params {
         if is_sensitive_env_key(&p.key) && !p.value.trim().starts_with("{{") {
-            p.value = encrypt_secret(&p.value);
+            p.value = encrypt_secret_aad(&p.value, &format!("{scope}:{nid}:param:{}", p.key));
         }
     }
     for p in &mut node.form_params {
         if is_sensitive_env_key(&p.key) && !p.value.trim().starts_with("{{") {
-            p.value = encrypt_secret(&p.value);
+            p.value = encrypt_secret_aad(&p.value, &format!("{scope}:{nid}:form:{}", p.key));
         }
     }
 }
 
-fn decrypt_node_secrets(node: &mut TreeNode) {
+fn decrypt_node_secrets(scope: &str, node: &mut TreeNode) {
+    let nid = &node.id;
     if let Some(auth) = node.auth.as_mut() {
         if let Some(t) = auth.token.as_mut() {
-            *t = decrypt_secret(t);
+            *t = decrypt_secret_aad(t, &format!("{scope}:{nid}:auth:token"));
         }
         if let Some(p) = auth.password.as_mut() {
-            *p = decrypt_secret(p);
+            *p = decrypt_secret_aad(p, &format!("{scope}:{nid}:auth:password"));
         }
         if let Some(v) = auth.api_key_value.as_mut() {
-            *v = decrypt_secret(v);
+            *v = decrypt_secret_aad(v, &format!("{scope}:{nid}:auth:api_key_value"));
         }
         if let Some(s) = auth.oauth2_client_secret.as_mut() {
-            *s = decrypt_secret(s);
+            *s = decrypt_secret_aad(s, &format!("{scope}:{nid}:auth:oauth2_client_secret"));
         }
         if let Some(s) = auth.aws_secret_key.as_mut() {
-            *s = decrypt_secret(s);
+            *s = decrypt_secret_aad(s, &format!("{scope}:{nid}:auth:aws_secret_key"));
         }
         if let Some(s) = auth.aws_session_token.as_mut() {
-            *s = decrypt_secret(s);
+            *s = decrypt_secret_aad(s, &format!("{scope}:{nid}:auth:aws_session_token"));
         }
         if let Some(s) = auth.oauth2_pkce_verifier.as_mut() {
-            *s = decrypt_secret(s);
+            *s = decrypt_secret_aad(s, &format!("{scope}:{nid}:auth:oauth2_pkce_verifier"));
         }
     }
     for h in &mut node.headers {
         if is_encrypted_value(&h.value) {
-            h.value = decrypt_secret(&h.value);
+            h.value = decrypt_secret_aad(&h.value, &format!("{scope}:{nid}:hdr:{}", h.key));
         }
     }
     for p in &mut node.params {
         if is_encrypted_value(&p.value) {
-            p.value = decrypt_secret(&p.value);
+            p.value = decrypt_secret_aad(&p.value, &format!("{scope}:{nid}:param:{}", p.key));
         }
     }
     for p in &mut node.form_params {
         if is_encrypted_value(&p.value) {
-            p.value = decrypt_secret(&p.value);
+            p.value = decrypt_secret_aad(&p.value, &format!("{scope}:{nid}:form:{}", p.key));
         }
     }
 }
@@ -585,56 +619,214 @@ fn decrypt_node_secrets(node: &mut TreeNode) {
 /// Returns a cloned `AppData` with sensitive credentials encrypted for safe disk storage.
 pub fn encrypt_app_data_for_disk(data: &AppData) -> AppData {
     let mut out = data.clone();
-    out.proxy_config.password = encrypt_secret(&out.proxy_config.password);
+    out.proxy_config.password =
+        encrypt_secret_aad(&out.proxy_config.password, "global:proxy:password");
     for prof in &mut out.proxy_profiles {
-        prof.config.password = encrypt_secret(&prof.config.password);
+        prof.config.password = encrypt_secret_aad(
+            &prof.config.password,
+            &format!("proxy_profile:{}:password", prof.id),
+        );
+    }
+    for preset in &mut out.saved_proxy_presets {
+        preset.password = encrypt_secret_aad(
+            &preset.password,
+            &format!("saved_proxy_preset:{}:password", preset.id),
+        );
+    }
+    for (req_id, ov) in &mut out.request_proxy_overrides {
+        ov.proxy_password = encrypt_secret_aad(
+            &ov.proxy_password,
+            &format!("req_proxy:{req_id}:proxy_password"),
+        );
+        ov.ssh_password = encrypt_secret_aad(
+            &ov.ssh_password,
+            &format!("req_proxy:{req_id}:ssh_password"),
+        );
     }
     for cookie in &mut out.cookies {
-        cookie.value = encrypt_secret(&cookie.value);
+        cookie.value = encrypt_secret_aad(
+            &cookie.value,
+            &format!("cookie:{}:{}:value", cookie.domain, cookie.name),
+        );
     }
     for ws in &mut out.workspaces {
+        let ws_scope = format!("ws:{}", ws.id);
         for env in &mut ws.envs {
             for (k, v) in env.vars.iter_mut() {
                 if is_sensitive_env_key(k) {
-                    *v = encrypt_secret(v);
+                    *v = encrypt_secret_aad(v, &format!("{ws_scope}:env:{}:{k}", env.id));
                 }
             }
         }
         for node in &mut ws.nodes {
-            encrypt_node_secrets(node);
+            encrypt_node_secrets(&ws_scope, node);
         }
     }
     for node in &mut out.trash {
-        encrypt_node_secrets(node);
+        encrypt_node_secrets("trash", node);
     }
     out
 }
 
 /// Decrypts any `enc:v1:...` / `enc:v2:...` secrets in-place after loading from disk.
 pub fn decrypt_app_data_in_place(data: &mut AppData) {
-    data.proxy_config.password = decrypt_secret(&data.proxy_config.password);
+    data.proxy_config.password =
+        decrypt_secret_aad(&data.proxy_config.password, "global:proxy:password");
     for prof in &mut data.proxy_profiles {
-        prof.config.password = decrypt_secret(&prof.config.password);
+        prof.config.password = decrypt_secret_aad(
+            &prof.config.password,
+            &format!("proxy_profile:{}:password", prof.id),
+        );
+    }
+    for preset in &mut data.saved_proxy_presets {
+        if is_encrypted_value(&preset.password) {
+            preset.password = decrypt_secret_aad(
+                &preset.password,
+                &format!("saved_proxy_preset:{}:password", preset.id),
+            );
+        }
+    }
+    for (req_id, ov) in &mut data.request_proxy_overrides {
+        if is_encrypted_value(&ov.proxy_password) {
+            ov.proxy_password = decrypt_secret_aad(
+                &ov.proxy_password,
+                &format!("req_proxy:{req_id}:proxy_password"),
+            );
+        }
+        if is_encrypted_value(&ov.ssh_password) {
+            ov.ssh_password = decrypt_secret_aad(
+                &ov.ssh_password,
+                &format!("req_proxy:{req_id}:ssh_password"),
+            );
+        }
     }
     for cookie in &mut data.cookies {
         if is_encrypted_value(&cookie.value) {
-            cookie.value = decrypt_secret(&cookie.value);
+            cookie.value = decrypt_secret_aad(
+                &cookie.value,
+                &format!("cookie:{}:{}:value", cookie.domain, cookie.name),
+            );
         }
     }
     for ws in &mut data.workspaces {
+        let ws_scope = format!("ws:{}", ws.id);
         for env in &mut ws.envs {
-            for v in env.vars.values_mut() {
+            for (k, v) in env.vars.iter_mut() {
                 if is_encrypted_value(v) {
-                    *v = decrypt_secret(v);
+                    *v = decrypt_secret_aad(v, &format!("{ws_scope}:env:{}:{k}", env.id));
                 }
             }
         }
         for node in &mut ws.nodes {
-            decrypt_node_secrets(node);
+            decrypt_node_secrets(&ws_scope, node);
         }
     }
     for node in &mut data.trash {
-        decrypt_node_secrets(node);
+        decrypt_node_secrets("trash", node);
+    }
+}
+
+/// Pure-Rust PBKDF2-HMAC-SHA256 master passphrase derivation (#316).
+pub fn derive_master_key_pbkdf2(
+    passphrase: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    let iters = iterations.max(1);
+    let mut u = [0u8; 32];
+    let mut t = [0u8; 32];
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(passphrase).expect("HMAC key");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    u.copy_from_slice(&mac.finalize().into_bytes());
+    t.copy_from_slice(&u);
+    for _ in 1..iters {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(passphrase).expect("HMAC key");
+        m.update(&u);
+        u.copy_from_slice(&m.finalize().into_bytes());
+        for i in 0..32 {
+            t[i] ^= u[i];
+        }
+    }
+    zeroize::Zeroizing::new(t)
+}
+
+/// Key-ID tagged encryption for master key rotation (#308): `enc:kid:<kid>:<v2_payload>`.
+pub fn encrypt_with_kid(
+    kid: &str,
+    key: &[u8; 32],
+    plaintext: &str,
+    aad: &[u8],
+) -> Result<String, VaultError> {
+    let inner = encrypt_with_raw_key(key, plaintext, aad)?;
+    Ok(format!("enc:kid:{kid}:{inner}"))
+}
+
+/// Decrypt a key-ID tagged ciphertext by looking up `kid` in a key ring (#308).
+pub fn decrypt_with_keyring(
+    keyring: &std::collections::HashMap<String, [u8; 32]>,
+    ciphertext: &str,
+    aad: &[u8],
+) -> Result<String, VaultError> {
+    if let Some(rest) = ciphertext.strip_prefix("enc:kid:")
+        && let Some((kid, inner)) = rest.split_once(':')
+    {
+        let key = keyring.get(kid).ok_or(VaultError::MacMismatch)?;
+        return decrypt_with_raw_key(key, inner, aad);
+    }
+    Err(VaultError::MalformedCiphertext)
+}
+
+/// Cross-platform strict owner-only file permission hardening (Unix `0o600` / Windows `icacls`) (#309).
+pub fn harden_file_permissions_platform(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 0600 权限失败: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if !user.is_empty() {
+            let _ = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/inheritance:r", "/grant:r", &format!("{user}:(R,W)")])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+/// Encrypt sensitive fields inside `AppData.history` entries before persisting (#310).
+pub fn encrypt_history_entries(entries: &mut [crate::model::HistoryEntry]) {
+    for h in entries {
+        for hdr in &mut h.request_headers {
+            if is_sensitive_header_name(&hdr.key) {
+                let aad = format!("history:{}:hdr:{}", h.id, hdr.key.to_ascii_lowercase());
+                hdr.value = encrypt_secret_aad(&hdr.value, &aad);
+            }
+        }
+        if let Some(ref mut rb) = h.request_body
+            && !rb.is_empty()
+        {
+            let aad = format!("history:{}:req_body", h.id);
+            *rb = encrypt_secret_aad(rb, &aad);
+        }
+    }
+}
+
+/// Decrypt sensitive fields inside `AppData.history` entries after loading (#310).
+pub fn decrypt_history_entries(entries: &mut [crate::model::HistoryEntry]) {
+    for h in entries {
+        for hdr in &mut h.request_headers {
+            let aad = format!("history:{}:hdr:{}", h.id, hdr.key.to_ascii_lowercase());
+            hdr.value = decrypt_secret_aad(&hdr.value, &aad);
+        }
+        if let Some(ref mut rb) = h.request_body {
+            let aad = format!("history:{}:req_body", h.id);
+            *rb = decrypt_secret_aad(rb, &aad);
+        }
     }
 }
 
@@ -745,6 +937,7 @@ mod tests {
             http_only: true,
             same_site: None,
             expires_at: None,
+            host_only: false,
         });
         data.workspaces[0].nodes[1].headers.push(KVItem {
             id: "h_auth".into(),

@@ -9,16 +9,21 @@
 use crate::grpc_proto::{
     MAX_GRPC_FRAME_BYTES, ProtoSchema, decode_grpc_frames, decode_varint, decode_wire_to_json,
     encode_grpc_frame, encode_json_to_wire, encode_string_field, grpc_status_name,
-    parse_file_descriptor_proto, parse_proto_to_schema, read_length_delimited, skip_wire_field,
+    parse_file_descriptor_proto_with_deps, parse_proto_to_schema, read_length_delimited,
+    skip_wire_field,
 };
 use crate::model::{AuthConfig, HttpResponseData, RequestTimeline};
+use crate::realtime::{EventDir, RealtimeEvent, now_hms};
 use bytes::{Buf, Bytes};
 use http::header::{HeaderName, HeaderValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub struct GrpcMethodDef {
@@ -219,27 +224,322 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifyCert {
     }
 }
 
+/// Extract DER byte blocks from a PEM string matching a label suffix (e.g. `"CERTIFICATE"`, `"PRIVATE KEY"`).
+fn extract_pem_der_blocks(pem: &str, label_contains: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let t = line.trim();
+        if t.starts_with("-----BEGIN ") && t.contains(label_contains) {
+            in_block = true;
+            b64.clear();
+        } else if t.starts_with("-----END ") && in_block {
+            in_block = false;
+            if let Ok(der) = crate::toolbox::base64_decode(&b64)
+                && !der.is_empty()
+            {
+                out.push(der);
+            }
+            b64.clear();
+        } else if in_block {
+            b64.push_str(t);
+        }
+    }
+    out
+}
+
+/// Build a shared `rustls::ClientConfig` honoring `verify_ssl`, optional `WEPOST_CA_CERT_PEM`
+/// (custom enterprise root CA bundle), and optional mTLS (`WEPOST_CLIENT_CERT_PEM` + `WEPOST_CLIENT_KEY_PEM`).
 #[allow(deprecated)]
-fn build_tls_client_config(verify_ssl: bool) -> rustls::ClientConfig {
+pub fn build_tls_client_config_with_alpn(
+    verify_ssl: bool,
+    alpn: Vec<Vec<u8>>,
+) -> rustls::ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut root_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(ca_path) = std::env::var("WEPOST_CA_CERT_PEM")
+        && !ca_path.trim().is_empty()
+        && let Ok(pem) = std::fs::read_to_string(ca_path.trim())
+    {
+        for der in extract_pem_der_blocks(&pem, "CERTIFICATE") {
+            let _ = root_store.add(rustls_pki_types::CertificateDer::from(der));
+        }
+    }
+
+    let client_auth: Option<(
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    )> = std::env::var("WEPOST_CLIENT_CERT_PEM")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .and_then(|cert_path| {
+            let cert_pem = std::fs::read_to_string(cert_path.trim()).ok()?;
+            let key_path = std::env::var("WEPOST_CLIENT_KEY_PEM")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(cert_path);
+            let key_pem = std::fs::read_to_string(key_path.trim()).ok()?;
+            let certs: Vec<_> = extract_pem_der_blocks(&cert_pem, "CERTIFICATE")
+                .into_iter()
+                .map(rustls_pki_types::CertificateDer::from)
+                .collect();
+            if certs.is_empty() {
+                return None;
+            }
+            let key = if let Some(der) = extract_pem_der_blocks(&key_pem, "RSA PRIVATE KEY")
+                .into_iter()
+                .next()
+            {
+                rustls_pki_types::PrivateKeyDer::Pkcs1(der.into())
+            } else if let Some(der) = extract_pem_der_blocks(&key_pem, "EC PRIVATE KEY")
+                .into_iter()
+                .next()
+            {
+                rustls_pki_types::PrivateKeyDer::Sec1(der.into())
+            } else if let Some(der) = extract_pem_der_blocks(&key_pem, "PRIVATE KEY")
+                .into_iter()
+                .next()
+            {
+                rustls_pki_types::PrivateKeyDer::Pkcs8(der.into())
+            } else {
+                return None;
+            };
+            Some((certs, key))
+        });
+
+    let base_builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring TLS protocol versions");
+
     let mut cfg = if verify_ssl {
-        let root_store =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring TLS protocol versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
+        let with_roots = base_builder.with_root_certificates(root_store);
+        if let Some((certs, key)) = client_auth {
+            with_roots
+                .with_client_auth_cert(certs, key)
+                .unwrap_or_else(|_| {
+                    let p2 = Arc::new(rustls::crypto::ring::default_provider());
+                    let r2 = rustls::RootCertStore::from_iter(
+                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                    );
+                    rustls::ClientConfig::builder_with_provider(p2)
+                        .with_safe_default_protocol_versions()
+                        .expect("ring TLS protocol versions")
+                        .with_root_certificates(r2)
+                        .with_no_client_auth()
+                })
+        } else {
+            with_roots.with_no_client_auth()
+        }
     } else {
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring TLS protocol versions")
+        let with_no_verify = base_builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifyCert))
-            .with_no_client_auth()
+            .with_custom_certificate_verifier(Arc::new(NoVerifyCert));
+        if let Some((certs, key)) = client_auth {
+            with_no_verify
+                .with_client_auth_cert(certs, key)
+                .unwrap_or_else(|_| {
+                    let p2 = Arc::new(rustls::crypto::ring::default_provider());
+                    rustls::ClientConfig::builder_with_provider(p2)
+                        .with_safe_default_protocol_versions()
+                        .expect("ring TLS protocol versions")
+                        .dangerous()
+                        .with_custom_certificate_verifier(Arc::new(NoVerifyCert))
+                        .with_no_client_auth()
+                })
+        } else {
+            with_no_verify.with_no_client_auth()
+        }
     };
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.alpn_protocols = alpn;
     cfg
+}
+
+fn build_tls_client_config(verify_ssl: bool) -> rustls::ClientConfig {
+    build_tls_client_config_with_alpn(verify_ssl, vec![b"h2".to_vec()])
+}
+
+/// Parse a proxy URL (`http://[user:pass@]host:port` or `socks5[h]://[user:pass@]host:port`).
+fn parse_proxy_endpoint(
+    raw: &str,
+) -> Result<(String, String, u16, Option<(String, String)>), String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .map(|(s, r)| (s.to_ascii_lowercase(), r))
+        .unwrap_or(("http".to_string(), trimmed));
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (auth, hostport) = if let Some((uinfo, hp)) = authority.rsplit_once('@') {
+        let (u, p) = uinfo.split_once(':').unwrap_or((uinfo, ""));
+        (Some((u.to_string(), p.to_string())), hp)
+    } else {
+        (None, authority)
+    };
+    let default_port = if scheme.starts_with("socks") {
+        1080
+    } else {
+        8080
+    };
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[')
+        && let Some((h, after)) = stripped.split_once(']')
+    {
+        let p = after
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h.to_string(), p)
+    } else if let Some((h, p_s)) = hostport.rsplit_once(':')
+        && let Ok(p) = p_s.parse::<u16>()
+    {
+        (h.to_string(), p)
+    } else {
+        (hostport.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err(format!("无效代理地址: {raw}"));
+    }
+    Ok((scheme, host, port, auth))
+}
+
+/// Establish a TCP connection to `(target_host, target_port)` directly or via an
+/// HTTP `CONNECT` / `SOCKS5h` proxy (including local SSH dynamic SOCKS5 tunnels).
+pub async fn connect_tcp_via_proxy(
+    target_host: &str,
+    target_port: u16,
+    proxy_url: Option<&str>,
+) -> Result<TcpStream, String> {
+    let Some(proxy_raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        let addr = format!("{target_host}:{target_port}");
+        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| format!("连接服务超时: {addr}"))?
+            .map_err(|e| format!("连接服务失败 ({addr}): {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    };
+
+    let (scheme, phost, pport, auth) = parse_proxy_endpoint(proxy_raw)?;
+    let paddr = format!("{phost}:{pport}");
+    let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&paddr))
+        .await
+        .map_err(|_| format!("连接代理超时: {paddr}"))?
+        .map_err(|e| format!("连接代理失败 ({paddr}): {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if scheme.starts_with("socks5") {
+        // RFC 1928 SOCKS5h handshake (remote DNS resolution via ATYP=0x03)
+        let methods: Vec<u8> = if auth.is_some() {
+            vec![0x05, 0x02, 0x00, 0x02]
+        } else {
+            vec![0x05, 0x01, 0x00]
+        };
+        tcp.write_all(&methods)
+            .await
+            .map_err(|e| format!("SOCKS5 握手发送失败: {e}"))?;
+        let mut greeting_resp = [0u8; 2];
+        tcp.read_exact(&mut greeting_resp)
+            .await
+            .map_err(|e| format!("SOCKS5 握手响应失败: {e}"))?;
+        if greeting_resp[0] != 0x05 {
+            return Err("SOCKS5 协议版本不匹配".to_string());
+        }
+        if greeting_resp[1] == 0x02 {
+            let (u, p) = auth.ok_or_else(|| "SOCKS5 代理需要用户名/密码认证".to_string())?;
+            let ub = u.as_bytes();
+            let pb = p.as_bytes();
+            if ub.len() > 255 || pb.len() > 255 {
+                return Err("SOCKS5 认证凭据过长".to_string());
+            }
+            let mut auth_req = Vec::with_capacity(3 + ub.len() + pb.len());
+            auth_req.push(0x01);
+            auth_req.push(ub.len() as u8);
+            auth_req.extend_from_slice(ub);
+            auth_req.push(pb.len() as u8);
+            auth_req.extend_from_slice(pb);
+            tcp.write_all(&auth_req)
+                .await
+                .map_err(|e| format!("SOCKS5 认证发送失败: {e}"))?;
+            let mut auth_resp = [0u8; 2];
+            tcp.read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| format!("SOCKS5 认证响应失败: {e}"))?;
+            if auth_resp[1] != 0x00 {
+                return Err("SOCKS5 代理用户名或密码认证失败".to_string());
+            }
+        } else if greeting_resp[1] != 0x00 {
+            return Err(format!(
+                "SOCKS5 不支持的认证方式: 0x{:02x}",
+                greeting_resp[1]
+            ));
+        }
+
+        let hb = target_host.as_bytes();
+        if hb.len() > 255 {
+            return Err("目标主机名过长".to_string());
+        }
+        let mut req = Vec::with_capacity(7 + hb.len());
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+        req.extend_from_slice(hb);
+        req.extend_from_slice(&target_port.to_be_bytes());
+        tcp.write_all(&req)
+            .await
+            .map_err(|e| format!("SOCKS5 CONNECT 发送失败: {e}"))?;
+        let mut head = [0u8; 4];
+        tcp.read_exact(&mut head)
+            .await
+            .map_err(|e| format!("SOCKS5 CONNECT 响应失败: {e}"))?;
+        if head[1] != 0x00 {
+            return Err(format!("SOCKS5 CONNECT 失败 (code=0x{:02x})", head[1]));
+        }
+        let skip_len = match head[3] {
+            0x01 => 4 + 2,
+            0x04 => 16 + 2,
+            0x03 => {
+                let mut l = [0u8; 1];
+                tcp.read_exact(&mut l)
+                    .await
+                    .map_err(|e| format!("SOCKS5 读取绑定域名长度失败: {e}"))?;
+                l[0] as usize + 2
+            }
+            other => return Err(format!("SOCKS5 未知 ATYP: 0x{other:02x}")),
+        };
+        let mut discard = vec![0u8; skip_len];
+        tcp.read_exact(&mut discard)
+            .await
+            .map_err(|e| format!("SOCKS5 读取绑定地址失败: {e}"))?;
+        Ok(tcp)
+    } else {
+        // HTTP CONNECT tunnel
+        let mut req = format!(
+            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
+        );
+        if let Some((u, p)) = auth {
+            let b64 = crate::toolbox::base64_encode(format!("{u}:{p}").as_bytes());
+            req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+        }
+        req.push_str("\r\n");
+        tcp.write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("HTTP CONNECT 发送失败: {e}"))?;
+        let mut resp_buf = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while resp_buf.len() < 8192 {
+            tcp.read_exact(&mut byte)
+                .await
+                .map_err(|e| format!("HTTP CONNECT 读取响应失败: {e}"))?;
+            resp_buf.push(byte[0]);
+            if resp_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&resp_buf);
+        let first_line = header_str.lines().next().unwrap_or("");
+        if !first_line.contains(" 200") {
+            return Err(format!("HTTP CONNECT 隧道建立失败: {first_line}"));
+        }
+        Ok(tcp)
+    }
 }
 
 async fn connect_h2(
@@ -247,16 +547,20 @@ async fn connect_h2(
     use_tls: bool,
     verify_ssl: bool,
 ) -> Result<(h2::client::SendRequest<Bytes>, String), String> {
+    connect_h2_with_proxy(target, use_tls, verify_ssl, None).await
+}
+
+async fn connect_h2_with_proxy(
+    target: &str,
+    use_tls: bool,
+    verify_ssl: bool,
+    proxy_url: Option<&str>,
+) -> Result<(h2::client::SendRequest<Bytes>, String), String> {
     let (host, port) = split_host_and_port(target, use_tls);
     if host.is_empty() {
         return Err("gRPC 主机名为空".to_string());
     }
-    let addr = format!("{host}:{port}");
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("连接 gRPC 服务超时: {addr}"))?
-        .map_err(|e| format!("连接 gRPC 服务失败 ({addr}): {e}"))?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = connect_tcp_via_proxy(&host, port, proxy_url).await?;
 
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
@@ -445,6 +749,13 @@ fn encode_reflection_list_services() -> Bytes {
     Bytes::from(encode_grpc_frame(&msg))
 }
 
+fn encode_reflection_file_by_filename(filename: &str) -> Bytes {
+    // ServerReflectionRequest.file_by_filename = field 3 (string)
+    let mut msg = Vec::new();
+    encode_string_field(3, filename, &mut msg);
+    Bytes::from(encode_grpc_frame(&msg))
+}
+
 fn encode_reflection_file_containing_symbol(symbol: &str) -> Bytes {
     // ServerReflectionRequest.file_containing_symbol = field 4 (string)
     let mut msg = Vec::new();
@@ -570,11 +881,53 @@ async fn fetch_schema_for_symbol(
             resp.grpc_message
         ));
     }
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
     for frame in &resp.frames {
         for fd_bytes in parse_reflection_file_descriptors(frame)? {
-            let _ = parse_file_descriptor_proto(&fd_bytes, schema);
+            if let Ok(deps) = parse_file_descriptor_proto_with_deps(&fd_bytes, schema) {
+                for dep in deps {
+                    if visited.insert(dep.clone()) {
+                        queue.push_back(dep);
+                    }
+                }
+            }
         }
     }
+    // Recursively fetch all imported `.proto` dependencies via `file_by_filename` (field 3)
+    let mut fetched = 0usize;
+    while let Some(dep_file) = queue.pop_front() {
+        if fetched >= 64 {
+            break;
+        }
+        fetched += 1;
+        if let Ok(dep_resp) = reflection_call_with_fallback(
+            client,
+            scheme,
+            authority,
+            encode_reflection_file_by_filename(&dep_file),
+        )
+        .await
+            && dep_resp.grpc_status == 0
+        {
+            for frame in &dep_resp.frames {
+                if let Ok(fds) = parse_reflection_file_descriptors(frame) {
+                    for fd_bytes in fds {
+                        if let Ok(sub_deps) =
+                            parse_file_descriptor_proto_with_deps(&fd_bytes, schema)
+                        {
+                            for sd in sub_deps {
+                                if visited.insert(sd.clone()) {
+                                    queue.push_back(sd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    schema.finalize();
     Ok(())
 }
 
@@ -700,11 +1053,39 @@ pub async fn execute_grpc_request_with_options(
     service_method: String,
     proto_path: Option<String>,
     plaintext: bool,
+    headers: Vec<(String, String)>,
+    body_json: String,
+    auth: Option<AuthConfig>,
+    vars: HashMap<String, String>,
+    verify_ssl: bool,
+) -> Result<HttpResponseData, String> {
+    execute_grpc_request_with_proxy(
+        raw_url,
+        service_method,
+        proto_path,
+        plaintext,
+        headers,
+        body_json,
+        auth,
+        vars,
+        verify_ssl,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_grpc_request_with_proxy(
+    raw_url: String,
+    service_method: String,
+    proto_path: Option<String>,
+    plaintext: bool,
     mut headers: Vec<(String, String)>,
     body_json: String,
     auth: Option<AuthConfig>,
     vars: HashMap<String, String>,
     verify_ssl: bool,
+    proxy_url: Option<String>,
 ) -> Result<HttpResponseData, String> {
     let start = Instant::now();
     let (target, use_tls) = normalize_grpc_target(&raw_url, plaintext);
@@ -719,7 +1100,8 @@ pub async fn execute_grpc_request_with_options(
     apply_grpc_auth_headers(auth.as_ref(), &vars, &mut headers);
 
     let scheme = if use_tls { "https" } else { "http" };
-    let (mut client, authority) = connect_h2(&target, use_tls, verify_ssl).await?;
+    let (mut client, authority) =
+        connect_h2_with_proxy(&target, use_tls, verify_ssl, proxy_url.as_deref()).await?;
 
     // 1. Load ProtoSchema from local `.proto` OR via live Server Reflection (best-effort)
     let mut schema = ProtoSchema::default();
@@ -869,18 +1251,492 @@ pub async fn execute_grpc_request_with_options(
             redirected: false,
             request_method: "GRPC".to_string(),
             request_url: final_url,
-            request_headers: headers,
+            request_headers: headers
+                .into_iter()
+                .map(|(k, v)| {
+                    if crate::vault::is_sensitive_header_name(&k) {
+                        (k, "••••••".to_string())
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect(),
             request_body_preview: Some(payload_trimmed.chars().take(4096).collect()),
             request_body_bytes: payload_trimmed.len(),
             response_headers_bytes: 128,
         }),
         ai_metrics: None,
+        raw_bytes: None,
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
         leak_warnings: Vec::new(),
     }
     .with_caches())
+}
+
+// ---------------------------------------------------------------------------
+// Interactive gRPC Streaming Session (Server / Client / Bidirectional Streaming)
+// ---------------------------------------------------------------------------
+
+enum GrpcStreamCmd {
+    SendJson(String),
+    HalfClose,
+    Cancel,
+}
+
+/// Interactive streaming gRPC session mirroring `RealtimeSession`, supporting:
+/// - Real-time frame-by-frame Server Streaming push to UI
+/// - Interactive Client/Bidi Streaming (`send_json_frame`)
+/// - Explicit Client Half-Close (`half_close`, sending HTTP/2 `END_STREAM`)
+pub struct GrpcStreamSession {
+    pub service_method: String,
+    pub connected: Arc<AtomicBool>,
+    pub half_closed: Arc<AtomicBool>,
+    pub events: Arc<Mutex<Vec<RealtimeEvent>>>,
+    pub version: Arc<AtomicU64>,
+    pub wake_rx: Option<async_channel::Receiver<()>>,
+    tx: Option<mpsc::UnboundedSender<GrpcStreamCmd>>,
+    pub abort_handle: tokio::task::AbortHandle,
+}
+
+impl Drop for GrpcStreamSession {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::Relaxed);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(GrpcStreamCmd::Cancel);
+        }
+        self.abort_handle.abort();
+    }
+}
+
+impl GrpcStreamSession {
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn is_half_closed(&self) -> bool {
+        self.half_closed.load(Ordering::Relaxed)
+    }
+
+    pub fn send_json_frame(&self, json: String) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("gRPC 流式会话未连接".to_string());
+        }
+        if self.is_half_closed() {
+            return Err("客户端已 Half-Close，无法继续发送帧".to_string());
+        }
+        let Some(tx) = &self.tx else {
+            return Err("当前会话不支持发送".to_string());
+        };
+        tx.send(GrpcStreamCmd::SendJson(json))
+            .map_err(|e| format!("发送 gRPC 帧失败: {e}"))
+    }
+
+    pub fn half_close(&self) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("gRPC 流式会话未连接".to_string());
+        }
+        self.half_closed.store(true, Ordering::Relaxed);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(GrpcStreamCmd::HalfClose);
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        self.connected.store(false, Ordering::Relaxed);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(GrpcStreamCmd::Cancel);
+        }
+        self.abort_handle.abort();
+    }
+
+    pub fn snapshot_events(&self) -> Vec<RealtimeEvent> {
+        self.events.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+fn push_grpc_event(
+    events: &Arc<Mutex<Vec<RealtimeEvent>>>,
+    version: &Arc<AtomicU64>,
+    wake_tx: &async_channel::Sender<()>,
+    direction: EventDir,
+    event_type: Option<String>,
+    payload: String,
+) {
+    let size_bytes = payload.len();
+    if let Ok(mut list) = events.lock() {
+        list.push(RealtimeEvent {
+            timestamp: now_hms(),
+            direction,
+            event_type,
+            payload,
+            size_bytes,
+        });
+        if list.len() > 2000 {
+            let excess = list.len() - 2000;
+            list.drain(0..excess);
+        }
+    }
+    version.fetch_add(1, Ordering::Relaxed);
+    let _ = wake_tx.try_send(());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn connect_grpc_stream(
+    rt: &tokio::runtime::Runtime,
+    raw_url: String,
+    service_method: String,
+    proto_path: Option<String>,
+    plaintext: bool,
+    mut headers: Vec<(String, String)>,
+    initial_json: Option<String>,
+    auto_half_close: bool,
+    auth: Option<AuthConfig>,
+    vars: HashMap<String, String>,
+    verify_ssl: bool,
+    proxy_url: Option<String>,
+) -> GrpcStreamSession {
+    let connected = Arc::new(AtomicBool::new(false));
+    let half_closed = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let events = Arc::new(Mutex::new(vec![RealtimeEvent {
+        timestamp: now_hms(),
+        direction: EventDir::System,
+        event_type: Some("connecting".to_string()),
+        payload: format!("正在建立 gRPC 流式会话: {raw_url} ({service_method}) ..."),
+        size_bytes: 0,
+    }]));
+    let (tx, mut rx) = mpsc::unbounded_channel::<GrpcStreamCmd>();
+    let (wake_tx, wake_rx) = async_channel::bounded::<()>(8);
+
+    let connected_bg = connected.clone();
+    let half_closed_bg = half_closed.clone();
+    let events_bg = events.clone();
+    let version_bg = version.clone();
+    let sm_clone = service_method.clone();
+
+    let handle = rt.spawn(async move {
+        let (target, use_tls) = normalize_grpc_target(&raw_url, plaintext);
+        let method_clean = sm_clone.trim().trim_start_matches('/').to_string();
+        let Some((svc_name, _)) = method_clean.split_once('/') else {
+            push_grpc_event(
+                &events_bg,
+                &version_bg,
+                &wake_tx,
+                EventDir::Error,
+                None,
+                "无效 gRPC 方法名（需为 pkg.Service/Method）".to_string(),
+            );
+            return;
+        };
+        apply_grpc_auth_headers(auth.as_ref(), &vars, &mut headers);
+        let scheme = if use_tls { "https" } else { "http" };
+        let (mut client, authority) =
+            match connect_h2_with_proxy(&target, use_tls, verify_ssl, proxy_url.as_deref()).await {
+                Ok(c) => c,
+                Err(e) => {
+                    push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::Error, None, e);
+                    return;
+                }
+            };
+
+        let mut schema = ProtoSchema::default();
+        if let Some(pp) = proto_path.as_deref()
+            && !pp.trim().is_empty()
+            && let Ok(content) = std::fs::read_to_string(pp.trim())
+        {
+            schema = parse_proto_to_schema(&content, Path::new(pp.trim()).parent());
+        } else {
+            let _ = fetch_schema_for_symbol(&mut client, scheme, &authority, svc_name, &mut schema)
+                .await;
+        }
+        let method_def = schema.find_method(&method_clean).cloned();
+
+        let mut ready = match client.ready().await {
+            Ok(r) => r,
+            Err(e) => {
+                push_grpc_event(
+                    &events_bg,
+                    &version_bg,
+                    &wake_tx,
+                    EventDir::Error,
+                    None,
+                    format!("HTTP/2 就绪失败: {e}"),
+                );
+                return;
+            }
+        };
+        let uri = format!("{scheme}://{authority}/{method_clean}");
+        let mut req_builder = http::Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("grpc-accept-encoding", "identity,gzip");
+        for (k, v) in &headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                req_builder = req_builder.header(hn, hv);
+            }
+        }
+        let req = match req_builder.body(()) {
+            Ok(r) => r,
+            Err(e) => {
+                push_grpc_event(
+                    &events_bg,
+                    &version_bg,
+                    &wake_tx,
+                    EventDir::Error,
+                    None,
+                    format!("构造 gRPC 请求失败: {e}"),
+                );
+                return;
+            }
+        };
+        let (resp_fut, mut send_stream) = match ready.send_request(req, false) {
+            Ok(pair) => pair,
+            Err(e) => {
+                push_grpc_event(
+                    &events_bg,
+                    &version_bg,
+                    &wake_tx,
+                    EventDir::Error,
+                    None,
+                    format!("开启 gRPC 流失败: {e}"),
+                );
+                return;
+            }
+        };
+
+        connected_bg.store(true, Ordering::Relaxed);
+        push_grpc_event(
+            &events_bg,
+            &version_bg,
+            &wake_tx,
+            EventDir::System,
+            Some("open".to_string()),
+            format!("gRPC 流已建立: /{method_clean}"),
+        );
+
+        let encode_and_send = |json_str: &str,
+                               send_stream: &mut h2::SendStream<Bytes>,
+                               end_stream: bool|
+         -> Result<(), String> {
+            let val: serde_json::Value = serde_json::from_str(json_str.trim())
+                .map_err(|e| format!("无效 JSON 帧: {e}"))?;
+            let wire = if let Some(md) = &method_def {
+                encode_json_to_wire(&val, &md.input_type, &schema)?
+            } else {
+                Vec::new()
+            };
+            let frame = Bytes::from(encode_grpc_frame(&wire));
+            send_stream
+                .send_data(frame, end_stream)
+                .map_err(|e| format!("写入 gRPC 帧失败: {e}"))
+        };
+
+        if let Some(init) = initial_json
+            && !init.trim().is_empty()
+        {
+            match encode_and_send(&init, &mut send_stream, auto_half_close) {
+                Ok(()) => {
+                    push_grpc_event(
+                        &events_bg,
+                        &version_bg,
+                        &wake_tx,
+                        EventDir::Sent,
+                        Some("frame".to_string()),
+                        init,
+                    );
+                    if auto_half_close {
+                        half_closed_bg.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::Error, None, e);
+                }
+            }
+        } else if auto_half_close {
+            let _ = send_stream.send_data(Bytes::new(), true);
+            half_closed_bg.store(true, Ordering::Relaxed);
+        }
+
+        // Wait for response headers while still accepting outbound commands
+        let mut resp_body = match resp_fut.await {
+            Ok(resp) => resp.into_body(),
+            Err(e) => {
+                push_grpc_event(
+                    &events_bg,
+                    &version_bg,
+                    &wake_tx,
+                    EventDir::Error,
+                    None,
+                    format!("等待 gRPC 响应头失败: {e}"),
+                );
+                connected_bg.store(false, Ordering::Relaxed);
+                return;
+            }
+        };
+
+        let mut recv_buf: Vec<u8> = Vec::new();
+        loop {
+            tokio::select! {
+                cmd = rx.recv() => {
+                    match cmd {
+                        Some(GrpcStreamCmd::SendJson(j)) => {
+                            match encode_and_send(&j, &mut send_stream, false) {
+                                Ok(()) => push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::Sent, Some("frame".to_string()), j),
+                                Err(e) => push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::Error, None, e),
+                            }
+                        }
+                        Some(GrpcStreamCmd::HalfClose) => {
+                            let _ = send_stream.send_data(Bytes::new(), true);
+                            half_closed_bg.store(true, Ordering::Relaxed);
+                            push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::System, Some("half-close".to_string()), "客户端已发送 END_STREAM (Half-Close)".to_string());
+                        }
+                        Some(GrpcStreamCmd::Cancel) | None => {
+                            send_stream.send_reset(h2::Reason::CANCEL);
+                            break;
+                        }
+                    }
+                }
+                chunk = resp_body.data() => {
+                    match chunk {
+                        Some(Ok(bytes)) => {
+                            let _ = resp_body.flow_control().release_capacity(bytes.len());
+                            recv_buf.extend_from_slice(&bytes);
+                            // Extract complete 5-byte-prefixed gRPC frames incrementally
+                            while recv_buf.len() >= 5 {
+                                let flen = u32::from_be_bytes([recv_buf[1], recv_buf[2], recv_buf[3], recv_buf[4]]) as usize;
+                                if flen > MAX_GRPC_FRAME_BYTES || recv_buf.len() < 5 + flen {
+                                    break;
+                                }
+                                let one_frame: Vec<u8> = recv_buf.drain(..5 + flen).collect();
+                                if let Ok(decoded_frames) = decode_grpc_frames(&one_frame, MAX_GRPC_FRAME_BYTES) {
+                                    for payload in decoded_frames {
+                                        let out_type = method_def.as_ref().map(|m| m.output_type.as_str());
+                                        let json_text = match decode_wire_to_json(&payload, out_type, &schema) {
+                                            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+                                            Err(e) => format!("{{\"decode_error\": \"{e}\"}}"),
+                                        };
+                                        push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::Received, Some("frame".to_string()), json_text);
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            push_grpc_event(&events_bg, &version_bg, &wake_tx, EventDir::Error, None, format!("gRPC 流读取错误: {e}"));
+                            break;
+                        }
+                        None => {
+                            if let Ok(Some(trailers)) = resp_body.trailers().await {
+                                let status_code = trailers.get("grpc-status").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                                let msg = trailers.get("grpc-message").and_then(|v| v.to_str().ok()).map(percent_decode_grpc_msg).unwrap_or_default();
+                                let dir = if status_code == 0 { EventDir::System } else { EventDir::Error };
+                                push_grpc_event(
+                                    &events_bg,
+                                    &version_bg,
+                                    &wake_tx,
+                                    dir,
+                                    Some(format!("status:{status_code}")),
+                                    format!("流结束 [{}]{}", grpc_status_name(status_code), if msg.is_empty() { String::new() } else { format!(": {msg}") }),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        connected_bg.store(false, Ordering::Relaxed);
+        let _ = wake_tx.try_send(());
+    });
+
+    GrpcStreamSession {
+        service_method,
+        connected,
+        half_closed,
+        events,
+        version,
+        wake_rx: Some(wake_rx),
+        tx: Some(tx),
+        abort_handle: handle.abort_handle(),
+    }
+}
+
+/// Global HTTP/2 client pool keyed by `(target, use_tls, verify_ssl, proxy)` for gRPC multiplexing (#031).
+type H2PoolKey = (String, bool, bool, String);
+static H2_CLIENT_POOL: std::sync::OnceLock<
+    tokio::sync::Mutex<HashMap<H2PoolKey, (h2::client::SendRequest<Bytes>, String)>>,
+> = std::sync::OnceLock::new();
+
+fn h2_client_pool()
+-> &'static tokio::sync::Mutex<HashMap<H2PoolKey, (h2::client::SendRequest<Bytes>, String)>> {
+    H2_CLIENT_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// Acquire a multiplexed HTTP/2 client from the pool or open a fresh connection (#031).
+pub async fn get_or_connect_h2_pooled(
+    target: &str,
+    use_tls: bool,
+    verify_ssl: bool,
+    proxy_url: Option<&str>,
+) -> Result<(h2::client::SendRequest<Bytes>, String), String> {
+    let key: H2PoolKey = (
+        target.to_string(),
+        use_tls,
+        verify_ssl,
+        proxy_url.unwrap_or("").to_string(),
+    );
+    {
+        let mut pool = h2_client_pool().lock().await;
+        if let Some((client, authority)) = pool.get(&key) {
+            if let Ok(ready_clone) = client.clone().ready().await {
+                return Ok((ready_clone, authority.clone()));
+            }
+            pool.remove(&key);
+        }
+    }
+    let (client, authority) = connect_h2_with_proxy(target, use_tls, verify_ssl, proxy_url).await?;
+    let mut pool = h2_client_pool().lock().await;
+    if pool.len() >= 32 {
+        pool.clear();
+    }
+    pool.insert(key, (client.clone(), authority.clone()));
+    Ok((client, authority))
+}
+
+/// Encode/decode `application/grpc-web-text` Base64-wrapped frames (#042).
+pub fn encode_grpc_web_text_frame(payload: &[u8]) -> String {
+    let raw = encode_grpc_frame(payload);
+    crate::toolbox::base64_encode(&raw)
+}
+
+pub fn decode_grpc_web_text_frame(b64: &str) -> Result<Vec<Vec<u8>>, String> {
+    let raw = crate::toolbox::base64_decode(b64.trim())?;
+    decode_grpc_frames(&raw, MAX_GRPC_FRAME_BYTES)
+}
+
+/// Resolve a Maven coordinate (`groupId:artifactId:version`) to its local `~/.m2/repository` JAR path (#049).
+pub fn resolve_maven_local_jar(coord: &str, m2_root: &Path) -> Option<std::path::PathBuf> {
+    let parts: Vec<&str> = coord.trim().split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let group_path = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    Some(
+        m2_root
+            .join(group_path)
+            .join(artifact)
+            .join(version)
+            .join(format!("{artifact}-{version}.jar")),
+    )
 }
 
 #[cfg(test)]

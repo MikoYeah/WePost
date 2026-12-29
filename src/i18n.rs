@@ -1082,6 +1082,223 @@ pub fn translate_toast(lang: &str, msg: &str) -> String {
     msg.to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Externalized Key-Based i18n Resource Engine (#476)
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+const RES_ZH_CN: &str = include_str!("../assets/i18n/zh-CN.json");
+const RES_ZH_TW: &str = include_str!("../assets/i18n/zh-TW.json");
+const RES_EN: &str = include_str!("../assets/i18n/en.json");
+const RES_JA: &str = include_str!("../assets/i18n/ja.json");
+const RES_RU: &str = include_str!("../assets/i18n/ru.json");
+const RES_KO: &str = include_str!("../assets/i18n/ko.json");
+
+struct I18nCatalogs {
+    zh_cn: HashMap<String, String>,
+    zh_tw: HashMap<String, String>,
+    en: HashMap<String, String>,
+    ja: HashMap<String, String>,
+    ru: HashMap<String, String>,
+    ko: HashMap<String, String>,
+}
+
+static CATALOGS: OnceLock<I18nCatalogs> = OnceLock::new();
+
+fn catalogs() -> &'static I18nCatalogs {
+    CATALOGS.get_or_init(|| I18nCatalogs {
+        zh_cn: serde_json::from_str(RES_ZH_CN).unwrap_or_default(),
+        zh_tw: serde_json::from_str(RES_ZH_TW).unwrap_or_default(),
+        en: serde_json::from_str(RES_EN).unwrap_or_default(),
+        ja: serde_json::from_str(RES_JA).unwrap_or_default(),
+        ru: serde_json::from_str(RES_RU).unwrap_or_default(),
+        ko: serde_json::from_str(RES_KO).unwrap_or_default(),
+    })
+}
+
+fn catalog_for(loc: Locale) -> &'static HashMap<String, String> {
+    let c = catalogs();
+    match loc {
+        Locale::ZhCn => &c.zh_cn,
+        Locale::ZhTw => &c.zh_tw,
+        Locale::En => &c.en,
+        Locale::Ja => &c.ja,
+        Locale::Ru => &c.ru,
+        Locale::Ko => &c.ko,
+    }
+}
+
+/// Look up a localized string by dot-key (e.g. `"error.timeout"`) from externalized `assets/i18n/*.json`.
+/// Falls back to `en`, then `zh-CN`, then the raw key.
+pub fn tr_key(lang: &str, key: &str) -> String {
+    let loc = parse_locale(lang);
+    catalog_for(loc)
+        .get(key)
+        .or_else(|| catalogs().en.get(key))
+        .or_else(|| catalogs().zh_cn.get(key))
+        .cloned()
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// Format a localized key with `{name}` parameter interpolation and `{name, plural, one {...} other {...}}` rules.
+pub fn tr_fmt(lang: &str, key: &str, args: &[(&str, &str)]) -> String {
+    let mut out = tr_key(lang, key);
+    for (k, v) in args {
+        // Handle ICU-style plural block `{k, plural, one {X} other {Y}}`
+        let plural_prefix = format!("{{{k}, plural,");
+        while let Some(start) = out.find(&plural_prefix) {
+            let rest = &out[start..];
+            // Find matching closing brace accounting for nested `{...}`
+            let mut depth = 0usize;
+            let mut end_rel = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_rel = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end_len) = end_rel else {
+                break;
+            };
+            let inner = &rest[plural_prefix.len()..end_len - 1];
+            let is_one = v.trim() == "1";
+            let extract_branch = |tag: &str| -> Option<String> {
+                let idx = inner.find(tag)?;
+                let after = inner[idx + tag.len()..].trim_start();
+                let open = after.strip_prefix('{')?;
+                let close = open.find('}')?;
+                Some(open[..close].to_string())
+            };
+            let chosen = if is_one {
+                extract_branch("one").or_else(|| extract_branch("other"))
+            } else {
+                extract_branch("other").or_else(|| extract_branch("one"))
+            }
+            .unwrap_or_default();
+            out.replace_range(start..start + end_len, &chosen);
+        }
+        out = out.replace(&format!("{{{k}}}"), v);
+    }
+    out
+}
+
+/// Returns `(locale_code, missing_keys)` for every non-base locale compared against `zh-CN.json`.
+pub fn audit_i18n_key_parity() -> Vec<(&'static str, Vec<String>)> {
+    let base = &catalogs().zh_cn;
+    let checks: [(&'static str, &HashMap<String, String>); 5] = [
+        ("zh-TW", &catalogs().zh_tw),
+        ("en", &catalogs().en),
+        ("ja", &catalogs().ja),
+        ("ru", &catalogs().ru),
+        ("ko", &catalogs().ko),
+    ];
+    checks
+        .into_iter()
+        .map(|(code, map)| {
+            let mut missing: Vec<String> = base
+                .keys()
+                .filter(|k| !map.contains_key(*k))
+                .cloned()
+                .collect();
+            missing.sort();
+            (code, missing)
+        })
+        .collect()
+}
+
+/// Auto-detect system OS locale from `LC_ALL` / `LC_MESSAGES` / `LANG` on first launch (#485).
+pub fn detect_system_locale() -> &'static str {
+    let raw = std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LANG").ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if raw.starts_with("zh_tw") || raw.starts_with("zh-tw") || raw.contains("hant") {
+        "zh-TW"
+    } else if raw.starts_with("zh") {
+        "zh-CN"
+    } else if raw.starts_with("ja") {
+        "ja"
+    } else if raw.starts_with("ko") {
+        "ko"
+    } else if raw.starts_with("ru") {
+        "ru"
+    } else if raw.starts_with("en") {
+        "en"
+    } else {
+        "zh-CN"
+    }
+}
+
+/// Locale-aware byte size formatter (#495).
+pub fn format_bytes_localized(lang: &str, bytes: usize) -> String {
+    let loc = parse_locale(lang);
+    if bytes < 1024 {
+        return match loc {
+            Locale::ZhCn => format!("{bytes} 字节"),
+            Locale::ZhTw => format!("{bytes} 位元組"),
+            Locale::Ja => format!("{bytes} バイト"),
+            Locale::Ru => format!("{bytes} Б"),
+            Locale::Ko => format!("{bytes} 바이트"),
+            Locale::En => format!("{bytes} B"),
+        };
+    }
+    if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Format an integer with thousands separators (#495).
+pub fn format_number_grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+/// Localize structured engine error codes (#491).
+pub fn localize_engine_error(lang: &str, code: &str, detail: &str) -> String {
+    match code {
+        "TIMEOUT" => tr_fmt(lang, "error.timeout", &[("secs", detail)]),
+        "NETWORK" => tr_fmt(lang, "error.network", &[("detail", detail)]),
+        _ => format!("{code}: {detail}"),
+    }
+}
+
+/// Clamp persisted window geometry inside visible multi-monitor bounds (#492).
+pub fn clamp_window_geometry(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    screen_w: f32,
+    screen_h: f32,
+) -> (f32, f32, f32, f32) {
+    let cw = w.clamp(760.0, screen_w.max(760.0));
+    let ch = h.clamp(520.0, screen_h.max(520.0));
+    let cx = x.clamp(0.0, (screen_w - cw).max(0.0));
+    let cy = y.clamp(0.0, (screen_h - ch).max(0.0));
+    (cx, cy, cw, ch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

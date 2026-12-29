@@ -14,7 +14,7 @@ use wepost::diff::{diff_responses, format_unified_diff};
 use wepost::exporters::{
     export_markdown_docs, export_openapi_3, export_postman_v21, export_wepost_json,
 };
-use wepost::flow_runner::{FlowStep, execute_flow};
+use wepost::flow_runner::{FlowStep, execute_flow, export_flow_junit_xml, parse_data_driven_rows};
 use wepost::mcp_client::probe_http_mcp_server;
 use wepost::model::{EnvConfig, ProxyConfig, WorkspaceRecord};
 use wepost::security::scan_workspace_secrets;
@@ -25,7 +25,9 @@ fn print_help() {
         "wepost-cli v{} (Native Rust)\n\n\
 Usage:\n\
   wepost-cli run [dir] [--env <name>] [--var K=V] [--reporter text|json|junit] [--output <file>] [--timeout <sec>] [--insecure]\n\
-  wepost-cli audit [dir]\n\
+  wepost-cli audit [dir] [--format text|sarif|html] [--output <file>]\n\
+  wepost-cli mock [dir] [--port <port>]\n\
+  wepost-cli bench [dir] [--concurrency <n>] [--requests <n>] [--max-p95-ms <ms>] [--min-success-rate <pct>] [--insecure]\n\
   wepost-cli export <dir> --format postman|openapi|markdown|json [--output <file>]\n\
   wepost-cli diff <left-file> <right-file>\n\
   wepost-cli mcp-probe <url> [--token <bearer>]",
@@ -52,6 +54,33 @@ fn load_workspace_from_target(target: Option<&str>) -> Result<WorkspaceRecord, S
                 active_env_id,
                 shared_field_notes: HashMap::new(),
             });
+        } else if p.is_file() {
+            let raw = std::fs::read_to_string(&p).map_err(|e| format!("读取文件失败: {e}"))?;
+            if let Ok(single) = serde_json::from_str::<wepost::model::TreeNode>(&raw) {
+                return Ok(WorkspaceRecord {
+                    id: "cli_single".into(),
+                    name: single.name.clone(),
+                    disk_path: Some(t.to_string()),
+                    nodes: vec![single],
+                    envs: vec![],
+                    active_env_id: String::new(),
+                    shared_field_notes: HashMap::new(),
+                });
+            }
+            let (nodes, _) = wepost::importers::import_postman_or_openapi(&raw)?;
+            return Ok(WorkspaceRecord {
+                id: "cli_import".into(),
+                name: p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported")
+                    .to_string(),
+                disk_path: Some(t.to_string()),
+                nodes,
+                envs: vec![],
+                active_env_id: String::new(),
+                shared_field_notes: HashMap::new(),
+            });
         }
     }
     let data = load_app_data();
@@ -61,42 +90,6 @@ fn load_workspace_from_target(target: Option<&str>) -> Result<WorkspaceRecord, S
         .or_else(|| data.workspaces.first())
         .cloned()
         .ok_or_else(|| "未找到可用工作区".to_string())
-}
-
-fn build_junit(results: &[wepost::flow_runner::FlowStepResult]) -> String {
-    let failures = results.iter().filter(|r| !r.passed && !r.skipped).count();
-    let total_sec: f64 = results.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0;
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    };
-    let mut xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"WePost Native CLI\" tests=\"{}\" failures=\"{}\" time=\"{:.3}\">\n",
-        results.len(),
-        failures,
-        total_sec
-    );
-    for r in results {
-        xml.push_str(&format!(
-            "  <testcase name=\"{} [{}]\" time=\"{:.3}\"",
-            esc(&r.req_name),
-            esc(&r.method),
-            r.duration_ms as f64 / 1000.0
-        ));
-        if r.passed {
-            xml.push_str(" />\n");
-        } else {
-            let msg = r.error.as_deref().unwrap_or("Request failed");
-            xml.push_str(&format!(
-                ">\n    <failure message=\"{}\" />\n  </testcase>\n",
-                esc(msg)
-            ));
-        }
-    }
-    xml.push_str("</testsuite>\n");
-    xml
 }
 
 #[tokio::main]
@@ -115,6 +108,11 @@ async fn main() {
             let mut output: Option<String> = None;
             let mut timeout_secs: u64 = 30;
             let mut verify_ssl = true;
+            let mut bail_on_fail = false;
+            let mut filter_substr: Option<String> = None;
+            let mut data_file: Option<String> = None;
+            let mut proxy_mode = "auto".to_string();
+            let mut proxy_config = ProxyConfig::default();
             let mut extra_vars: HashMap<String, String> = HashMap::new();
 
             // Support CI secret overrides via WEPOST_VAR_*
@@ -156,6 +154,25 @@ async fn main() {
                         }
                     }
                     "--insecure" => verify_ssl = false,
+                    "--bail" => bail_on_fail = true,
+                    "--filter" => {
+                        i += 1;
+                        filter_substr = args.get(i).cloned();
+                    }
+                    "--data" => {
+                        i += 1;
+                        data_file = args.get(i).cloned();
+                    }
+                    "--proxy" => {
+                        i += 1;
+                        if let Some(p_raw) = args.get(i)
+                            && let Some(cfg) =
+                                wepost::model::RequestProxyOverride::parse_custom_url(p_raw)
+                        {
+                            proxy_mode = "manual".to_string();
+                            proxy_config = cfg;
+                        }
+                    }
                     other if !other.starts_with('-') && target.is_none() => {
                         target = Some(other.to_string());
                     }
@@ -191,33 +208,88 @@ async fn main() {
                 .nodes
                 .iter()
                 .filter(|n| n.is_request() && n.is_draft != Some(true))
+                .filter(|n| {
+                    filter_substr.as_deref().is_none_or(|f| {
+                        n.name.to_lowercase().contains(&f.to_lowercase())
+                            || n.url_str().to_lowercase().contains(&f.to_lowercase())
+                    })
+                })
                 .map(|n| FlowStep {
                     id: n.id.clone(),
                     req_id: n.id.clone(),
                     enabled: true,
                     repeat: 1,
                     delay_ms: 0,
-                    stop_on_fail: false,
+                    stop_on_fail: bail_on_fail,
                     condition: String::new(),
                 })
                 .collect();
 
-            let (results, _) = execute_flow(
-                steps,
-                ws.nodes.clone(),
-                vec![],
-                Some(selected_env),
-                "auto".into(),
-                ProxyConfig::default(),
-                vec![],
-                timeout_secs,
-                verify_ssl,
-            )
-            .await;
+            let data_rows: Vec<HashMap<String, String>> = if let Some(df) = data_file.as_deref() {
+                match std::fs::read_to_string(df)
+                    .and_then(|s| parse_data_driven_rows(&s).map_err(std::io::Error::other))
+                {
+                    Ok(rows) if !rows.is_empty() => rows,
+                    Ok(_) => vec![HashMap::new()],
+                    Err(e) => {
+                        eprintln!("Error loading --data file `{df}`: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                vec![HashMap::new()]
+            };
+
+            let mut results = Vec::new();
+            for row in data_rows {
+                let mut iter_env = selected_env.clone();
+                for (k, v) in row {
+                    iter_env.vars.insert(k, v);
+                }
+                let (mut batch, _) = execute_flow(
+                    steps.clone(),
+                    ws.nodes.clone(),
+                    vec![],
+                    Some(iter_env),
+                    proxy_mode.clone(),
+                    proxy_config.clone(),
+                    vec![],
+                    timeout_secs,
+                    verify_ssl,
+                )
+                .await;
+                let batch_failed = batch.iter().any(|r| !r.passed && !r.skipped);
+                results.append(&mut batch);
+                if bail_on_fail && batch_failed {
+                    break;
+                }
+            }
 
             let failed = results.iter().filter(|r| !r.passed && !r.skipped).count();
             let rendered = match reporter.as_str() {
-                "junit" => build_junit(&results),
+                "junit" => export_flow_junit_xml("WePost Native CLI", &results),
+                "markdown" => {
+                    let mut md = format!(
+                        "### WePost CLI Report ({} passed / {} failed / {} total)\n\n| Status | Method | Request | HTTP | Duration |\n| :---: | :---: | :--- | :---: | :---: |\n",
+                        results.len() - failed,
+                        failed,
+                        results.len()
+                    );
+                    for r in &results {
+                        let icon = if r.skipped {
+                            "⏭️"
+                        } else if r.passed {
+                            "✅"
+                        } else {
+                            "❌"
+                        };
+                        md.push_str(&format!(
+                            "| {} | `{}` | {} | {} | {}ms |\n",
+                            icon, r.method, r.req_name, r.status, r.duration_ms
+                        ));
+                    }
+                    md
+                }
                 "json" => serde_json::to_string_pretty(&serde_json::json!({
                     "total": results.len(),
                     "failed": failed,
@@ -270,7 +342,28 @@ async fn main() {
             }
         }
         "audit" => {
-            let ws = match load_workspace_from_target(args.get(1).map(String::as_str)) {
+            let mut dir: Option<&str> = None;
+            let mut fmt = "text";
+            let mut output: Option<&str> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--format" => {
+                        i += 1;
+                        if let Some(f) = args.get(i) {
+                            fmt = f.as_str();
+                        }
+                    }
+                    "--output" => {
+                        i += 1;
+                        output = args.get(i).map(String::as_str);
+                    }
+                    other if !other.starts_with('-') && dir.is_none() => dir = Some(other),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let ws = match load_workspace_from_target(dir) {
                 Ok(w) => w,
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -278,7 +371,21 @@ async fn main() {
                 }
             };
             let findings = scan_workspace_secrets(&ws);
-            if findings.is_empty() {
+            let rendered = match fmt {
+                "sarif" => Some(wepost::security::export_audit_sarif_21(&findings)),
+                "html" => Some(wepost::security::export_audit_html(&findings)),
+                _ => None,
+            };
+            if let Some(text) = rendered {
+                if let Some(out_path) = output {
+                    let _ = std::fs::write(out_path, &text);
+                } else {
+                    println!("{text}");
+                }
+                if !findings.is_empty() {
+                    std::process::exit(2);
+                }
+            } else if findings.is_empty() {
                 println!(
                     "OK: No hardcoded secrets detected in workspace `{}`.",
                     ws.name
@@ -353,6 +460,194 @@ async fn main() {
                 println!("\n=== Unified Diff ===");
             }
             print!("{}", format_unified_diff(&rep));
+        }
+        "mock" => {
+            let mut dir: Option<&str> = None;
+            let mut port: u16 = 4523;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" => {
+                        i += 1;
+                        if let Some(p) = args.get(i).and_then(|s| s.parse::<u16>().ok()) {
+                            port = p;
+                        }
+                    }
+                    other if !other.starts_with('-') && dir.is_none() => dir = Some(other),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let ws = match load_workspace_from_target(dir) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let routes = std::sync::Arc::new(std::sync::RwLock::new(
+                wepost::mock_server::build_mock_routes(&ws.nodes),
+            ));
+            let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            println!(
+                "WePost Headless Mock Server listening on http://127.0.0.1:{port} ({} routes)",
+                routes.read().map(|r| r.len()).unwrap_or(0)
+            );
+            let _ = wepost::mock_server::run_mock_http_server(port, running, routes, logs).await;
+        }
+        "bench" => {
+            let mut dir: Option<&str> = None;
+            let mut concurrency: usize = 10;
+            let mut requests: usize = 50;
+            let mut max_p95_ms: Option<u64> = None;
+            let mut min_success_rate: Option<f64> = None;
+            let mut verify_ssl = true;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--concurrency" | "-c" => {
+                        i += 1;
+                        if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            concurrency = n;
+                        }
+                    }
+                    "--requests" | "-n" => {
+                        i += 1;
+                        if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            requests = n;
+                        }
+                    }
+                    "--max-p95-ms" => {
+                        i += 1;
+                        max_p95_ms = args.get(i).and_then(|s| s.parse::<u64>().ok());
+                    }
+                    "--min-success-rate" => {
+                        i += 1;
+                        min_success_rate = args.get(i).and_then(|s| s.parse::<f64>().ok());
+                    }
+                    "--insecure" => verify_ssl = false,
+                    other if !other.starts_with('-') && dir.is_none() => dir = Some(other),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let ws = match load_workspace_from_target(dir) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let Some(req) = ws.nodes.iter().find(|n| n.is_request()).cloned() else {
+                eprintln!("No request found to benchmark");
+                std::process::exit(1);
+            };
+            let env = ws.envs.first().cloned();
+            let report = wepost::http_engine::run_load_benchmark_with_options(
+                req,
+                env,
+                "auto".to_string(),
+                ProxyConfig::default(),
+                vec![],
+                concurrency,
+                requests,
+                verify_ssl,
+            )
+            .await;
+            let rate = if report.total > 0 {
+                (report.ok as f64) / (report.total as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "Bench: total={} ok={} fail={} success={:.1}% qps={:.1} p50={}ms p95={}ms p99={}ms",
+                report.total,
+                report.ok,
+                report.fail,
+                rate,
+                report.qps,
+                report.p50_ms,
+                report.p95_ms,
+                report.p99_ms
+            );
+            if let Some(limit) = max_p95_ms
+                && report.p95_ms > limit
+            {
+                eprintln!(
+                    "FAIL: p95 {}ms exceeded --max-p95-ms {}ms",
+                    report.p95_ms, limit
+                );
+                std::process::exit(2);
+            }
+            if let Some(min_r) = min_success_rate
+                && rate < min_r
+            {
+                eprintln!(
+                    "FAIL: success rate {:.1}% below --min-success-rate {:.1}%",
+                    rate, min_r
+                );
+                std::process::exit(2);
+            }
+        }
+        "plugin" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "init" => {
+                    let id = args.get(2).map(String::as_str).unwrap_or("my-plugin");
+                    let lang = args
+                        .windows(2)
+                        .find(|w| w[0] == "--lang")
+                        .map(|w| w[1].as_str())
+                        .unwrap_or("python");
+                    println!(
+                        "{}",
+                        wepost::plugins::scaffold_plugin_manifest_json(id, lang)
+                    );
+                }
+                "validate" => {
+                    let Some(path) = args.get(2) else {
+                        eprintln!("Usage: wepost-cli plugin validate <plugin.json>");
+                        std::process::exit(1);
+                    };
+                    let raw = std::fs::read_to_string(path).unwrap_or_default();
+                    match serde_json::from_str::<wepost::plugins::PluginManifest>(&raw) {
+                        Ok(m) => {
+                            let errs = wepost::plugins::validate_plugin_manifest(&m);
+                            if errs.is_empty() {
+                                println!("OK: plugin `{}` ({}) is valid.", m.id, m.version);
+                            } else {
+                                for e in errs {
+                                    eprintln!("INVALID: {e}");
+                                }
+                                std::process::exit(2);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Parse error: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: wepost-cli plugin <init|validate> ...");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "init-ci" => {
+            let provider = args.get(1).map(String::as_str).unwrap_or("github");
+            match provider {
+                "gitlab" => println!(
+                    "api_tests:\n  stage: test\n  script:\n    - wepost-cli run ./api --reporter junit --output report.xml\n    - wepost-cli audit ./api --format sarif --output audit.sarif\n"
+                ),
+                "jenkins" => println!(
+                    "pipeline {{\n  agent any\n  stages {{\n    stage('API Test') {{\n      steps {{\n        sh 'wepost-cli run ./api --reporter junit --output report.xml'\n      }}\n    }}\n  }}\n}}\n"
+                ),
+                _ => println!(
+                    "name: WePost API Regression\non: [push, pull_request]\njobs:\n  api-test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: wepost-cli run ./api --reporter junit --output report.xml\n      - run: wepost-cli audit ./api --format sarif --output audit.sarif\n"
+                ),
+            }
         }
         "mcp-probe" => {
             let Some(url) = args.get(1) else {

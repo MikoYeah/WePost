@@ -356,6 +356,15 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
         if t.len() > 2 && t.starts_with("-H") && t.contains(':') {
             tokens.push("-H".to_string());
             tokens.push(t[2..].to_string());
+        } else if t.len() > 2
+            && t.starts_with("-X")
+            && t[2..].chars().all(|c| c.is_ascii_alphabetic())
+        {
+            tokens.push("-X".to_string());
+            tokens.push(t[2..].to_string());
+        } else if t.len() > 2 && t.starts_with("-u") && t.contains(':') {
+            tokens.push("-u".to_string());
+            tokens.push(t[2..].to_string());
         } else {
             tokens.push(t);
         }
@@ -365,7 +374,7 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
     }
 
     let mut start = 0;
-    if tokens[0].eq_ignore_ascii_case("curl") {
+    if tokens[0].eq_ignore_ascii_case("curl") || tokens[0].eq_ignore_ascii_case("curl.exe") {
         start = 1;
     } else if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err("剪贴板内容不是有效的 cURL 命令或 URL".to_string());
@@ -494,6 +503,30 @@ pub fn parse_curl_to_node(raw: &str, parent_id: Option<String>) -> Result<TreeNo
                         value: ck.clone(),
                         enabled: true,
                         description: None,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-e" | "--referer" => {
+                if let Some(rf) = tokens.get(i + 1) {
+                    headers.push(KVItem {
+                        id: new_id(),
+                        key: "Referer".to_string(),
+                        value: rf.clone(),
+                        enabled: true,
+                        description: None,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "--oauth2-bearer" => {
+                if let Some(tok) = tokens.get(i + 1) {
+                    auth = Some(AuthConfig {
+                        auth_type: "bearer".to_string(),
+                        token: Some(tok.clone()),
+                        ..Default::default()
                     });
                     i += 2;
                     continue;

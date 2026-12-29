@@ -283,7 +283,7 @@ pub fn build_inline_styled_parts(
                     font_overrides.push((start..end, SharedString::from(FONT_MONO)));
                 }
             }
-            InlineSpan::Link { label, url: _ } => {
+            InlineSpan::Link { label, url } => {
                 text.push_str(&label);
                 let end = text.len();
                 if end > start {
@@ -296,6 +296,20 @@ pub fn build_inline_styled_parts(
                                 color: Some(theme.accent),
                                 wavy: false,
                             }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                if !url.is_empty() && !label.contains(&url) {
+                    let hint_start = text.len();
+                    text.push_str(" (");
+                    text.push_str(&url);
+                    text.push(')');
+                    let hint_end = text.len();
+                    highlights.push((
+                        hint_start..hint_end,
+                        HighlightStyle {
+                            color: Some(theme.text_muted),
                             ..Default::default()
                         },
                     ));

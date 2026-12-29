@@ -38,6 +38,7 @@ pub struct JsonDiffItem {
 pub struct ResponseDiffReport {
     pub is_json_semantic: bool,
     pub json_changes: Vec<JsonDiffItem>,
+    pub truncated: bool,
     pub text_lines: Vec<DiffLine>,
     pub added_count: usize,
     pub removed_count: usize,
@@ -46,14 +47,32 @@ pub struct ResponseDiffReport {
 
 /// Computes a semantic JSON diff when both sides are valid JSON, alongside a line diff.
 pub fn diff_responses(left: &str, right: &str) -> ResponseDiffReport {
+    diff_responses_with_ignore(left, right, &[])
+}
+
+/// Computes a semantic JSON diff while ignoring any paths/field names listed in `ignore_fields`.
+pub fn diff_responses_with_ignore(
+    left: &str,
+    right: &str,
+    ignore_fields: &[String],
+) -> ResponseDiffReport {
     let mut json_changes = Vec::new();
+    let mut truncated = false;
     let mut is_json_semantic = false;
     let (norm_left, norm_right) = if let (Ok(lv), Ok(rv)) = (
         serde_json::from_str::<Value>(left),
         serde_json::from_str::<Value>(right),
     ) {
         is_json_semantic = true;
-        diff_json_values("$", &lv, &rv, &mut json_changes, 0);
+        diff_json_values(
+            "$",
+            &lv,
+            &rv,
+            &mut json_changes,
+            &mut truncated,
+            ignore_fields,
+            0,
+        );
         (
             serde_json::to_string_pretty(&lv).unwrap_or_else(|_| left.to_string()),
             serde_json::to_string_pretty(&rv).unwrap_or_else(|_| right.to_string()),
@@ -79,6 +98,7 @@ pub fn diff_responses(left: &str, right: &str) -> ResponseDiffReport {
     ResponseDiffReport {
         is_json_semantic,
         json_changes,
+        truncated,
         text_lines,
         added_count,
         removed_count,
@@ -102,9 +122,15 @@ fn diff_json_values(
     left: &Value,
     right: &Value,
     out: &mut Vec<JsonDiffItem>,
+    truncated: &mut bool,
+    ignore_fields: &[String],
     depth: usize,
 ) {
-    if depth > 64 || out.len() >= 1000 || left == right {
+    if depth > 64 || left == right {
+        return;
+    }
+    if out.len() >= 1000 {
+        *truncated = true;
         return;
     }
     match (left, right) {
@@ -113,13 +139,27 @@ fn diff_json_values(
             keys.sort();
             keys.dedup();
             for k in keys {
+                if ignore_fields.iter().any(|ig| ig == k || ig == path) {
+                    continue;
+                }
                 let child_path = if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     format!("{path}.{k}")
                 } else {
                     format!("{path}[\"{k}\"]")
                 };
+                if ignore_fields.iter().any(|ig| ig == &child_path) {
+                    continue;
+                }
                 match (lm.get(k), rm.get(k)) {
-                    (Some(lv), Some(rv)) => diff_json_values(&child_path, lv, rv, out, depth + 1),
+                    (Some(lv), Some(rv)) => diff_json_values(
+                        &child_path,
+                        lv,
+                        rv,
+                        out,
+                        truncated,
+                        ignore_fields,
+                        depth + 1,
+                    ),
                     (Some(lv), None) => out.push(JsonDiffItem {
                         path: child_path,
                         kind: JsonChangeKind::Removed,
@@ -141,7 +181,15 @@ fn diff_json_values(
             for i in 0..max_len {
                 let child_path = format!("{path}[{i}]");
                 match (la.get(i), ra.get(i)) {
-                    (Some(lv), Some(rv)) => diff_json_values(&child_path, lv, rv, out, depth + 1),
+                    (Some(lv), Some(rv)) => diff_json_values(
+                        &child_path,
+                        lv,
+                        rv,
+                        out,
+                        truncated,
+                        ignore_fields,
+                        depth + 1,
+                    ),
                     (Some(lv), None) => out.push(JsonDiffItem {
                         path: child_path,
                         kind: JsonChangeKind::Removed,
@@ -310,6 +358,28 @@ pub fn format_unified_diff(report: &ResponseDiffReport) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Inline character-level diff spans `(prefix_eq, left_mid, right_mid, suffix_eq)` for side-by-side highlighting (#191, #281).
+pub fn compute_inline_char_diff(left: &str, right: &str) -> (String, String, String, String) {
+    let lc: Vec<char> = left.chars().collect();
+    let rc: Vec<char> = right.chars().collect();
+    let mut pre = 0usize;
+    while pre < lc.len() && pre < rc.len() && lc[pre] == rc[pre] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < lc.len() - pre
+        && suf < rc.len() - pre
+        && lc[lc.len() - 1 - suf] == rc[rc.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let prefix: String = lc[..pre].iter().collect();
+    let suffix: String = lc[lc.len() - suf..].iter().collect();
+    let l_mid: String = lc[pre..lc.len() - suf].iter().collect();
+    let r_mid: String = rc[pre..rc.len() - suf].iter().collect();
+    (prefix, l_mid, r_mid, suffix)
 }
 
 #[cfg(test)]

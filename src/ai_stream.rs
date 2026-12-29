@@ -140,25 +140,38 @@ impl AiStreamAccumulator {
 
     fn record_event(&mut self, elapsed_ms: u64, kind: &str, preview: String) {
         self.metrics.chunk_count += 1;
-        let is_critical_tail = matches!(kind, "usage" | "done" | "tool");
+        let is_critical_tail = matches!(kind, "usage" | "done" | "tool" | "error");
+        let trimmed: String = preview.chars().take(180).collect();
+        let item = AiSseEventItem {
+            seq: self.metrics.chunk_count,
+            elapsed_ms,
+            kind: kind.to_string(),
+            preview: trimmed,
+        };
         if self.metrics.events.len() < MAX_RECORDED_EVENTS {
-            let trimmed: String = preview.chars().take(180).collect();
-            self.metrics.events.push(AiSseEventItem {
-                seq: self.metrics.chunk_count,
-                elapsed_ms,
-                kind: kind.to_string(),
-                preview: trimmed,
-            });
+            self.metrics.events.push(item);
         } else if is_critical_tail {
-            // Preserve tail usage/done/tool frames even after hitting the 600-event cap
-            let trimmed: String = preview.chars().take(180).collect();
-            if let Some(last_slot) = self.metrics.events.last_mut() {
-                *last_slot = AiSseEventItem {
-                    seq: self.metrics.chunk_count,
-                    elapsed_ms,
-                    kind: kind.to_string(),
-                    preview: trimmed,
-                };
+            // Preserve distinct tail slots for tool/usage/error/done so `done` never overwrites `usage`
+            if let Some(existing) = self
+                .metrics
+                .events
+                .iter_mut()
+                .rev()
+                .take(8)
+                .find(|ev| ev.kind == kind)
+            {
+                *existing = item;
+            } else if let Some(slot) = self
+                .metrics
+                .events
+                .iter_mut()
+                .rev()
+                .take(8)
+                .find(|ev| !matches!(ev.kind.as_str(), "usage" | "done" | "tool" | "error"))
+            {
+                *slot = item;
+            } else if let Some(last_slot) = self.metrics.events.last_mut() {
+                *last_slot = item;
             }
         }
     }
@@ -619,13 +632,17 @@ impl AiStreamAccumulator {
     }
 
     fn extract_usage(&mut self, u: &Value) {
+        let cache_creation = u
+            .get("cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         if let Some(p) = u
             .get("prompt_tokens")
             .or_else(|| u.get("input_tokens"))
             .or_else(|| u.get("promptTokenCount"))
             .and_then(|v| v.as_u64())
         {
-            self.metrics.prompt_tokens = Some(p);
+            self.metrics.prompt_tokens = Some(p.saturating_add(cache_creation));
         }
         if let Some(c) = u
             .get("completion_tokens")
@@ -748,6 +765,106 @@ pub struct EvalMatrixRow {
 }
 
 /// Runs the same prompt concurrently against multiple LLM targets and collects side-by-side latency/token/cost metrics.
+/// Streaming variant of `run_eval_matrix` that emits each `EvalMatrixRow` incrementally as it finishes
+/// and respects a shared cancellation flag.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_eval_matrix_streaming(
+    targets: Vec<EvalMatrixTarget>,
+    env: Option<crate::model::EnvConfig>,
+    proxy_mode: String,
+    proxy_config: crate::model::ProxyConfig,
+    cookies: Vec<crate::model::CookieRecord>,
+    timeout_secs: u64,
+    verify_ssl: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<EvalMatrixRow>>,
+) -> Vec<EvalMatrixRow> {
+    let mut handles = Vec::with_capacity(targets.len());
+    for t in targets {
+        let env_c = env.clone();
+        let pm = proxy_mode.clone();
+        let pc = proxy_config.clone();
+        let ck = cookies.clone();
+        let cancel_c = std::sync::Arc::clone(&cancel);
+        let tx_c = progress_tx.clone();
+        handles.push(tokio::spawn(async move {
+            if cancel_c.load(std::sync::atomic::Ordering::Relaxed) {
+                let row = EvalMatrixRow {
+                    label: t.label,
+                    model: t.model_name,
+                    status: 0,
+                    duration_ms: 0,
+                    ttft_ms: None,
+                    tokens_per_sec: None,
+                    total_tokens: None,
+                    estimated_cost_usd: None,
+                    content: String::new(),
+                    error: Some("评测已取消".to_string()),
+                };
+                if let Some(tx) = tx_c {
+                    let _ = tx.send(row.clone());
+                }
+                return row;
+            }
+            let res = crate::http_engine::execute_request_with_options(
+                t.node,
+                env_c,
+                pm,
+                pc,
+                &ck,
+                timeout_secs,
+                verify_ssl,
+                None,
+            )
+            .await;
+            let row = match res {
+                Ok(resp) => {
+                    let ai = resp.ai_metrics.as_ref();
+                    let content = ai
+                        .map(|m| m.content_text.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| resp.formatted_body.clone());
+                    EvalMatrixRow {
+                        label: t.label,
+                        model: ai.and_then(|m| m.model.clone()).unwrap_or(t.model_name),
+                        status: resp.status,
+                        duration_ms: resp.duration_ms,
+                        ttft_ms: ai.and_then(|m| m.ttft_ms),
+                        tokens_per_sec: ai.and_then(|m| m.tokens_per_sec),
+                        total_tokens: ai.and_then(|m| m.total_tokens),
+                        estimated_cost_usd: ai.and_then(|m| m.estimated_cost_usd),
+                        content,
+                        error: None,
+                    }
+                }
+                Err(e) => EvalMatrixRow {
+                    label: t.label,
+                    model: t.model_name,
+                    status: 0,
+                    duration_ms: 0,
+                    ttft_ms: None,
+                    tokens_per_sec: None,
+                    total_tokens: None,
+                    estimated_cost_usd: None,
+                    content: String::new(),
+                    error: Some(e),
+                },
+            };
+            if let Some(tx) = tx_c {
+                let _ = tx.send(row.clone());
+            }
+            row
+        }));
+    }
+    let mut rows = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            rows.push(r);
+        }
+    }
+    rows
+}
+
 pub async fn run_eval_matrix(
     targets: Vec<EvalMatrixTarget>,
     env: Option<crate::model::EnvConfig>,
@@ -1002,6 +1119,126 @@ pub fn format_ms_compact(ms: u64) -> String {
     } else {
         format!("{:.2}s", (ms as f64) / 1000.0)
     }
+}
+
+/// Extended AI evaluation parameters (System Prompt + sampling hyperparameters) (#208, #209, #211).
+#[derive(Debug, Clone, Default)]
+pub struct EvalHyperParams {
+    pub system_prompt: String,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+/// Custom model pricing entry supporting USD / CNY multi-currency billing (#210).
+#[derive(Debug, Clone)]
+pub struct ModelPricing {
+    pub model_prefix: String,
+    pub input_per_1m_usd: f64,
+    pub output_per_1m_usd: f64,
+    pub cached_input_per_1m_usd: f64,
+}
+
+/// Extended model cost estimator supporting GPT-5/o3, Claude 4.5, Gemini 2.5, DeepSeek V3/R1, Qwen3,
+/// user overrides, and USD/CNY currency conversion (#210).
+pub fn estimate_llm_cost_with_overrides(
+    model: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    custom_prices: &[ModelPricing],
+    usd_to_cny: Option<f64>,
+) -> Option<f64> {
+    let m = model.to_ascii_lowercase();
+    let (in_rate, out_rate, cache_rate) = if let Some(ov) = custom_prices
+        .iter()
+        .find(|p| m.contains(&p.model_prefix.to_ascii_lowercase()))
+    {
+        (
+            ov.input_per_1m_usd,
+            ov.output_per_1m_usd,
+            ov.cached_input_per_1m_usd,
+        )
+    } else if m.contains("gpt-5") || m.contains("o3") {
+        (2.5, 10.0, 0.625)
+    } else if m.contains("claude-4") || m.contains("claude-sonnet-4") {
+        (3.0, 15.0, 0.30)
+    } else if m.contains("gemini-2.5-pro") {
+        (1.25, 10.0, 0.31)
+    } else if m.contains("gemini-2.5-flash") {
+        (0.15, 0.60, 0.0375)
+    } else if m.contains("deepseek-r1") || m.contains("deepseek-reasoner") {
+        (0.55, 2.19, 0.14)
+    } else if m.contains("deepseek") || m.contains("qwen3") {
+        (0.27, 1.10, 0.07)
+    } else {
+        return None;
+    };
+    let non_cached = prompt_tokens.saturating_sub(cached_tokens);
+    let usd = (non_cached as f64 / 1_000_000.0) * in_rate
+        + (cached_tokens as f64 / 1_000_000.0) * cache_rate
+        + (completion_tokens as f64 / 1_000_000.0) * out_rate;
+    Some(match usd_to_cny {
+        Some(rate) if rate > 0.0 => usd * rate,
+        _ => usd,
+    })
+}
+
+/// Parse OpenAI Responses API non-streaming / event payloads (`output_text`, `response.output_item.added`, etc.) (#205).
+pub fn extract_openai_responses_text(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.get("output_text").and_then(|v| v.as_str())
+        && !s.is_empty()
+    {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = val.get("output").and_then(|v| v.as_array()) {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(contents) = item.get("content").and_then(|v| v.as_array()) {
+                for c in contents {
+                    if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join(""));
+        }
+    }
+    None
+}
+
+/// Dataset Eval row + rule assertion evaluator (`contains`, `json_valid`, `max_latency_ms`) (#212, #213).
+#[derive(Debug, Clone)]
+pub struct EvalDatasetRow {
+    pub id: String,
+    pub prompt: String,
+    pub expected_contains: Option<String>,
+    pub require_json: bool,
+    pub max_latency_ms: Option<u64>,
+}
+
+pub fn evaluate_dataset_assertion(
+    row: &EvalDatasetRow,
+    output: &str,
+    latency_ms: u64,
+) -> (bool, String) {
+    if let Some(limit) = row.max_latency_ms
+        && latency_ms > limit
+    {
+        return (false, format!("延迟 {latency_ms}ms 超过阈值 {limit}ms"));
+    }
+    if row.require_json && serde_json::from_str::<serde_json::Value>(output.trim()).is_err() {
+        return (false, "输出不是合法 JSON".to_string());
+    }
+    if let Some(ref exp) = row.expected_contains
+        && !exp.is_empty()
+        && !output.contains(exp.as_str())
+    {
+        return (false, format!("输出未包含期望文本: {exp}"));
+    }
+    (true, "PASS".to_string())
 }
 
 #[cfg(test)]

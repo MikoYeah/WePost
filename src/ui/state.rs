@@ -12,7 +12,8 @@ pub const BODY_MODES: [(&str, &str); 6] = [
     ("urlencoded", "URLEncoded"),
 ];
 
-pub const AUTH_TYPES: [(&str, &str); 6] = [
+pub const AUTH_TYPES: [(&str, &str); 7] = [
+    ("inherit", "Inherit Parent"),
     ("none", "No Auth"),
     ("bearer", "Bearer Token"),
     ("basic", "Basic Auth"),
@@ -80,6 +81,59 @@ pub enum PopupMenu {
     SidebarAdd,
     PluginPicker,
     RespFilter,
+    RespMore,
+}
+
+/// Unified layered overlay / modal / context-menu stack (#127, #479)
+/// supporting Esc layer-by-layer dismissal and automatic keyboard focus restoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayKind {
+    Popup(PopupMenu),
+    ContextMenu(&'static str),
+    Modal(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub struct OverlayEntry {
+    pub kind: OverlayKind,
+    pub return_field: Option<ActiveField>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OverlayStack {
+    entries: Vec<OverlayEntry>,
+}
+
+impl OverlayStack {
+    pub fn push(&mut self, kind: OverlayKind, return_field: Option<ActiveField>) {
+        // Deduplicate same overlay kind at top or anywhere in stack
+        self.entries.retain(|e| e.kind != kind);
+        self.entries.push(OverlayEntry { kind, return_field });
+    }
+
+    pub fn pop(&mut self) -> Option<OverlayEntry> {
+        self.entries.pop()
+    }
+
+    pub fn top(&self) -> Option<&OverlayEntry> {
+        self.entries.last()
+    }
+
+    pub fn contains(&self, kind: &OverlayKind) -> bool {
+        self.entries.iter().any(|e| &e.kind == kind)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

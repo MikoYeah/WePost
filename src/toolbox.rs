@@ -309,7 +309,122 @@ pub fn strip_json_comments(input: &str) -> String {
         out.push(ch);
         i += 1;
     }
+    strip_json_trailing_commas(&out)
+}
+
+/// Strip trailing commas before `}` or `]` outside JSON string literals (JSON5 compatibility).
+pub fn strip_json_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
     out
+}
+
+/// Compute SHA-512 hex digest.
+pub fn sha512_hex(input: &str) -> String {
+    use sha2::{Digest, Sha512};
+    hex::encode(Sha512::digest(input.as_bytes()))
+}
+
+/// Compute HMAC-SHA512 hex digest.
+pub fn hmac_sha512_hex(key: &str, msg: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha512;
+    type HmacSha512 = Hmac<Sha512>;
+    let mut mac = <HmacSha512 as Mac>::new_from_slice(key.as_bytes()).expect("HMAC key");
+    mac.update(msg.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Decode a JWT and also return a human-readable `exp` expiry status line if present.
+pub fn decode_jwt_with_status(raw: &str) -> Result<(String, String, Option<String>), String> {
+    let (h, p) = decode_jwt(raw)?;
+    let status = crate::security::check_jwt_expiry(raw).map(|st| match st {
+        crate::security::JwtExpiryStatus::ValidMinutes(m) => {
+            if m >= 60 {
+                format!("有效 · 剩余约 {} 小时 {} 分钟", m / 60, m % 60)
+            } else {
+                format!("有效 · 剩余约 {m} 分钟")
+            }
+        }
+        crate::security::JwtExpiryStatus::ExpiredMinutes(m) => {
+            if m >= 60 {
+                format!("已过期 · 过期约 {} 小时 {} 分钟", m / 60, m % 60)
+            } else {
+                format!("已过期 · 过期约 {m} 分钟")
+            }
+        }
+    });
+    Ok((h, p, status))
+}
+
+/// Compute IEEE 802.3 CRC32 hex digest (8 lowercase hex chars).
+pub fn crc32_hex(input: &[u8]) -> String {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in input {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    format!("{:08x}", !crc)
+}
+
+/// Generate a time-ordered UUID v7 string (RFC 9562) using current Unix millisecond timestamp + CSPRNG.
+pub fn generate_uuid_v7() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    bytes[0] = ((ms >> 40) & 0xFF) as u8;
+    bytes[1] = ((ms >> 32) & 0xFF) as u8;
+    bytes[2] = ((ms >> 24) & 0xFF) as u8;
+    bytes[3] = ((ms >> 16) & 0xFF) as u8;
+    bytes[4] = ((ms >> 8) & 0xFF) as u8;
+    bytes[5] = (ms & 0xFF) as u8;
+    bytes[6] = (bytes[6] & 0x0F) | 0x70; // version 7
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // variant 10xx
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 
 /// Unescape nested JSON strings (e.g. `"{\"a\":1}"` or `{\"a\":\"hi\\n\\u4e2d\"}` -> pretty JSON).
@@ -337,6 +452,112 @@ pub fn unescape_json_string(raw: &str) -> Result<String, String> {
         }
     }
     Err("未检测到可反转义的 JSON 字符串".to_string())
+}
+
+/// Quick numeric array statistics for JSONPath results (`count`, `sum`, `avg`, `min`, `max`, `p50`, `p95`) (#297).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumericStats {
+    pub count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+    pub p50: f64,
+    pub p95: f64,
+}
+
+pub fn compute_numeric_stats(values: &[f64]) -> Option<NumericStats> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let count = sorted.len();
+    let sum: f64 = sorted.iter().sum();
+    let avg = sum / (count as f64);
+    let p50 = sorted[(count - 1) / 2];
+    let p95 = sorted[(((count as f64) * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(count - 1)];
+    Some(NumericStats {
+        count,
+        sum,
+        avg,
+        min: sorted[0],
+        max: sorted[count - 1],
+        p50,
+        p95,
+    })
+}
+
+/// Explain a 5-field or 6-field Cron expression in concise Chinese (#296).
+pub fn explain_cron_expression(expr: &str) -> Result<String, String> {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() != 5 && parts.len() != 6 {
+        return Err(
+            "Cron 表达式必须包含 5 段（分 时 日 月 周）或 6 段（秒 分 时 日 月 周）".to_string(),
+        );
+    }
+    let (sec, min, hour, dom, mon, dow) = if parts.len() == 6 {
+        (
+            Some(parts[0]),
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4],
+            parts[5],
+        )
+    } else {
+        (None, parts[0], parts[1], parts[2], parts[3], parts[4])
+    };
+    let mut desc = Vec::new();
+    if let Some(s) = sec {
+        desc.push(format!("秒={s}"));
+    }
+    desc.push(format!("分={min}"));
+    desc.push(format!("时={hour}"));
+    desc.push(format!("日={dom}"));
+    desc.push(format!("月={mon}"));
+    desc.push(format!("周={dow}"));
+    Ok(format!("定时规则：{}", desc.join(" · ")))
+}
+
+/// Unified fuzzy matcher returning `(score, matched_char_indices)` for Command Palette & Sidebar (#300).
+pub fn fuzzy_score_and_positions(haystack: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+    let n_chars: Vec<char> = needle.trim().to_lowercase().chars().collect();
+    if n_chars.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let h_chars: Vec<char> = haystack.to_lowercase().chars().collect();
+    let mut positions = Vec::with_capacity(n_chars.len());
+    let mut score = 0i32;
+    let mut hi = 0usize;
+    let mut prev_pos: Option<usize> = None;
+    for nc in n_chars {
+        let mut found = None;
+        while hi < h_chars.len() {
+            if h_chars[hi] == nc {
+                found = Some(hi);
+                hi += 1;
+                break;
+            }
+            hi += 1;
+        }
+        let pos = found?;
+        if pos == 0 {
+            score += 10;
+        } else if prev_pos == Some(pos - 1) {
+            score += 8;
+        } else {
+            score += 2;
+        }
+        positions.push(pos);
+        prev_pos = Some(pos);
+    }
+    Some((score, positions))
 }
 
 #[cfg(test)]

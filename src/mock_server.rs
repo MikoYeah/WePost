@@ -504,6 +504,75 @@ pub async fn run_mock_http_server(
     Ok(())
 }
 
+/// Extended Mock route behavior: custom status, headers, latency delay, and fault injection (#087).
+#[derive(Debug, Clone)]
+pub struct MockRouteBehavior {
+    pub status_code: u16,
+    pub response_headers: Vec<(String, String)>,
+    pub delay_ms: u64,
+    /// Fault injection percentage (0..=100).
+    pub fault_rate_pct: u8,
+    pub fault_status: u16,
+}
+
+impl Default for MockRouteBehavior {
+    fn default() -> Self {
+        Self {
+            status_code: 200,
+            response_headers: Vec::new(),
+            delay_ms: 0,
+            fault_rate_pct: 0,
+            fault_status: 500,
+        }
+    }
+}
+
+impl MockRouteBehavior {
+    pub fn effective_status(&self, roll_0_to_99: u8) -> u16 {
+        if self.fault_rate_pct > 0 && roll_0_to_99 < self.fault_rate_pct.min(100) {
+            self.fault_status
+        } else {
+            self.status_code
+        }
+    }
+}
+
+/// Conditional Mock matching rule (#088).
+#[derive(Debug, Clone)]
+pub struct MockCondition {
+    /// `"header"` | `"query"` | `"body"`
+    pub source: String,
+    pub key: String,
+    pub equals: String,
+}
+
+/// Render a dynamic Mock response template supporting `{{req.params.<k>}}`, `{{req.query.<k>}}`,
+/// `{{req.body.<path>}}`, and Faker variables (`{{$randomUUID}}`, `{{$timestamp}}`) (#088).
+pub fn render_mock_response_template(
+    template: &str,
+    path_params: &std::collections::HashMap<String, String>,
+    query_params: &std::collections::HashMap<String, String>,
+    body_json: Option<&serde_json::Value>,
+) -> String {
+    let mut vars = std::collections::HashMap::new();
+    for (k, v) in path_params {
+        vars.insert(format!("req.params.{k}"), v.clone());
+    }
+    for (k, v) in query_params {
+        vars.insert(format!("req.query.{k}"), v.clone());
+    }
+    if let Some(serde_json::Value::Object(map)) = body_json {
+        for (k, v) in map {
+            let s = v
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
+            vars.insert(format!("req.body.{k}"), s);
+        }
+    }
+    crate::http_engine::resolve_template(template, &vars)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

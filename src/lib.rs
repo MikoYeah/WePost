@@ -2,6 +2,8 @@
 //! AI streaming, MCP Server & MCP Client engines cleanly for reuse by the GPUI
 //! desktop app, the native `wepost-cli` binary, and end-to-end integration tests.
 
+pub use wepost_core;
+
 pub mod ai_stream;
 pub mod codegen;
 pub mod curl_import;

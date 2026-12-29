@@ -64,6 +64,74 @@ pub struct AuthConfig {
     pub aws_region: Option<String>,
     #[serde(default)]
     pub aws_service: Option<String>,
+    /// Custom prefix for Bearer auth (defaults to `"Bearer"`, e.g. `"Token"` or `"JWT"`).
+    #[serde(default)]
+    pub bearer_prefix: Option<String>,
+    /// HTTP Digest Auth challenge parameters (RFC 7616).
+    #[serde(default)]
+    pub digest_realm: Option<String>,
+    #[serde(default)]
+    pub digest_nonce: Option<String>,
+    #[serde(default)]
+    pub digest_qop: Option<String>,
+    #[serde(default)]
+    pub digest_algorithm: Option<String>,
+    /// Hawk Auth parameters.
+    #[serde(default)]
+    pub hawk_id: Option<String>,
+    #[serde(default)]
+    pub hawk_key: Option<String>,
+    #[serde(default)]
+    pub hawk_algorithm: Option<String>,
+}
+
+/// Per-request network override & redirect policy (#007, #014).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestNetworkOptions {
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub verify_ssl: Option<bool>,
+    /// `"auto"` | `"http1"` | `"http2"`
+    #[serde(default)]
+    pub http_version: Option<String>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    #[serde(default)]
+    pub max_redirects: Option<u32>,
+    #[serde(default)]
+    pub strip_auth_on_cross_origin_redirect: Option<bool>,
+    /// `"auto"` | `"ipv4"` | `"ipv6"`
+    #[serde(default)]
+    pub ip_preference: Option<String>,
+    /// Optional custom `(hostname, ip)` DNS overrides.
+    #[serde(default)]
+    pub custom_hosts: Vec<(String, String)>,
+}
+
+impl Default for RequestNetworkOptions {
+    fn default() -> Self {
+        Self {
+            timeout_secs: None,
+            verify_ssl: None,
+            http_version: Some("auto".to_string()),
+            follow_redirects: Some(true),
+            max_redirects: Some(10),
+            strip_auth_on_cross_origin_redirect: Some(true),
+            ip_preference: Some("auto".to_string()),
+            custom_hosts: Vec::new(),
+        }
+    }
+}
+
+/// Single HTTP redirect hop recorded in `RequestTimeline` (#007).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedirectHop {
+    pub status: u16,
+    pub location: String,
+    pub duration_ms: u64,
 }
 
 fn default_auth_type() -> String {
@@ -377,6 +445,9 @@ pub struct CookieRecord {
     /// Unix timestamp in seconds when this cookie expires (None = session cookie).
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// RFC 6265 host-only flag: true when Set-Cookie omitted the `Domain` attribute (never sent to subdomains).
+    #[serde(default)]
+    pub host_only: bool,
 }
 
 /// User-authored or AI-generated watermark style plugin (cnblogs-style custom SVG template).
@@ -749,6 +820,12 @@ pub struct AppData {
     /// Per-request proxy overrides keyed by request node ID.
     #[serde(default)]
     pub request_proxy_overrides: HashMap<String, RequestProxyOverride>,
+    /// Per-request network & redirect policy overrides (#007, #014).
+    #[serde(default)]
+    pub request_net_options: HashMap<String, RequestNetworkOptions>,
+    /// Per-request structured Path Params (`:id` / `{id}`) (#013).
+    #[serde(default)]
+    pub request_path_params: HashMap<String, Vec<KVItem>>,
     /// Reusable saved SSH jumpbox / proxy presets (CRUD in Request Proxy tab).
     #[serde(default)]
     pub saved_proxy_presets: Vec<SavedProxyPreset>,
@@ -997,6 +1074,8 @@ impl Default for AppData {
             skipped_update_version: None,
             kv_key_ratio: default_kv_key_ratio(),
             request_proxy_overrides: HashMap::new(),
+            request_net_options: HashMap::new(),
+            request_path_params: HashMap::new(),
             saved_proxy_presets: Vec::new(),
             extra_fields: serde_json::Map::new(),
         }
@@ -1083,6 +1162,7 @@ pub struct HttpResponseData {
     pub final_url: String,
     pub timeline: Option<RequestTimeline>,
     pub ai_metrics: Option<AiStreamMetrics>,
+    pub raw_bytes: Option<std::sync::Arc<Vec<u8>>>,
     pub cached_pretty_lines: std::sync::Arc<Vec<String>>,
     pub cached_raw_lines: std::sync::Arc<Vec<String>>,
     pub cached_json: Option<std::sync::Arc<serde_json::Value>>,
@@ -1090,8 +1170,189 @@ pub struct HttpResponseData {
 }
 
 impl HttpResponseData {
+    /// Returns true if the MIME type represents a binary payload that must not be lossily decoded as UTF-8.
+    pub fn is_binary_content_type(content_type: &str) -> bool {
+        let ct = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if ct.is_empty() {
+            return false;
+        }
+        if ct.starts_with("image/") && !ct.contains("svg") {
+            return true;
+        }
+        if ct.starts_with("audio/") || ct.starts_with("video/") || ct.starts_with("font/") {
+            return true;
+        }
+        matches!(
+            ct.as_str(),
+            "application/pdf"
+                | "application/zip"
+                | "application/x-zip-compressed"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-tar"
+                | "application/x-7z-compressed"
+                | "application/x-rar-compressed"
+                | "application/octet-stream"
+                | "application/wasm"
+                | "application/protobuf"
+                | "application/x-protobuf"
+                | "application/grpc"
+                | "application/msword"
+                | "application/vnd.ms-excel"
+                | "application/vnd.ms-powerpoint"
+        ) || ct.starts_with("application/vnd.openxmlformats-")
+    }
+
+    /// Heuristic check for binary raw bytes when Content-Type is missing or generic.
+    pub fn looks_like_binary_bytes(bytes: &[u8]) -> bool {
+        let sample = &bytes[..bytes.len().min(8192)];
+        if sample.is_empty() {
+            return false;
+        }
+        if sample.contains(&0) {
+            return true;
+        }
+        let non_text = sample
+            .iter()
+            .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20))
+            .count();
+        non_text * 10 > sample.len() * 3
+    }
+
+    pub fn is_binary(&self) -> bool {
+        self.raw_bytes.is_some()
+            && (Self::is_binary_content_type(&self.content_type)
+                || self
+                    .raw_bytes
+                    .as_deref()
+                    .is_some_and(|b| Self::looks_like_binary_bytes(b)))
+    }
+
+    /// Render a classic 16-byte-per-row hex + ASCII dump for binary preview.
+    pub fn format_hex_dump(bytes: &[u8], max_bytes: usize) -> String {
+        let shown = bytes.len().min(max_bytes);
+        let mut out = String::with_capacity(shown * 4 + 128);
+        for (row_idx, chunk) in bytes[..shown].chunks(16).enumerate() {
+            let offset = row_idx * 16;
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{offset:08x}: "));
+            for i in 0..16 {
+                if i < chunk.len() {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{:02x} ", chunk[i]));
+                } else {
+                    out.push_str("   ");
+                }
+                if i == 7 {
+                    out.push(' ');
+                }
+            }
+            out.push_str(" |");
+            for &b in chunk {
+                if (0x20..=0x7e).contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push('.');
+                }
+            }
+            out.push_str("|\n");
+        }
+        if bytes.len() > shown {
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "\n... ({} 字节已省略，共 {} 字节，点击「保存文件」可无损导出原始二进制数据)",
+                    bytes.len() - shown,
+                    bytes.len()
+                ),
+            );
+        }
+        out
+    }
+
+    pub fn suggested_extension(&self) -> &'static str {
+        let ct = self
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match ct.as_str() {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/svg+xml" => "svg",
+            "application/pdf" => "pdf",
+            "application/zip" | "application/x-zip-compressed" => "zip",
+            "application/gzip" | "application/x-gzip" => "gz",
+            "application/json" => "json",
+            "application/xml" | "text/xml" => "xml",
+            "text/html" => "html",
+            "text/csv" => "csv",
+            "text/plain" => "txt",
+            _ => "bin",
+        }
+    }
+
+    /// Save the response payload losslessly to disk (`raw_bytes` if present, else UTF-8 `body`).
+    pub fn save_raw_to_file(&self, path: &std::path::Path) -> Result<usize, String> {
+        let data: &[u8] = match &self.raw_bytes {
+            Some(bytes) => bytes.as_slice(),
+            None => self.body.as_bytes(),
+        };
+        std::fs::write(path, data).map_err(|e| format!("保存响应文件失败: {e}"))?;
+        Ok(data.len())
+    }
+
+    /// Compute compact `(start..end)` byte-offset line index over `s` (8 bytes per line, zero string copies).
+    pub fn compute_line_ranges(s: &str) -> Vec<std::ops::Range<u32>> {
+        let mut ranges = Vec::new();
+        let bytes = s.as_bytes();
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                let end = if i > start && bytes[i - 1] == b'\r' {
+                    i - 1
+                } else {
+                    i
+                };
+                ranges.push((start as u32)..(end as u32));
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            let end = if bytes.last() == Some(&b'\r') {
+                bytes.len() - 1
+            } else {
+                bytes.len()
+            };
+            ranges.push((start as u32)..(end as u32));
+        }
+        ranges
+    }
+
+    /// Lazily parse `self.body` as JSON on demand (avoids eager 3-5x RAM amplification for large responses).
+    pub fn parse_json_lazy(&self) -> Option<std::sync::Arc<serde_json::Value>> {
+        if let Some(ref existing) = self.cached_json {
+            return Some(std::sync::Arc::clone(existing));
+        }
+        if self.is_binary() {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(self.body.trim())
+            .ok()
+            .map(std::sync::Arc::new)
+    }
+
     pub fn with_caches(mut self) -> Self {
-        const MAX_EAGER_JSON_BYTES: usize = 4 * 1024 * 1024;
+        // Keep eager JSON parsing capped at 256 KB so large payloads don't amplify RAM by 3-5x;
+        // larger payloads use `parse_json_lazy()` on demand when entering Tree/JSONPath/Diff.
+        const MAX_EAGER_JSON_BYTES: usize = 256 * 1024;
         let raw_lines =
             std::sync::Arc::new(self.body.lines().map(str::to_string).collect::<Vec<_>>());
         if self.formatted_body == self.body {
@@ -1101,14 +1362,18 @@ impl HttpResponseData {
                 std::sync::Arc::new(self.formatted_body.lines().map(str::to_string).collect());
         }
         self.cached_raw_lines = raw_lines;
-        self.cached_json = if self.body.len() <= MAX_EAGER_JSON_BYTES {
+        self.cached_json = if !self.is_binary() && self.body.len() <= MAX_EAGER_JSON_BYTES {
             serde_json::from_str::<serde_json::Value>(self.body.trim())
                 .ok()
                 .map(std::sync::Arc::new)
         } else {
             None
         };
-        self.leak_warnings = crate::security::audit_response_leaks(&self.body);
+        self.leak_warnings = if self.is_binary() {
+            Vec::new()
+        } else {
+            crate::security::audit_response_leaks(&self.body)
+        };
         self
     }
 }

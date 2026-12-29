@@ -1,11 +1,15 @@
 pub mod auth_panel;
+pub mod components;
+pub mod context_menus;
 pub mod diff_view;
 pub mod mcp_eval_tabs;
 pub mod modals;
 pub mod overlays;
 pub mod power_modal;
+pub mod realtime_pane;
 pub mod req_proxy_panel;
 pub mod settings_modal;
 pub mod sidebar;
 pub mod state;
+pub mod stores;
 pub mod ux_helpers;

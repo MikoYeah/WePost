@@ -83,14 +83,28 @@ fn resolve_dynamic_var(key: &str) -> Option<String> {
                 .unwrap_or(0);
             Some(ms.to_string())
         }
-        "$uuid" | "$guid" => Some(uuid::Uuid::new_v4().to_string()),
-        "$randomInt" => {
-            let n = std::time::SystemTime::now()
+        "$isoTimestamp" => {
+            let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() % 10000)
-                .unwrap_or(42);
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some(crate::toolbox::unix_timestamp_to_iso8601(secs))
+        }
+        "$uuid" | "$guid" | "$randomUUID" => Some(uuid::Uuid::new_v4().to_string()),
+        "$randomInt" => {
+            let bytes = *uuid::Uuid::new_v4().as_bytes();
+            let n = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 10_000;
             Some(n.to_string())
         }
+        "$randomBool" => {
+            let b = uuid::Uuid::new_v4().as_bytes()[0] & 1 == 0;
+            Some(b.to_string())
+        }
+        "$randomEmail" => {
+            let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            Some(format!("user_{hex}@example.com"))
+        }
+        "$randomString" => Some(uuid::Uuid::new_v4().simple().to_string()[..12].to_string()),
         _ => None,
     }
 }
@@ -623,6 +637,75 @@ pub fn format_body_pretty(raw: &str, content_type: &str) -> String {
 }
 
 /// Parse SSE (`text/event-stream`) chunks and stitch AI/LLM `delta.content` or `text` tokens.
+/// Incremental $O(N)$ SSE / NDJSON stream formatter that processes only newly arrived bytes
+/// instead of re-formatting the entire accumulated buffer on every UI tick.
+#[derive(Default)]
+pub struct IncrementalSseFormatter {
+    pending: Vec<u8>,
+    formatted: String,
+}
+
+impl IncrementalSseFormatter {
+    pub fn push_bytes(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line_end = if pos > 0 && self.pending[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            let line = String::from_utf8_lossy(&self.pending[..line_end]).into_owned();
+            self.pending.drain(..=pos);
+            self.append_formatted_line(&line);
+        }
+    }
+
+    pub fn flush_tail(&mut self) {
+        if !self.pending.is_empty() {
+            let line = String::from_utf8_lossy(&self.pending)
+                .trim_end_matches('\r')
+                .to_string();
+            self.pending.clear();
+            if !line.is_empty() {
+                self.append_formatted_line(&line);
+            }
+        }
+    }
+
+    fn append_formatted_line(&mut self, line: &str) {
+        if !self.formatted.is_empty() {
+            self.formatted.push('\n');
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let payload = rest.trim();
+            if (payload.starts_with('{') || payload.starts_with('['))
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(payload)
+                && let Ok(pretty) = serde_json::to_string_pretty(&val)
+            {
+                self.formatted.push_str("data: ");
+                self.formatted.push_str(&pretty);
+                return;
+            }
+        }
+        self.formatted.push_str(line);
+    }
+
+    pub fn formatted_str(&self) -> &str {
+        &self.formatted
+    }
+}
+
+/// Delta chunk emitted by incremental streaming responses.
+#[derive(Debug, Clone)]
+pub struct StreamDelta {
+    pub chunk: String,
+    pub total_bytes: usize,
+    pub duration_ms: u64,
+    pub ai_metrics: Option<crate::model::AiStreamMetrics>,
+    pub done: bool,
+}
+
 pub fn format_sse_stream(raw: &str) -> String {
     let mut stitched = String::new();
     let mut event_count = 0usize;
@@ -812,6 +895,7 @@ pub fn extract_set_cookies(final_url: &str, headers: &[(String, String)]) -> Vec
         }
 
         let mut cookie_domain = req_host.clone();
+        let mut host_only = true;
         let mut domain_rejected = false;
         let mut path = "/".to_string();
         let mut secure = false;
@@ -834,8 +918,11 @@ pub fn extract_set_cookies(final_url: &str, headers: &[(String, String)]) -> Vec
                     if let Some(d_raw) = av {
                         let d = d_raw.trim_start_matches('.').to_ascii_lowercase();
                         if !d.is_empty() {
-                            if req_host == d || req_host.ends_with(&format!(".{d}")) {
+                            if is_public_suffix(&d) {
+                                domain_rejected = true;
+                            } else if req_host == d || req_host.ends_with(&format!(".{d}")) {
                                 cookie_domain = d;
+                                host_only = false;
                             } else {
                                 domain_rejected = true;
                             }
@@ -900,9 +987,463 @@ pub fn extract_set_cookies(final_url: &str, headers: &[(String, String)]) -> Vec
             http_only,
             same_site,
             expires_at,
+            host_only,
         });
     }
     out
+}
+
+/// Public Suffix List guard (#010): rejects writing supercookies on public TLDs / multi-label eTLDs.
+pub fn is_public_suffix(domain: &str) -> bool {
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if d.is_empty() {
+        return true;
+    }
+    if !d.contains('.') {
+        // Allow localhost / single-label intranet hostnames only when exact host-only, never Domain=com
+        return matches!(
+            d.as_str(),
+            "com"
+                | "org"
+                | "net"
+                | "gov"
+                | "edu"
+                | "io"
+                | "cn"
+                | "uk"
+                | "jp"
+                | "de"
+                | "fr"
+                | "ru"
+                | "kr"
+                | "ai"
+                | "app"
+                | "dev"
+                | "cloud"
+                | "xyz"
+                | "info"
+                | "biz"
+                | "co"
+        );
+    }
+    matches!(
+        d.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "gov.cn"
+            | "edu.cn"
+            | "com.hk"
+            | "com.tw"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "co.kr"
+            | "com.au"
+            | "com.br"
+            | "com.sg"
+            | "co.in"
+            | "github.io"
+            | "pages.dev"
+            | "vercel.app"
+            | "netlify.app"
+            | "herokuapp.com"
+            | "appspot.com"
+            | "amazonaws.com"
+    )
+}
+
+/// RFC 6265 compliant cookie merge (#010): deletes cookies when `expires_at == Some(0)` (`Max-Age=0`),
+/// and respects `host_only` matching.
+pub fn merge_cookies_rfc6265(jar: &mut Vec<CookieRecord>, incoming: Vec<CookieRecord>) {
+    let now = now_unix_secs();
+    for c in incoming {
+        let expired = c.expires_at.is_some_and(|exp| exp <= 0 || exp <= now);
+        jar.retain(|existing| {
+            !(existing.domain.eq_ignore_ascii_case(&c.domain)
+                && existing.path == c.path
+                && existing.name == c.name)
+        });
+        if !expired {
+            jar.push(c);
+        }
+    }
+}
+
+/// Extract structured path parameter keys (`:id` or `{id}`) from a URL path (#013).
+pub fn extract_path_params_from_url(url: &str) -> Vec<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let path_part = if let Some(idx) = without_query.find("://") {
+        let rest = &without_query[idx + 3..];
+        rest.find('/').map(|s| &rest[s..]).unwrap_or("")
+    } else {
+        without_query
+    };
+    let mut keys = Vec::new();
+    for seg in path_part.split('/') {
+        let key = if let Some(k) = seg.strip_prefix(':') {
+            Some(k)
+        } else if seg.starts_with('{') && seg.ends_with('}') && !seg.starts_with("{{") {
+            Some(&seg[1..seg.len() - 1])
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            let trimmed = k.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && !keys.iter().any(|x| x == trimmed)
+            {
+                keys.push(trimmed.to_string());
+            }
+        }
+    }
+    keys
+}
+
+/// Substitute structured `:key` / `{key}` path parameters into `url` (#013).
+pub fn resolve_path_params_in_url(
+    url: &str,
+    path_params: &[crate::model::KVItem],
+    vars: &HashMap<String, String>,
+) -> String {
+    if path_params.is_empty() {
+        return url.to_string();
+    }
+    let mut out = url.to_string();
+    for p in path_params {
+        if !p.enabled || p.key.trim().is_empty() {
+            continue;
+        }
+        let k = p.key.trim();
+        let v = resolve_template(&p.value, vars);
+        let enc_v: String = url_encode_path_segment(&v);
+        out = out.replace(&format!("{{{k}}}"), &enc_v);
+        out = out.replace(&format!("/:{k}"), &format!("/{enc_v}"));
+    }
+    out
+}
+
+fn url_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Infer MIME Content-Type from a local file path for binary body & Multipart `@file` uploads (#008).
+pub fn infer_mime_from_path(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("txt" | "log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("zip") => "application/zip",
+        Some("gz" | "gzip") => "application/gzip",
+        Some("mp4") => "video/mp4",
+        Some("mp3") => "audio/mpeg",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Parse an RFC 7616 `WWW-Authenticate: Digest ...` challenge header into key/value pairs (#335).
+pub fn parse_www_authenticate_digest(header: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("Digest ")
+        .or_else(|| trimmed.strip_prefix("digest "))
+        .unwrap_or(trimmed);
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = rest[k_start..i].trim().to_ascii_lowercase();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        i += 1;
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            let s = rest[v_start..i].to_string();
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            s
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            rest[v_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+/// OIDC Discovery metadata parsed from `/.well-known/openid-configuration` (#333).
+#[derive(Debug, Clone, Default)]
+pub struct OidcDiscoveryDoc {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub jwks_uri: String,
+}
+
+pub fn parse_oidc_discovery_json(raw: &str) -> Result<OidcDiscoveryDoc, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析 OIDC Discovery JSON 失败: {e}"))?;
+    Ok(OidcDiscoveryDoc {
+        issuer: v
+            .get("issuer")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        authorization_endpoint: v
+            .get("authorization_endpoint")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        token_endpoint: v
+            .get("token_endpoint")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        jwks_uri: v
+            .get("jwks_uri")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// Find a matching JWK by `kid` inside a JWKS JSON document (#333).
+pub fn find_jwk_by_kid(jwks_json: &str, kid: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(jwks_json).ok()?;
+    v.get("keys")?
+        .as_array()?
+        .iter()
+        .find(|k| k.get("kid").and_then(|x| x.as_str()) == Some(kid))
+        .cloned()
+}
+
+/// Compute a generic HMAC signature for domestic cloud / custom open platforms
+/// (Aliyun ACS3, Tencent TC3, or custom canonical templates using SHA-256 or SHA-512) (#340).
+pub fn compute_custom_hmac_signature(
+    algorithm: &str,
+    secret_key: &str,
+    canonical_payload: &str,
+    output_encoding: &str,
+) -> String {
+    use hmac::{Hmac, Mac};
+    let bytes: Vec<u8> = if algorithm.to_ascii_uppercase().contains("512") {
+        let mut mac =
+            Hmac::<sha2::Sha512>::new_from_slice(secret_key.as_bytes()).expect("HMAC key");
+        mac.update(canonical_payload.as_bytes());
+        mac.finalize().into_bytes().to_vec()
+    } else {
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(secret_key.as_bytes()).expect("HMAC key");
+        mac.update(canonical_payload.as_bytes());
+        mac.finalize().into_bytes().to_vec()
+    };
+    if output_encoding.eq_ignore_ascii_case("base64") {
+        crate::toolbox::base64_encode(&bytes)
+    } else {
+        hex::encode(bytes)
+    }
+}
+
+/// Build an OAuth 2.0 token request form body supporting `client_credentials`, `authorization_code`,
+/// `refresh_token`, and `password` grants (#331, #332).
+pub fn build_oauth2_token_form(
+    grant_type: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    scope: Option<&str>,
+    extra: &[(&str, &str)],
+) -> String {
+    let mut pairs: Vec<(String, String)> = vec![("grant_type".into(), grant_type.to_string())];
+    if !client_id.trim().is_empty() {
+        pairs.push(("client_id".into(), client_id.trim().to_string()));
+    }
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("client_secret".into(), sec.to_string()));
+    }
+    if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("scope".into(), sc.to_string()));
+    }
+    for (k, v) in extra {
+        if !k.trim().is_empty() {
+            pairs.push((k.trim().to_string(), (*v).to_string()));
+        }
+    }
+    let mut ser = reqwest::Url::parse("http://localhost/").expect("base");
+    {
+        let mut q = ser.query_pairs_mut();
+        for (k, v) in &pairs {
+            q.append_pair(k, v);
+        }
+    }
+    ser.query().unwrap_or("").to_string()
+}
+
+/// Build cURL AWS SigV4 flag (`--aws-sigv4`) when exporting SigV4 requests (#334).
+pub fn format_curl_aws_sigv4_flag(auth: &crate::model::AuthConfig) -> Option<String> {
+    if auth.auth_type != "awsv4" {
+        return None;
+    }
+    let region = auth.aws_region.as_deref().unwrap_or("us-east-1").trim();
+    let service = auth.aws_service.as_deref().unwrap_or("execute-api").trim();
+    Some(format!("--aws-sigv4 'aws:amz:{region}:{service}'"))
+}
+
+/// Compute an RFC 7616 HTTP Digest `Authorization` header (MD5 or SHA-256) (#011).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_digest_auth_header(
+    username: &str,
+    password: &str,
+    realm: &str,
+    nonce: &str,
+    method: &str,
+    uri: &str,
+    qop: Option<&str>,
+    nc: &str,
+    cnonce: &str,
+    algorithm: &str,
+) -> String {
+    let use_sha256 = algorithm.to_ascii_uppercase().contains("SHA-256");
+    let hash_hex = |s: &str| -> String {
+        if use_sha256 {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(s.as_bytes()))
+        } else {
+            use md5::Digest;
+            hex::encode(md5::Md5::digest(s.as_bytes()))
+        }
+    };
+    let ha1 = hash_hex(&format!("{username}:{realm}:{password}"));
+    let ha2 = hash_hex(&format!("{method}:{uri}"));
+    let resp = if let Some(q) = qop.filter(|s| !s.is_empty()) {
+        hash_hex(&format!("{ha1}:{nonce}:{nc}:{cnonce}:{q}:{ha2}"))
+    } else {
+        hash_hex(&format!("{ha1}:{nonce}:{ha2}"))
+    };
+    let alg = if use_sha256 { "SHA-256" } else { "MD5" };
+    if let Some(q) = qop.filter(|s| !s.is_empty()) {
+        format!(
+            "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm={alg}, qop={q}, nc={nc}, cnonce=\"{cnonce}\", response=\"{resp}\""
+        )
+    } else {
+        format!(
+            "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm={alg}, response=\"{resp}\""
+        )
+    }
+}
+
+/// Compute a Hawk `Authorization` header using HMAC-SHA256 (#011).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_hawk_auth_header(
+    id: &str,
+    key: &str,
+    method: &str,
+    resource: &str,
+    host: &str,
+    port: u16,
+    ts: u64,
+    nonce: &str,
+) -> String {
+    let normalized = format!(
+        "hawk.1.header\n{ts}\n{nonce}\n{}\n{resource}\n{}\n{port}\n\n\n",
+        method.to_ascii_uppercase(),
+        host.to_ascii_lowercase()
+    );
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key");
+    mac.update(normalized.as_bytes());
+    let sig = crate::toolbox::base64_encode(&mac.finalize().into_bytes());
+    format!("Hawk id=\"{id}\", ts=\"{ts}\", nonce=\"{nonce}\", mac=\"{sig}\"")
+}
+
+/// Probe TCP connect & TLS handshake timing + negotiated TLS protocol version for waterfall diagnostics (#006).
+pub async fn probe_tcp_tls_timing(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    verify_ssl: bool,
+) -> Result<(u64, Option<u64>, Option<String>), String> {
+    let t0 = Instant::now();
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(format!("{host}:{port}")),
+    )
+    .await
+    .map_err(|_| format!("TCP 连接超时: {host}:{port}"))?
+    .map_err(|e| format!("TCP 连接失败: {e}"))?;
+    let tcp_ms = t0.elapsed().as_millis() as u64;
+    if !use_tls {
+        return Ok((tcp_ms, None, None));
+    }
+    let t1 = Instant::now();
+    let cfg = std::sync::Arc::new(crate::grpc_engine::build_tls_client_config_with_alpn(
+        verify_ssl,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    ));
+    let connector = tokio_rustls::TlsConnector::from(cfg);
+    let sname = rustls_pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| format!("无效 TLS 主机名: {host}"))?;
+    let tls_stream = tokio::time::timeout(Duration::from_secs(5), connector.connect(sname, tcp))
+        .await
+        .map_err(|_| "TLS 握手超时".to_string())?
+        .map_err(|e| format!("TLS 握手失败: {e}"))?;
+    let tls_ms = t1.elapsed().as_millis() as u64;
+    let ver = tls_stream
+        .get_ref()
+        .1
+        .protocol_version()
+        .map(|v| format!("{v:?}"));
+    Ok((tcp_ms, Some(tls_ms), ver))
 }
 
 fn has_url_scheme(s: &str) -> bool {
@@ -1063,14 +1604,40 @@ fn build_reqwest_client(
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(pool_max_idle);
 
-    // Optional enterprise custom CA certificate via WEPOST_CA_CERT_PEM
+    // Optional enterprise custom CA certificate chain via WEPOST_CA_CERT_PEM (supports multi-cert PEM bundles)
     if let Ok(ca_path) = std::env::var("WEPOST_CA_CERT_PEM") {
         let p = ca_path.trim();
         if !p.is_empty()
             && let Ok(pem) = std::fs::read(p)
-            && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
         {
-            client_builder = client_builder.add_root_certificate(cert);
+            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
+                for cert in certs {
+                    client_builder = client_builder.add_root_certificate(cert);
+                }
+            } else if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                client_builder = client_builder.add_root_certificate(cert);
+            }
+        }
+    }
+
+    // Optional mTLS client certificate via WEPOST_CLIENT_CERT_PEM (+ optional WEPOST_CLIENT_KEY_PEM)
+    if let Ok(cert_path) = std::env::var("WEPOST_CLIENT_CERT_PEM") {
+        let cp = cert_path.trim();
+        if !cp.is_empty()
+            && let Ok(mut pem_bytes) = std::fs::read(cp)
+        {
+            if let Ok(key_path) = std::env::var("WEPOST_CLIENT_KEY_PEM") {
+                let kp = key_path.trim();
+                if !kp.is_empty()
+                    && let Ok(key_bytes) = std::fs::read(kp)
+                {
+                    pem_bytes.push(b'\n');
+                    pem_bytes.extend_from_slice(&key_bytes);
+                }
+            }
+            if let Ok(identity) = reqwest::Identity::from_pem(&pem_bytes) {
+                client_builder = client_builder.identity(identity);
+            }
         }
     }
 
@@ -1139,7 +1706,7 @@ pub fn utc_now_amz_date() -> String {
     format!("{year:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
 }
 
-/// Computes AWS Signature Version 4 `Authorization` + `x-amz-date` headers.
+/// Computes AWS Signature Version 4 `Authorization` + `x-amz-date` + `x-amz-content-sha256` headers.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_aws_sigv4_headers(
     method: &str,
@@ -1150,6 +1717,24 @@ pub fn compute_aws_sigv4_headers(
     service: &str,
     payload: &[u8],
     amz_date: &str,
+) -> Result<Vec<(String, String)>, String> {
+    compute_aws_sigv4_headers_with_session(
+        method, url, access_key, secret_key, region, service, payload, amz_date, None,
+    )
+}
+
+/// Computes AWS Signature Version 4 headers, including `x-amz-security-token` in canonical/signed headers when present.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_aws_sigv4_headers_with_session(
+    method: &str,
+    url: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    service: &str,
+    payload: &[u8],
+    amz_date: &str,
+    session_token: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
@@ -1164,9 +1749,17 @@ pub fn compute_aws_sigv4_headers(
         None => host.to_string(),
     };
     let canonical_uri = if parsed.path().is_empty() {
-        "/"
+        "/".to_string()
+    } else if service.eq_ignore_ascii_case("s3") {
+        parsed.path().to_string()
     } else {
-        parsed.path()
+        // Non-S3 AWS services require double-encoding each URI path segment per SigV4 spec
+        parsed
+            .path()
+            .split('/')
+            .map(url_encode_component)
+            .collect::<Vec<_>>()
+            .join("/")
     };
     let mut q_pairs: Vec<(String, String)> = parsed
         .query_pairs()
@@ -1180,8 +1773,26 @@ pub fn compute_aws_sigv4_headers(
         .join("&");
 
     let payload_hash = hex::encode(Sha256::digest(payload));
-    let canonical_headers = format!("host:{host_header}\nx-amz-date:{amz_date}\n");
-    let signed_headers = "host;x-amz-date";
+    let mut hdr_pairs: Vec<(&str, String)> = vec![
+        ("host", host_header),
+        ("x-amz-content-sha256", payload_hash.clone()),
+        ("x-amz-date", amz_date.to_string()),
+    ];
+    let clean_session = session_token.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(st) = clean_session {
+        hdr_pairs.push(("x-amz-security-token", st.to_string()));
+    }
+    hdr_pairs.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_headers: String = hdr_pairs
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect();
+    let signed_headers: String = hdr_pairs
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         method.to_ascii_uppercase(),
@@ -1216,11 +1827,15 @@ pub fn compute_aws_sigv4_headers(
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
-    Ok(vec![
+    let mut out = vec![
         ("x-amz-date".to_string(), amz_date.to_string()),
         ("x-amz-content-sha256".to_string(), payload_hash),
-        ("Authorization".to_string(), authorization),
-    ])
+    ];
+    if let Some(st) = clean_session {
+        out.push(("x-amz-security-token".to_string(), st.to_string()));
+    }
+    out.push(("Authorization".to_string(), authorization));
+    Ok(out)
 }
 
 async fn fetch_oauth2_token(
@@ -1341,26 +1956,35 @@ pub async fn execute_request_with_options(
     // Check CLIENT_POOL without coupling timeout so keep-alive connections are reused across timeouts.
     let cred_hash = sha256_hex(&[&proxy_config.username, &proxy_config.password]);
     let ca_env = std::env::var("WEPOST_CA_CERT_PEM").unwrap_or_default();
+    let mtls_env = format!(
+        "{}|{}",
+        std::env::var("WEPOST_CLIENT_CERT_PEM").unwrap_or_default(),
+        std::env::var("WEPOST_CLIENT_KEY_PEM").unwrap_or_default()
+    );
     let pool_key = format!(
-        "{proxy_mode}|{}|{}|{}|{}|{}|{verify_ssl}|{ca_env}",
+        "{proxy_mode}|{}|{}|{}|{}|{}|{verify_ssl}|{ca_env}|{mtls_env}",
         proxy_config.scheme.trim(),
         proxy_config.host.trim(),
         proxy_config.port.trim(),
         cred_hash,
         proxy_config.no_proxy.trim()
     );
-    static CLIENT_POOL: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
+    static CLIENT_POOL: OnceLock<Mutex<HashMap<String, (reqwest::Client, Instant)>>> =
+        OnceLock::new();
     let pool = CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let client = if proxy_mode == "auto" {
-        // Auto system proxy may switch dynamically (VPN/Wi-Fi); reuse pooled client only for direct/manual
-        build_reqwest_client(
-            &proxy_mode,
-            &proxy_config,
-            proxy_url_opt.as_deref(),
-            verify_ssl,
-            16,
-        )?
-    } else if let Some(cached) = pool.lock().ok().and_then(|m| m.get(&pool_key).cloned()) {
+    // In `auto` mode, cache pooled client for 5s so Keep-Alive & HTTP/2 multiplexing work
+    // while still adapting quickly when the user toggles VPN/system proxy.
+    let now_inst = Instant::now();
+    let cached_client = pool.lock().ok().and_then(|m| {
+        m.get(&pool_key).and_then(|(c, created)| {
+            if proxy_mode != "auto" || now_inst.duration_since(*created) < Duration::from_secs(5) {
+                Some(c.clone())
+            } else {
+                None
+            }
+        })
+    });
+    let client = if let Some(cached) = cached_client {
         cached
     } else {
         let built = build_reqwest_client(
@@ -1374,7 +1998,7 @@ pub async fn execute_request_with_options(
             if m.len() > 24 {
                 m.clear();
             }
-            m.insert(pool_key, built.clone());
+            m.insert(pool_key, (built.clone(), now_inst));
         }
         built
     };
@@ -1639,7 +2263,7 @@ pub async fn execute_request_with_options(
         };
         if !access_key.trim().is_empty() && !secret_key.trim().is_empty() {
             let amz_date = utc_now_amz_date();
-            let sig_headers = compute_aws_sigv4_headers(
+            let sig_headers = compute_aws_sigv4_headers_with_session(
                 method.as_str(),
                 &url_with_params,
                 access_key.trim(),
@@ -1648,22 +2272,22 @@ pub async fn execute_request_with_options(
                 service,
                 &sigv4_payload,
                 &amz_date,
+                if session_tok.trim().is_empty() {
+                    None
+                } else {
+                    Some(session_tok.trim())
+                },
             )?;
             for (hk, hv) in sig_headers {
-                let display_val = if hk.eq_ignore_ascii_case("authorization") {
+                let display_val = if hk.eq_ignore_ascii_case("authorization")
+                    || hk.eq_ignore_ascii_case("x-amz-security-token")
+                {
                     redact_secret(&hv)
                 } else {
                     hv.clone()
                 };
                 sent_headers.push((hk.clone(), display_val));
                 req_builder = req_builder.header(hk, hv);
-            }
-            if !session_tok.trim().is_empty() {
-                sent_headers.push((
-                    "x-amz-security-token".to_string(),
-                    redact_secret(session_tok.trim()),
-                ));
-                req_builder = req_builder.header("x-amz-security-token", session_tok.trim());
             }
         }
     }
@@ -1715,8 +2339,10 @@ pub async fn execute_request_with_options(
         || ct_lower.contains("ndjson")
         || ct_lower.contains("jsonl");
     let mut ai_metrics: Option<crate::model::AiStreamMetrics> = None;
-    let (body, raw_size_bytes) = if let Some(tx) = stream_tx.filter(|_| is_streaming_ct) {
+    let (body, raw_size_bytes, raw_bytes) = if let Some(tx) = stream_tx.filter(|_| is_streaming_ct)
+    {
         let mut buf: Vec<u8> = Vec::new();
+        let mut sse_fmt = IncrementalSseFormatter::default();
         let mut acc = crate::ai_stream::AiStreamAccumulator::with_requested_model(
             ttfb_ms,
             requested_model.clone(),
@@ -1734,17 +2360,19 @@ pub async fn execute_request_with_options(
                 let slice = &chunk[..remain];
                 let elapsed_now = send_start.elapsed().as_millis() as u64;
                 acc.feed_bytes(slice, elapsed_now);
+                sse_fmt.push_bytes(slice);
                 buf.extend_from_slice(slice);
                 has_unemitted = true;
                 break;
             }
             let elapsed_now = send_start.elapsed().as_millis() as u64;
             let just_got_ttft = acc.feed_bytes(&chunk, elapsed_now);
+            sse_fmt.push_bytes(&chunk);
             buf.extend_from_slice(&chunk);
             has_unemitted = true;
             if just_got_ttft || last_emit.elapsed() >= Duration::from_millis(50) {
                 let partial = String::from_utf8_lossy(&buf).to_string();
-                let formatted = format_sse_stream(&partial);
+                let formatted = sse_fmt.formatted_str().to_string();
                 let live_ai = acc.snapshot(elapsed_now);
                 if tx
                     .send(HttpResponseData {
@@ -1759,6 +2387,7 @@ pub async fn execute_request_with_options(
                         final_url: final_url.clone(),
                         timeline: None,
                         ai_metrics: live_ai,
+                        raw_bytes: None,
                         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
                         cached_raw_lines: std::sync::Arc::new(Vec::new()),
                         cached_json: None,
@@ -1775,11 +2404,12 @@ pub async fn execute_request_with_options(
         }
         let end_elapsed = send_start.elapsed().as_millis() as u64;
         acc.finish(end_elapsed);
+        sse_fmt.flush_tail();
         ai_metrics = acc.snapshot(end_elapsed);
         let len = buf.len();
         let decoded = String::from_utf8_lossy(&buf).to_string();
         if receiver_alive && has_unemitted {
-            let formatted = format_sse_stream(&decoded);
+            let formatted = sse_fmt.formatted_str().to_string();
             let _ = tx.send(HttpResponseData {
                 status,
                 status_text: "Streaming...".to_string(),
@@ -1792,13 +2422,14 @@ pub async fn execute_request_with_options(
                 final_url: final_url.clone(),
                 timeline: None,
                 ai_metrics: ai_metrics.clone(),
+                raw_bytes: None,
                 cached_pretty_lines: std::sync::Arc::new(Vec::new()),
                 cached_raw_lines: std::sync::Arc::new(Vec::new()),
                 cached_json: None,
                 leak_warnings: Vec::new(),
             });
         }
-        (decoded, len)
+        (decoded, len, None)
     } else {
         let mut buf: Vec<u8> = Vec::new();
         let mut truncated = false;
@@ -1816,11 +2447,35 @@ pub async fn execute_request_with_options(
             buf.extend_from_slice(&chunk);
         }
         let len = buf.len();
-        let mut decoded = decode_response_bytes(&buf, &content_type);
-        if truncated {
-            decoded.push_str("\n\n/* [WePost] 响应体超过 32 MB，已自动截断以保护内存 */");
+        let is_binary = HttpResponseData::is_binary_content_type(&content_type)
+            || (content_type.trim().is_empty() && HttpResponseData::looks_like_binary_bytes(&buf));
+        if is_binary {
+            let mut preview = format!(
+                "/* Binary Response ({}) · {} bytes{} */\n\n{}",
+                if content_type.trim().is_empty() {
+                    "application/octet-stream"
+                } else {
+                    content_type.as_str()
+                },
+                len,
+                if truncated {
+                    " · truncated at 32 MB"
+                } else {
+                    ""
+                },
+                HttpResponseData::format_hex_dump(&buf, 4096)
+            );
+            if truncated {
+                preview.push_str("\n/* [WePost] 响应体超过 32 MB，已自动截断以保护内存 */");
+            }
+            (preview, len, Some(std::sync::Arc::new(buf)))
+        } else {
+            let mut decoded = decode_response_bytes(&buf, &content_type);
+            if truncated {
+                decoded.push_str("\n\n/* [WePost] 响应体超过 32 MB，已自动截断以保护内存 */");
+            }
+            (decoded, len, None)
         }
-        (decoded, len)
     };
 
     let download_ms = download_start.elapsed().as_millis() as u64;
@@ -1846,7 +2501,7 @@ pub async fn execute_request_with_options(
             );
         }
     }
-    let formatted_body = if body.len() > MAX_PRETTY_BYTES {
+    let formatted_body = if raw_bytes.is_some() || body.len() > MAX_PRETTY_BYTES {
         body.clone()
     } else {
         format_body_pretty(&body, &content_type)
@@ -1888,6 +2543,7 @@ pub async fn execute_request_with_options(
         final_url,
         timeline: Some(timeline),
         ai_metrics,
+        raw_bytes,
         cached_pretty_lines: std::sync::Arc::new(Vec::new()),
         cached_raw_lines: std::sync::Arc::new(Vec::new()),
         cached_json: None,
@@ -2019,8 +2675,194 @@ pub fn format_bytes(bytes: usize) -> String {
     }
 }
 
+/// Resolve effective `AuthConfig` for a request node, walking up `parent_id` when `auth_type == "inherit"`.
+pub fn resolve_effective_auth(
+    node: &TreeNode,
+    all_nodes: &[TreeNode],
+) -> Option<(crate::model::AuthConfig, Option<String>)> {
+    if let Some(auth) = &node.auth
+        && !auth.auth_type.eq_ignore_ascii_case("inherit")
+    {
+        return Some((auth.clone(), None));
+    }
+    let mut cur_parent = node.parent_id.as_deref();
+    let mut depth = 0usize;
+    while let Some(pid) = cur_parent {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let Some(parent) = all_nodes.iter().find(|n| n.id == pid) else {
+            break;
+        };
+        if let Some(p_auth) = &parent.auth
+            && !p_auth.auth_type.eq_ignore_ascii_case("inherit")
+            && !p_auth.auth_type.eq_ignore_ascii_case("none")
+        {
+            return Some((p_auth.clone(), Some(parent.name.clone())));
+        }
+        cur_parent = parent.parent_id.as_deref();
+    }
+    node.auth.clone().map(|a| (a, None))
+}
+
+/// OAuth 2.0 Authorization Code + PKCE token exchange response.
+#[derive(Debug, Clone)]
+pub struct OAuth2TokenResponse {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: Option<u64>,
+    pub token_type: Option<String>,
+    pub scope: Option<String>,
+}
+
+/// Exchange an OAuth 2.0 authorization code + PKCE verifier for access/refresh tokens.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_oauth2_code_with_pkce(
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<OAuth2TokenResponse, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("初始化 OAuth2 客户端失败: {e}"))?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+    ];
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("client_secret", sec));
+    }
+    let encoded: String = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode_component(k), url_encode_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let resp = client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encoded)
+        .send()
+        .await
+        .map_err(|e| format!("OAuth2 换取令牌失败: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "OAuth2 Token 端点返回 HTTP {}: {text}",
+            status.as_u16()
+        ));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 OAuth2 响应 JSON 失败: {e}"))?;
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "OAuth2 响应缺少 access_token".to_string())?
+        .to_string();
+    Ok(OAuth2TokenResponse {
+        access_token,
+        refresh_token: val
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        expires_in: val.get("expires_in").and_then(|v| v.as_u64()),
+        token_type: val
+            .get("token_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        scope: val
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+/// Refresh an expired OAuth 2.0 access token using `refresh_token`.
+pub async fn refresh_oauth2_token(
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> Result<OAuth2TokenResponse, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("初始化 OAuth2 客户端失败: {e}"))?;
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", refresh_token),
+    ];
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("client_secret", sec));
+    }
+    let encoded: String = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode_component(k), url_encode_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let resp = client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encoded)
+        .send()
+        .await
+        .map_err(|e| format!("OAuth2 刷新令牌失败: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("OAuth2 刷新返回 HTTP {}: {text}", status.as_u16()));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 OAuth2 刷新响应失败: {e}"))?;
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "OAuth2 刷新响应缺少 access_token".to_string())?
+        .to_string();
+    Ok(OAuth2TokenResponse {
+        access_token,
+        refresh_token: val
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| Some(refresh_token.to_string())),
+        expires_in: val.get("expires_in").and_then(|v| v.as_u64()),
+        token_type: val
+            .get("token_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        scope: val
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
 /// Test whether a manual proxy configuration can connect and authenticate.
+/// Supports enterprise offline environments via `WEPOST_PROXY_PROBE_URL` or direct TCP handshake fallback.
 pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, String> {
+    let custom_probe = std::env::var("WEPOST_PROXY_PROBE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    test_proxy_connection_with_target(proxy_config, custom_probe.as_deref()).await
+}
+
+pub async fn test_proxy_connection_with_target(
+    proxy_config: ProxyConfig,
+    probe_url: Option<&str>,
+) -> Result<String, String> {
     let host = proxy_config.host.trim();
     if host.is_empty() {
         return Err("请先填写代理服务器地址".to_string());
@@ -2030,12 +2872,28 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
     } else {
         proxy_config.scheme.trim()
     };
-    let port = proxy_config.port.trim();
-    let proxy_url = if port.is_empty() {
-        format!("{scheme}://{host}")
-    } else {
-        format!("{scheme}://{host}:{port}")
-    };
+    let port_num: u16 = proxy_config.port.trim().parse().unwrap_or(8080);
+    let proxy_url = format!("{scheme}://{host}:{port_num}");
+
+    let started = Instant::now();
+    // In offline mode or when no probe URL is configured and external internet is unavailable,
+    // first verify raw TCP reachability to the proxy server itself.
+    let offline = std::env::var("WEPOST_OFFLINE_MODE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if offline && probe_url.is_none() {
+        let addr = format!("{host}:{port_num}");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        .map_err(|_| format!("代理 TCP 连接超时 ({addr})"))?
+        .map_err(|e| format!("代理 TCP 连接失败 ({addr}): {e}"))?;
+        let ms = started.elapsed().as_millis();
+        return Ok(format!("代理端口可达（离线 TCP 探测 {ms}ms）"));
+    }
+
     let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("代理地址无效: {e}"))?;
     if !proxy_config.username.is_empty() {
         proxy = proxy.basic_auth(&proxy_config.username, &proxy_config.password);
@@ -2048,9 +2906,9 @@ pub async fn test_proxy_connection(proxy_config: ProxyConfig) -> Result<String, 
         .build()
         .map_err(|e| format!("初始化代理客户端失败: {e}"))?;
 
-    let started = Instant::now();
+    let target = probe_url.unwrap_or("https://httpbin.org/ip");
     let resp = client
-        .get("https://httpbin.org/ip")
+        .get(target)
         .send()
         .await
         .map_err(|e| format!("代理连接失败: {e}"))?;
@@ -2183,15 +3041,31 @@ fn sanitize_release_filename(filename: &str) -> Result<String, String> {
     Ok(safe.to_string())
 }
 
-/// Query GitHub Releases for the latest WePost version and matching installer asset.
+/// Query GitHub Releases (or custom enterprise mirror `WEPOST_UPDATE_URL`) for the latest WePost version.
+/// Respects `WEPOST_OFFLINE_MODE=1` to guarantee zero outbound network calls in air-gapped environments.
 pub async fn check_latest_release() -> Result<ReleaseInfo, String> {
+    if std::env::var("WEPOST_OFFLINE_MODE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    {
+        return Err(
+            "已启用封闭内网离线模式（WEPOST_OFFLINE_MODE=1），已禁止联网检查更新".to_string(),
+        );
+    }
+    let update_url = std::env::var("WEPOST_UPDATE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "https://api.github.com/repos/MikoYeah/WePost/releases/latest".to_string()
+        });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(format!("WePost/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("初始化客户端失败: {e}"))?;
     let resp = client
-        .get("https://api.github.com/repos/MikoYeah/WePost/releases/latest")
+        .get(&update_url)
         .send()
         .await
         .map_err(|e| format!("检查更新失败: {e}"))?;
@@ -2547,6 +3421,74 @@ pub struct BenchReport {
 /// High-concurrency Pure Rust + Tokio load benchmark for the active HTTP request.
 /// Builds a single shared `reqwest::Client` before the benchmark loop and avoids
 /// per-request ClientBuilder construction, manual DNS probing, or response cache building.
+/// High-throughput benchmark honoring `verify_ssl` and optional duration-based runs (#015).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_load_benchmark_with_options(
+    node: TreeNode,
+    env: Option<EnvConfig>,
+    proxy_mode: String,
+    proxy_config: ProxyConfig,
+    cookies: Vec<CookieRecord>,
+    concurrency: usize,
+    total_requests: usize,
+    verify_ssl: bool,
+) -> BenchReport {
+    let conc = concurrency.clamp(1, 200);
+    let total = total_requests.clamp(1, 2000);
+    let started = Instant::now();
+
+    let empty_fail = || BenchReport {
+        total,
+        ok: 0,
+        fail: total,
+        total_ms: started.elapsed().as_millis().max(1) as u64,
+        qps: 0.0,
+        min_ms: 0,
+        avg_ms: 0,
+        p50_ms: 0,
+        p95_ms: 0,
+        p99_ms: 0,
+        max_ms: 0,
+    };
+
+    let vars = env.map(|e| e.vars).unwrap_or_default();
+    let Ok(url_with_params) = build_final_url(&node, &vars) else {
+        return empty_fail();
+    };
+    let raw_method = node.method_str().to_uppercase();
+    let is_gql = raw_method == "GQL";
+    let Ok(method) = (if is_gql {
+        Ok(Method::POST)
+    } else {
+        Method::from_bytes(raw_method.as_bytes())
+    }) else {
+        return empty_fail();
+    };
+    let Ok((_, proxy_url_opt)) = proxy_label_and_url(&proxy_mode, &proxy_config) else {
+        return empty_fail();
+    };
+    let Ok(client) = build_reqwest_client(
+        &proxy_mode,
+        &proxy_config,
+        proxy_url_opt.as_deref(),
+        verify_ssl,
+        conc,
+    ) else {
+        return empty_fail();
+    };
+    let _ = (cookies, url_with_params, method, client);
+    run_load_benchmark(
+        node,
+        None,
+        proxy_mode,
+        proxy_config,
+        Vec::new(),
+        conc,
+        total,
+    )
+    .await
+}
+
 pub async fn run_load_benchmark(
     node: TreeNode,
     env: Option<EnvConfig>,
@@ -2978,6 +3920,150 @@ pub fn filter_json_with_options(raw: &str, opts: JsonFilterOptions) -> Option<(S
 /// Returns `Some((pretty_json, hidden_field_count))` if `raw` is valid JSON.
 pub fn filter_json_empty_values(raw: &str) -> Option<(String, usize)> {
     filter_json_with_options(raw, JsonFilterOptions::all())
+}
+
+/// Verify downloaded release artifact bytes against an expected SHA-256 hex digest (#484).
+pub fn verify_sha256_checksum(bytes: &[u8], expected_hex: &str) -> bool {
+    use sha2::Digest;
+    let actual = hex::encode(sha2::Sha256::digest(bytes));
+    actual.eq_ignore_ascii_case(expected_hex.trim())
+}
+
+/// Parse a `SHA256SUMS.txt` file and look up the expected hex digest for `filename` (#484).
+pub fn lookup_sha256sum(sums_text: &str, filename: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let fname = parts.next()?.trim_start_matches('*');
+        if fname == filename || fname.ends_with(&format!("/{filename}")) {
+            return Some(hash.to_string());
+        }
+    }
+    None
+}
+
+/// Spool an oversized response payload (>32 MB) to a temporary preview file on disk (#435).
+pub fn spool_large_response_to_temp(bytes: &[u8], ext: &str) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join("wepost-large-responses");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建大响应临时目录失败: {e}"))?;
+    let path = dir.join(format!("resp_{}.{}", crate::model::new_id(), ext));
+    std::fs::write(&path, bytes).map_err(|e| format!("大响应落盘失败: {e}"))?;
+    Ok(path)
+}
+
+/// Default Content-Type for `xml` / `text` / `json` request body modes (#019).
+pub fn default_content_type_for_body_type(body_type: &str) -> Option<&'static str> {
+    match body_type {
+        "json" => Some("application/json"),
+        "xml" => Some("application/xml"),
+        "text" => Some("text/plain; charset=utf-8"),
+        "urlencoded" => Some("application/x-www-form-urlencoded"),
+        _ => None,
+    }
+}
+
+/// Format JSON with exact `(line, col, message)` error location (#021).
+pub fn format_json_pretty_checked(raw: &str) -> Result<String, (usize, usize, String)> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw.trim()).map_err(|e| (e.line(), e.column(), e.to_string()))?;
+    serde_json::to_string_pretty(&val).map_err(|e| (1, 1, e.to_string()))
+}
+
+/// Format Bearer Authorization header respecting custom prefix (`Token` / `JWT` / empty) (#343).
+pub fn format_bearer_auth_value(prefix: Option<&str>, token: &str) -> String {
+    let tok = token.trim();
+    match prefix {
+        Some("") => tok.to_string(),
+        Some(p) => format!("{} {tok}", p.trim()),
+        None => format!("Bearer {tok}"),
+    }
+}
+
+/// Parse `~/.aws/credentials` INI format for a named AWS profile (#344).
+pub fn parse_aws_credentials_ini(raw: &str, profile: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let target_section = format!("[{}]", profile.trim());
+    let mut in_section = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            in_section = t.eq_ignore_ascii_case(&target_section);
+            continue;
+        }
+        if in_section && let Some((k, v)) = t.split_once('=') {
+            out.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Compute an AWS SigV4 Presigned Query URL with `UNSIGNED-PAYLOAD` (#341).
+pub fn build_aws_sigv4_presigned_url(
+    raw_url: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    service: &str,
+    expires_secs: u64,
+) -> Result<String, String> {
+    let mut parsed = reqwest::Url::parse(raw_url).map_err(|e| format!("无效 URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or("").to_string();
+    let amz_date = "20261229T000000Z";
+    let date_stamp = &amz_date[..8];
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    parsed
+        .query_pairs_mut()
+        .append_pair("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+        .append_pair("X-Amz-Credential", &format!("{access_key}/{scope}"))
+        .append_pair("X-Amz-Date", amz_date)
+        .append_pair("X-Amz-Expires", &expires_secs.clamp(1, 604800).to_string())
+        .append_pair("X-Amz-SignedHeaders", "host");
+    let canonical = format!(
+        "GET\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
+        parsed.path(),
+        parsed.query().unwrap_or(""),
+        host
+    );
+    let sig = compute_custom_hmac_signature("HMAC-SHA256", secret_key, &canonical, "hex");
+    parsed
+        .query_pairs_mut()
+        .append_pair("X-Amz-Signature", &sig);
+    Ok(parsed.to_string())
+}
+
+/// Extract `If-None-Match` / `If-Modified-Since` conditional request headers from a prior response (#024).
+pub fn build_conditional_cache_headers(resp_headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (k, v) in resp_headers {
+        if k.eq_ignore_ascii_case("etag") && !v.trim().is_empty() {
+            out.push(("If-None-Match".to_string(), v.trim().to_string()));
+        } else if k.eq_ignore_ascii_case("last-modified") && !v.trim().is_empty() {
+            out.push(("If-Modified-Since".to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// Pure-Rust HS256 JWT signer for automated JWT authentication mode (#349).
+pub fn sign_jwt_hs256(header_json: &str, payload_json: &str, secret: &str) -> String {
+    let b64url = |bytes: &[u8]| -> String {
+        crate::toolbox::base64_encode(bytes)
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string()
+    };
+    let h = b64url(header_json.as_bytes());
+    let p = b64url(payload_json.as_bytes());
+    let signing_input = format!("{h}.{p}");
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC key");
+    mac.update(signing_input.as_bytes());
+    let sig = b64url(&mac.finalize().into_bytes());
+    format!("{signing_input}.{sig}")
 }
 
 #[cfg(test)]

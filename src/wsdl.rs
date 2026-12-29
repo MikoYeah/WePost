@@ -201,6 +201,142 @@ pub fn parse_wsdl_xml(xml: &str, source_url: &str) -> Result<ParsedWsdl, String>
     })
 }
 
+/// Extract `<xsd:element name="..." type="..."/>` field hints from embedded `<xsd:schema>` (#012).
+pub fn parse_wsdl_schema_elements(xml: &str) -> HashMap<String, Vec<(String, String)>> {
+    let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut current_complex: Option<String> = None;
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = xml[i..].find('<') else {
+            break;
+        };
+        let start = i + rel_lt;
+        let Some(rel_gt) = xml[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_gt + 1;
+        let tag = &xml[start..end];
+        i = end;
+
+        let inner = tag.trim_start_matches('<').trim_end_matches('>').trim();
+        if inner.starts_with('/') {
+            let local = inner[1..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .rsplit(':')
+                .next()
+                .unwrap_or("");
+            if local.eq_ignore_ascii_case("complexType") || local.eq_ignore_ascii_case("element") {
+                if current_complex.is_some() && local.eq_ignore_ascii_case("complexType") {
+                    current_complex = None;
+                }
+            }
+            continue;
+        }
+        if inner.starts_with('!') || inner.starts_with('?') {
+            continue;
+        }
+        let is_self_closing = inner.ends_with('/');
+        let tag_head = inner.split_whitespace().next().unwrap_or("");
+        let local = tag_head.rsplit(':').next().unwrap_or(tag_head);
+        let name_attr = extract_attr(inner, "name");
+        let type_attr = extract_attr(inner, "type");
+
+        if local.eq_ignore_ascii_case("complexType") {
+            if let Some(n) = name_attr {
+                current_complex = Some(n);
+            }
+        } else if local.eq_ignore_ascii_case("element") {
+            if let Some(ref parent) = current_complex {
+                if let Some(fname) = name_attr {
+                    let ftype = type_attr.unwrap_or_else(|| "xsd:string".to_string());
+                    map.entry(parent.clone()).or_default().push((fname, ftype));
+                }
+            } else if !is_self_closing
+                && let Some(n) = name_attr
+                && type_attr.is_none()
+            {
+                current_complex = Some(n);
+            }
+        }
+    }
+    map
+}
+
+/// Extract `<wsdl:import location="..."/>` and `<xsd:import schemaLocation="..."/>` URLs (#012).
+pub fn parse_wsdl_imports(xml: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = xml[i..].find('<') else {
+            break;
+        };
+        let start = i + rel_lt;
+        let Some(rel_gt) = xml[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_gt + 1;
+        let inner = xml[start + 1..end - 1].trim();
+        i = end;
+        let local = inner
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .rsplit(':')
+            .next()
+            .unwrap_or("");
+        if local.eq_ignore_ascii_case("import") {
+            if let Some(loc) =
+                extract_attr(inner, "location").or_else(|| extract_attr(inner, "schemaLocation"))
+                && !loc.trim().is_empty()
+                && !imports.contains(&loc)
+            {
+                imports.push(loc);
+            }
+        }
+    }
+    imports
+}
+
+/// Build a typed SOAP 1.1 or SOAP 1.2 XML Envelope skeleton using discovered `<xsd:element>` fields (#012).
+pub fn build_typed_soap_envelope(
+    target_namespace: &str,
+    op_name: &str,
+    is_soap12: bool,
+    fields: &[(String, String)],
+) -> String {
+    if fields.is_empty() {
+        return build_soap_envelope_version(target_namespace, op_name, is_soap12);
+    }
+    let escaped_ns = xml_escape(target_namespace);
+    let escaped_op = xml_escape(op_name);
+    let soap_ns = if is_soap12 {
+        "http://www.w3.org/2003/05/soap-envelope"
+    } else {
+        "http://schemas.xmlsoap.org/soap/envelope/"
+    };
+    let ns_attr = if escaped_ns.is_empty() {
+        String::new()
+    } else {
+        format!(" xmlns:tns=\"{escaped_ns}\"")
+    };
+    let tag_prefix = if escaped_ns.is_empty() { "" } else { "tns:" };
+    let mut body_fields = String::new();
+    for (fname, ftype) in fields {
+        let ef = xml_escape(fname);
+        let et = xml_escape(ftype);
+        body_fields.push_str(&format!(
+            "      <{tag_prefix}{ef}><!-- type: {et} --></{tag_prefix}{ef}>\n"
+        ));
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<soapenv:Envelope xmlns:soapenv=\"{soap_ns}\"{ns_attr}>\n  <soapenv:Header/>\n  <soapenv:Body>\n    <{tag_prefix}{escaped_op}>\n{body_fields}    </{tag_prefix}{escaped_op}>\n  </soapenv:Body>\n</soapenv:Envelope>"
+    )
+}
+
 /// Build a SOAP 1.1 or SOAP 1.2 XML Envelope body for a given WSDL operation with XML-escaped identifiers.
 pub fn build_soap_envelope_version(
     target_namespace: &str,

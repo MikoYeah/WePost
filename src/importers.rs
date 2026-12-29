@@ -913,7 +913,17 @@ fn synthesize_resolved_schema(
         return synthesize_example_from_schema(root, sub, visited, depth + 1);
     }
 
-    let explicit_type = obj.get("type").and_then(|v| v.as_str());
+    let explicit_type = obj.get("type").and_then(|v| {
+        v.as_str().or_else(|| {
+            // OpenAPI 3.1 / JSON Schema 2020-12: `type: ["string", "null"]`
+            v.as_array().and_then(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .find(|t| *t != "null")
+                    .or_else(|| arr.first().and_then(|x| x.as_str()))
+            })
+        })
+    });
     let inferred_type = explicit_type.unwrap_or_else(|| {
         if obj.contains_key("properties") {
             "object"
@@ -2442,15 +2452,8 @@ fn import_har_12(val: &Value) -> Result<Vec<TreeNode>, String> {
             .nth(1)
             .and_then(|r| r.find('/').map(|p| &r[p..]))
             .unwrap_or(raw_url);
-        let name = format!(
-            "{} {}",
-            method,
-            if path_part.len() > 48 {
-                &path_part[..48]
-            } else {
-                path_part
-            }
-        );
+        let short_path: String = path_part.chars().take(48).collect();
+        let name = format!("{method} {short_path}");
 
         let headers: Vec<KVItem> = req
             .get("headers")
@@ -2566,26 +2569,31 @@ fn import_har_12(val: &Value) -> Result<Vec<TreeNode>, String> {
     Ok(out)
 }
 
-/// Pure-Rust indentation-based YAML subset parser covering OpenAPI 3.x / Swagger 2.0 YAML documents
-/// (nested mappings, block sequences `- item` / `- key: val`, inline flow `[...]` / `{...}`, quoted/scalar values).
+/// Pure-Rust indentation-based YAML subset parser covering OpenAPI 3.x / Swagger 2.0 YAML documents:
+/// nested mappings, block sequences (`- item` / `- key: val`), inline flow `[...]` / `{...}`,
+/// multi-line block scalars (`|`, `>`, `|-`, `>-`, `|+`, `>+`), anchors/aliases (`&ref`, `*ref`),
+/// and merge keys (`<<: *ref` / `<<: [*a, *b]`).
 pub fn parse_yaml_to_json(input: &str) -> Result<Value, String> {
-    let lines: Vec<(usize, String)> = input
+    let raw_lines: Vec<String> = input
         .lines()
-        .filter_map(|raw| {
-            let stripped = strip_yaml_comment(raw);
-            let trimmed = stripped.trim();
-            if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
-                return None;
-            }
-            let indent = stripped.bytes().take_while(|&b| b == b' ').count();
-            Some((indent, trimmed.to_string()))
-        })
+        .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
+    let mut lines: Vec<(usize, String, usize)> = Vec::new();
+    for (idx, raw) in raw_lines.iter().enumerate() {
+        let stripped = strip_yaml_comment(raw);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        let indent = stripped.bytes().take_while(|&b| b == b' ').count();
+        lines.push((indent, trimmed.to_string(), idx));
+    }
     if lines.is_empty() {
         return Err("YAML 内容为空".to_string());
     }
     let mut pos = 0usize;
-    parse_yaml_block(&lines, &mut pos, lines[0].0)
+    let mut anchors: HashMap<String, Value> = HashMap::new();
+    parse_yaml_block(&lines, &raw_lines, &mut pos, lines[0].0, &mut anchors)
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
@@ -2691,10 +2699,149 @@ fn parse_yaml_scalar(raw: &str) -> Value {
     Value::String(t.to_string())
 }
 
-fn parse_yaml_block(
-    lines: &[(usize, String)],
+fn extract_yaml_anchor(val: &str) -> (Option<String>, &str) {
+    let t = val.trim();
+    if let Some(rest) = t.strip_prefix('&') {
+        let mut end = 0usize;
+        for (i, ch) in rest.char_indices() {
+            if ch.is_whitespace() {
+                break;
+            }
+            end = i + ch.len_utf8();
+        }
+        if end > 0 {
+            let name = rest[..end].to_string();
+            return (Some(name), rest[end..].trim());
+        }
+    }
+    (None, t)
+}
+
+fn is_yaml_block_scalar_header(s: &str) -> bool {
+    matches!(s, "|" | ">" | "|-" | ">-" | "|+" | ">+")
+}
+
+fn parse_yaml_block_scalar(
+    header: &str,
+    lines: &[(usize, String, usize)],
+    raw_lines: &[String],
     pos: &mut usize,
     base_indent: usize,
+    header_raw_idx: usize,
+) -> String {
+    let folded = header.starts_with('>');
+    let chomp = if header.ends_with('-') {
+        '-'
+    } else if header.ends_with('+') {
+        '+'
+    } else {
+        ' '
+    };
+
+    // Determine end raw line index by scanning logical lines belonging to this block scalar.
+    let mut block_indent: Option<usize> = None;
+    let start_pos = *pos;
+    while *pos < lines.len() && lines[*pos].0 > base_indent {
+        if block_indent.is_none() {
+            block_indent = Some(lines[*pos].0);
+        }
+        *pos += 1;
+    }
+    let Some(content_indent) = block_indent else {
+        return String::new();
+    };
+    let end_raw_idx = if *pos < lines.len() {
+        lines[*pos].2
+    } else {
+        raw_lines.len()
+    };
+    let first_raw_idx = (header_raw_idx + 1).min(lines[start_pos].2);
+    let mut collected: Vec<String> = Vec::new();
+    for raw in &raw_lines[first_raw_idx..end_raw_idx] {
+        if raw.trim().is_empty() {
+            collected.push(String::new());
+        } else {
+            let ind = raw.bytes().take_while(|&b| b == b' ').count();
+            let strip = ind.min(content_indent);
+            collected.push(raw[strip..].to_string());
+        }
+    }
+
+    // Trim trailing empty lines unless `+` (keep) chomping
+    let mut trailing_blanks = 0usize;
+    while collected.last().is_some_and(|l| l.is_empty()) {
+        collected.pop();
+        trailing_blanks += 1;
+    }
+
+    let mut out = if folded {
+        let mut s = String::new();
+        for (i, line) in collected.iter().enumerate() {
+            if i == 0 {
+                s.push_str(line);
+            } else if line.is_empty() {
+                s.push('\n');
+            } else if collected[i - 1].is_empty()
+                || line.starts_with(' ')
+                || collected[i - 1].starts_with(' ')
+            {
+                s.push('\n');
+                s.push_str(line);
+            } else {
+                s.push(' ');
+                s.push_str(line);
+            }
+        }
+        s
+    } else {
+        collected.join("\n")
+    };
+
+    match chomp {
+        '-' => {}
+        '+' => {
+            out.push('\n');
+            for _ in 0..trailing_blanks {
+                out.push('\n');
+            }
+        }
+        _ => {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn parse_yaml_scalar_with_anchors(raw: &str, anchors: &HashMap<String, Value>) -> Value {
+    let t = raw.trim();
+    if let Some(alias) = t.strip_prefix('*')
+        && !alias.is_empty()
+        && !alias.contains(char::is_whitespace)
+        && let Some(v) = anchors.get(alias)
+    {
+        return v.clone();
+    }
+    if t.starts_with('[') && t.ends_with(']') && t.contains('*') {
+        let inner = &t[1..t.len() - 1];
+        let arr: Vec<Value> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| parse_yaml_scalar_with_anchors(s, anchors))
+            .collect();
+        return Value::Array(arr);
+    }
+    parse_yaml_scalar(t)
+}
+
+fn parse_yaml_block(
+    lines: &[(usize, String, usize)],
+    raw_lines: &[String],
+    pos: &mut usize,
+    base_indent: usize,
+    anchors: &mut HashMap<String, Value>,
 ) -> Result<Value, String> {
     if *pos >= lines.len() {
         return Ok(Value::Null);
@@ -2702,7 +2849,7 @@ fn parse_yaml_block(
     if lines[*pos].1.starts_with("- ") || lines[*pos].1 == "-" {
         let mut arr = Vec::new();
         while *pos < lines.len() {
-            let (ind, ref text) = lines[*pos];
+            let (ind, ref text, raw_idx) = lines[*pos];
             if ind < base_indent {
                 break;
             }
@@ -2714,27 +2861,45 @@ fn parse_yaml_block(
             if rest.is_empty() {
                 if *pos < lines.len() && lines[*pos].0 > base_indent {
                     let next_ind = lines[*pos].0;
-                    arr.push(parse_yaml_block(lines, pos, next_ind)?);
+                    arr.push(parse_yaml_block(lines, raw_lines, pos, next_ind, anchors)?);
                 } else {
                     arr.push(Value::Null);
                 }
+            } else if is_yaml_block_scalar_header(&rest) {
+                let s = parse_yaml_block_scalar(&rest, lines, raw_lines, pos, base_indent, raw_idx);
+                arr.push(Value::String(s));
             } else if let Some((k, v)) = split_yaml_kv(&rest) {
                 let mut obj = Map::new();
                 let key = unquote_yaml_key(k);
-                let val = if v.is_empty() {
+                let (anchor_name, v_clean) = extract_yaml_anchor(v);
+                let val = if v_clean.is_empty() {
                     if *pos < lines.len() && lines[*pos].0 > base_indent + 2 {
                         let child_ind = lines[*pos].0;
-                        parse_yaml_block(lines, pos, child_ind)?
+                        parse_yaml_block(lines, raw_lines, pos, child_ind, anchors)?
                     } else {
                         Value::Null
                     }
+                } else if is_yaml_block_scalar_header(v_clean) {
+                    Value::String(parse_yaml_block_scalar(
+                        v_clean,
+                        lines,
+                        raw_lines,
+                        pos,
+                        base_indent,
+                        raw_idx,
+                    ))
                 } else {
-                    parse_yaml_scalar(v)
+                    parse_yaml_scalar_with_anchors(v_clean, anchors)
                 };
+                if let Some(aname) = anchor_name {
+                    anchors.insert(aname, val.clone());
+                }
                 obj.insert(key, val);
                 if *pos < lines.len() && lines[*pos].0 > base_indent {
                     let sub_ind = lines[*pos].0;
-                    if let Value::Object(extra) = parse_yaml_block(lines, pos, sub_ind)? {
+                    if let Value::Object(extra) =
+                        parse_yaml_block(lines, raw_lines, pos, sub_ind, anchors)?
+                    {
                         for (ek, ev) in extra {
                             obj.insert(ek, ev);
                         }
@@ -2742,7 +2907,12 @@ fn parse_yaml_block(
                 }
                 arr.push(Value::Object(obj));
             } else {
-                arr.push(parse_yaml_scalar(&rest));
+                let (anchor_name, clean) = extract_yaml_anchor(&rest);
+                let val = parse_yaml_scalar_with_anchors(clean, anchors);
+                if let Some(aname) = anchor_name {
+                    anchors.insert(aname, val.clone());
+                }
+                arr.push(val);
             }
         }
         return Ok(Value::Array(arr));
@@ -2750,7 +2920,7 @@ fn parse_yaml_block(
 
     let mut obj = Map::new();
     while *pos < lines.len() {
-        let (ind, ref text) = lines[*pos];
+        let (ind, ref text, raw_idx) = lines[*pos];
         if ind < base_indent {
             break;
         }
@@ -2766,33 +2936,195 @@ fn parse_yaml_block(
             continue;
         };
         let key = unquote_yaml_key(k);
-        let val_str = v.to_string();
+        let (anchor_name, v_clean) = extract_yaml_anchor(v);
+        let val_str = v_clean.to_string();
         *pos += 1;
-        let val = if val_str.is_empty()
-            || val_str == "|"
-            || val_str == ">"
-            || val_str == "|-"
-            || val_str == ">-"
-        {
-            if val_str == "|" || val_str == ">" || val_str == "|-" || val_str == ">-" {
-                let mut block_lines = Vec::new();
-                while *pos < lines.len() && lines[*pos].0 > base_indent {
-                    block_lines.push(lines[*pos].1.clone());
-                    *pos += 1;
-                }
-                Value::String(block_lines.join("\n"))
-            } else if *pos < lines.len() && lines[*pos].0 > base_indent {
+        let val = if is_yaml_block_scalar_header(&val_str) {
+            Value::String(parse_yaml_block_scalar(
+                &val_str,
+                lines,
+                raw_lines,
+                pos,
+                base_indent,
+                raw_idx,
+            ))
+        } else if val_str.is_empty() {
+            if *pos < lines.len() && lines[*pos].0 > base_indent {
                 let child_ind = lines[*pos].0;
-                parse_yaml_block(lines, pos, child_ind)?
+                parse_yaml_block(lines, raw_lines, pos, child_ind, anchors)?
             } else {
                 Value::Object(Map::new())
             }
         } else {
-            parse_yaml_scalar(&val_str)
+            parse_yaml_scalar_with_anchors(&val_str, anchors)
         };
-        obj.insert(key, val);
+        if let Some(aname) = anchor_name {
+            anchors.insert(aname, val.clone());
+        }
+        // YAML merge key `<<: *anchor` or `<<: [*a, *b]`
+        if key == "<<" {
+            match val {
+                Value::Object(merged) => {
+                    for (mk, mv) in merged {
+                        obj.entry(mk).or_insert(mv);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if let Value::Object(merged) = item {
+                            for (mk, mv) in merged {
+                                obj.entry(mk).or_insert(mv);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            obj.insert(key, val);
+        }
     }
     Ok(Value::Object(obj))
+}
+
+/// Transpile common Postman JavaScript `pm.*` pre-request / test snippets into WePost Rhai syntax (#258).
+pub fn transpile_postman_js_to_rhai(js: &str) -> String {
+    let mut out_lines = Vec::new();
+    for raw in js.lines() {
+        let mut line = raw.trim().to_string();
+        if line.is_empty() || line.starts_with("//") {
+            out_lines.push(raw.to_string());
+            continue;
+        }
+        line = line
+            .replace("pm.environment.set(", "setVar(")
+            .replace("pm.collectionVariables.set(", "setVar(")
+            .replace("pm.variables.set(", "setVar(")
+            .replace("pm.environment.get(", "getVar(")
+            .replace("pm.collectionVariables.get(", "getVar(")
+            .replace("pm.variables.get(", "getVar(")
+            .replace("console.log(", "log(")
+            .replace("pm.response.to.have.status(", "assertStatus(");
+        out_lines.push(line);
+    }
+    out_lines.join("\n")
+}
+
+/// Incremental OpenAPI / Postman sync: merges incoming requests into `existing` by `(method, path)`
+/// while preserving user-authored `pre_script`, `post_script`, `response_notes`, and `auth` (#255, #256, #259).
+pub fn merge_imported_requests_incremental(
+    existing: &mut Vec<TreeNode>,
+    incoming: Vec<TreeNode>,
+) -> (usize, usize) {
+    let mut updated = 0usize;
+    let mut added = 0usize;
+    for inc in incoming {
+        if !inc.is_request() {
+            if !existing
+                .iter()
+                .any(|e| !e.is_request() && e.name == inc.name)
+            {
+                existing.push(inc);
+            }
+            continue;
+        }
+        let inc_m = inc.method_str().to_uppercase();
+        let inc_path = crate::mock_server::extract_route_path(inc.url_str());
+        if let Some(ex) = existing.iter_mut().find(|e| {
+            e.is_request()
+                && e.method_str().to_uppercase() == inc_m
+                && crate::mock_server::extract_route_path(e.url_str()) == inc_path
+        }) {
+            ex.url = inc.url;
+            if ex.docs.as_deref().unwrap_or("").is_empty() {
+                ex.docs = inc.docs;
+            }
+            if ex.saved_example.as_deref().unwrap_or("").is_empty() {
+                ex.saved_example = inc.saved_example;
+            }
+            if ex.auth.is_none() {
+                ex.auth = inc.auth;
+            }
+            updated += 1;
+        } else {
+            existing.push(inc);
+            added += 1;
+        }
+    }
+    (updated, added)
+}
+
+/// Runtime OpenAPI Response Contract Validator (#260):
+/// checks missing required fields and basic JSON type drift against an OpenAPI/JSON Schema object.
+pub fn validate_response_against_schema(response_json: &Value, schema: &Value) -> Vec<String> {
+    let mut violations = Vec::new();
+    validate_schema_node(response_json, schema, "$", &mut violations, 0);
+    violations
+}
+
+fn validate_schema_node(
+    val: &Value,
+    schema: &Value,
+    path: &str,
+    violations: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Some(sobj) = schema.as_object() else {
+        return;
+    };
+    if let Some(t) = sobj.get("type").and_then(|v| v.as_str()) {
+        let ok = match t {
+            "object" => val.is_object(),
+            "array" => val.is_array(),
+            "string" => val.is_string(),
+            "integer" => val.is_i64() || val.is_u64(),
+            "number" => val.is_number(),
+            "boolean" => val.is_boolean(),
+            "null" => val.is_null(),
+            _ => true,
+        };
+        if !ok {
+            violations.push(format!("{path}: 期望类型 `{t}`，实际值不匹配"));
+            return;
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(req) = sobj.get("required").and_then(|v| v.as_array()) {
+            for r in req.iter().filter_map(|x| x.as_str()) {
+                if !obj.contains_key(r) {
+                    violations.push(format!("{path}.{r}: 缺少必选字段"));
+                }
+            }
+        }
+        if let Some(props) = sobj.get("properties").and_then(|v| v.as_object()) {
+            for (k, sub_schema) in props {
+                if let Some(sub_val) = obj.get(k) {
+                    validate_schema_node(
+                        sub_val,
+                        sub_schema,
+                        &format!("{path}.{k}"),
+                        violations,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    } else if let Some(arr) = val.as_array()
+        && let Some(item_schema) = sobj.get("items")
+    {
+        for (idx, item) in arr.iter().take(16).enumerate() {
+            validate_schema_node(
+                item,
+                item_schema,
+                &format!("{path}[{idx}]"),
+                violations,
+                depth + 1,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

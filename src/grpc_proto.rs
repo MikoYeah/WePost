@@ -824,8 +824,19 @@ pub fn skip_wire_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<()
 // ---------------------------------------------------------------------------
 
 pub fn parse_file_descriptor_proto(bytes: &[u8], schema: &mut ProtoSchema) -> Result<(), String> {
+    let _ = parse_file_descriptor_proto_with_deps(bytes, schema)?;
+    Ok(())
+}
+
+/// Parses a `google.protobuf.FileDescriptorProto` into `schema` and returns its
+/// imported `dependency` filenames (field 3) so Server Reflection can recursively fetch them.
+pub fn parse_file_descriptor_proto_with_deps(
+    bytes: &[u8],
+    schema: &mut ProtoSchema,
+) -> Result<Vec<String>, String> {
     let mut pos = 0usize;
     let mut package = String::new();
+    let mut dependencies: Vec<String> = Vec::new();
     let mut raw_messages: Vec<Vec<u8>> = Vec::new();
     let mut raw_enums: Vec<Vec<u8>> = Vec::new();
     let mut raw_services: Vec<Vec<u8>> = Vec::new();
@@ -838,6 +849,13 @@ pub fn parse_file_descriptor_proto(bytes: &[u8], schema: &mut ProtoSchema) -> Re
             (2, 2) => {
                 let b = read_length_delimited(bytes, &mut pos)?;
                 package = String::from_utf8_lossy(b).to_string();
+            }
+            (3, 2) => {
+                let b = read_length_delimited(bytes, &mut pos)?;
+                let dep = String::from_utf8_lossy(b).to_string();
+                if !dep.is_empty() {
+                    dependencies.push(dep);
+                }
             }
             (4, 2) => raw_messages.push(read_length_delimited(bytes, &mut pos)?.to_vec()),
             (5, 2) => raw_enums.push(read_length_delimited(bytes, &mut pos)?.to_vec()),
@@ -856,7 +874,7 @@ pub fn parse_file_descriptor_proto(bytes: &[u8], schema: &mut ProtoSchema) -> Re
         parse_service_descriptor(&sb, &package, schema)?;
     }
     schema.finalize();
-    Ok(())
+    Ok(dependencies)
 }
 
 fn parse_enum_descriptor(
@@ -1098,6 +1116,575 @@ fn parse_service_descriptor(
 }
 
 // ---------------------------------------------------------------------------
+// Proto3 Well-Known Types (WKT) Canonical JSON <-> Wire Codec
+// ---------------------------------------------------------------------------
+
+fn canonical_wkt_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().trim_start_matches('.') {
+        "google.protobuf.Timestamp" => Some("google.protobuf.Timestamp"),
+        "google.protobuf.Duration" => Some("google.protobuf.Duration"),
+        "google.protobuf.Empty" => Some("google.protobuf.Empty"),
+        "google.protobuf.FieldMask" => Some("google.protobuf.FieldMask"),
+        "google.protobuf.Any" => Some("google.protobuf.Any"),
+        "google.protobuf.Struct" => Some("google.protobuf.Struct"),
+        "google.protobuf.Value" => Some("google.protobuf.Value"),
+        "google.protobuf.ListValue" => Some("google.protobuf.ListValue"),
+        "google.protobuf.DoubleValue" => Some("google.protobuf.DoubleValue"),
+        "google.protobuf.FloatValue" => Some("google.protobuf.FloatValue"),
+        "google.protobuf.Int64Value" => Some("google.protobuf.Int64Value"),
+        "google.protobuf.UInt64Value" => Some("google.protobuf.UInt64Value"),
+        "google.protobuf.Int32Value" => Some("google.protobuf.Int32Value"),
+        "google.protobuf.UInt32Value" => Some("google.protobuf.UInt32Value"),
+        "google.protobuf.BoolValue" => Some("google.protobuf.BoolValue"),
+        "google.protobuf.StringValue" => Some("google.protobuf.StringValue"),
+        "google.protobuf.BytesValue" => Some("google.protobuf.BytesValue"),
+        _ => None,
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+fn parse_rfc3339_timestamp(s: &str) -> Result<(i64, i32), String> {
+    let t = s.trim();
+    let (date_part, rest) = t
+        .split_once('T')
+        .or_else(|| t.split_once('t'))
+        .ok_or_else(|| format!("无效 RFC3339 Timestamp: {s}"))?;
+    let mut dp = date_part.split('-');
+    let year: i64 = dp
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| format!("无效年份: {s}"))?;
+    let month: u32 = dp
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| format!("无效月份: {s}"))?;
+    let day: u32 = dp
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| format!("无效日期: {s}"))?;
+
+    let (time_frac, tz_offset_secs) =
+        if let Some(stripped) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (stripped, 0i64)
+        } else if let Some(idx) = rest.rfind(['+', '-']) {
+            let sign = if &rest[idx..idx + 1] == "+" {
+                1i64
+            } else {
+                -1i64
+            };
+            let tz = &rest[idx + 1..];
+            let (th, tm) = tz.split_once(':').unwrap_or((tz, "0"));
+            let h: i64 = th.parse().unwrap_or(0);
+            let m: i64 = tm.parse().unwrap_or(0);
+            (&rest[..idx], sign * (h * 3600 + m * 60))
+        } else {
+            (rest, 0i64)
+        };
+
+    let (hms, frac) = time_frac.split_once('.').unwrap_or((time_frac, ""));
+    let mut tp = hms.split(':');
+    let hour: i64 = tp.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let min: i64 = tp.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let sec: i64 = tp.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let nanos: i32 = if frac.is_empty() {
+        0
+    } else {
+        let digits: String = frac.chars().take(9).collect();
+        let padded = format!("{digits:0<9}");
+        padded.parse::<i32>().unwrap_or(0)
+    };
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
+    Ok((secs, nanos))
+}
+
+fn format_rfc3339_timestamp(secs: i64, nanos: i32) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    if nanos == 0 {
+        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    } else {
+        let frac = format!("{:09}", nanos.abs());
+        let trimmed = frac.trim_end_matches('0');
+        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{trimmed}Z")
+    }
+}
+
+fn parse_duration_str(s: &str) -> Result<(i64, i32), String> {
+    let t = s.trim();
+    let body = t
+        .strip_suffix('s')
+        .ok_or_else(|| format!("无效 Protobuf Duration（必须以 s 结尾）: {s}"))?;
+    let neg = body.starts_with('-');
+    let unsigned = body.trim_start_matches(['-', '+']);
+    let (sec_s, frac_s) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let sec_abs: i64 = if sec_s.is_empty() {
+        0
+    } else {
+        sec_s
+            .parse::<i64>()
+            .map_err(|_| format!("无效 Duration 秒数: {s}"))?
+    };
+    let nanos_abs: i32 = if frac_s.is_empty() {
+        0
+    } else {
+        let digits: String = frac_s.chars().take(9).collect();
+        format!("{digits:0<9}").parse::<i32>().unwrap_or(0)
+    };
+    if neg {
+        Ok((-sec_abs, -nanos_abs))
+    } else {
+        Ok((sec_abs, nanos_abs))
+    }
+}
+
+fn format_duration_str(secs: i64, nanos: i32) -> String {
+    let neg = secs < 0 || nanos < 0;
+    let sign = if neg { "-" } else { "" };
+    let sa = secs.abs();
+    let na = nanos.abs();
+    if na == 0 {
+        format!("{sign}{sa}s")
+    } else {
+        let frac = format!("{na:09}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{sign}{sa}.{trimmed}s")
+    }
+}
+
+fn encode_wkt_value(v: &Value, depth: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    if depth >= MAX_WIRE_DEPTH {
+        return Err("Protobuf Value 嵌套过深".to_string());
+    }
+    match v {
+        Value::Null => {
+            encode_tag(1, 0, out);
+            encode_varint(0, out);
+        }
+        Value::Number(n) => {
+            encode_tag(2, 1, out);
+            out.extend_from_slice(&n.as_f64().unwrap_or(0.0).to_le_bytes());
+        }
+        Value::String(s) => encode_string_field(3, s, out),
+        Value::Bool(b) => {
+            encode_tag(4, 0, out);
+            encode_varint(u64::from(*b), out);
+        }
+        Value::Object(map) => {
+            let mut sub = Vec::new();
+            encode_wkt_struct(map, depth + 1, &mut sub)?;
+            encode_bytes_field(5, &sub, out);
+        }
+        Value::Array(arr) => {
+            let mut sub = Vec::new();
+            for item in arr {
+                let mut vb = Vec::new();
+                encode_wkt_value(item, depth + 1, &mut vb)?;
+                encode_bytes_field(1, &vb, &mut sub);
+            }
+            encode_bytes_field(6, &sub, out);
+        }
+    }
+    Ok(())
+}
+
+fn encode_wkt_struct(
+    map: &Map<String, Value>,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    for (k, v) in map {
+        let mut entry = Vec::new();
+        encode_string_field(1, k, &mut entry);
+        let mut vb = Vec::new();
+        encode_wkt_value(v, depth + 1, &mut vb)?;
+        encode_bytes_field(2, &vb, &mut entry);
+        encode_bytes_field(1, &entry, out);
+    }
+    Ok(())
+}
+
+fn decode_wkt_value(bytes: &[u8], depth: usize) -> Result<Value, String> {
+    if depth >= MAX_WIRE_DEPTH {
+        return Err("Protobuf Value 解码嵌套过深".to_string());
+    }
+    let mut pos = 0usize;
+    let mut result = Value::Null;
+    while pos < bytes.len() {
+        let tag = decode_varint(bytes, &mut pos)?;
+        match (tag >> 3, tag & 0x7) {
+            (1, 0) => {
+                let _ = decode_varint(bytes, &mut pos)?;
+                result = Value::Null;
+            }
+            (2, 1) => {
+                let b = read_fixed_8(bytes, &mut pos)?;
+                result = serde_json::json!(f64::from_le_bytes(b));
+            }
+            (3, 2) => {
+                let b = read_length_delimited(bytes, &mut pos)?;
+                result = Value::String(String::from_utf8_lossy(b).to_string());
+            }
+            (4, 0) => {
+                result = Value::Bool(decode_varint(bytes, &mut pos)? != 0);
+            }
+            (5, 2) => {
+                let b = read_length_delimited(bytes, &mut pos)?;
+                result = decode_wkt_struct(b, depth + 1)?;
+            }
+            (6, 2) => {
+                let b = read_length_delimited(bytes, &mut pos)?;
+                result = decode_wkt_list_value(b, depth + 1)?;
+            }
+            _ => skip_wire_field(bytes, &mut pos, tag & 0x7)?,
+        }
+    }
+    Ok(result)
+}
+
+fn decode_wkt_struct(bytes: &[u8], depth: usize) -> Result<Value, String> {
+    let mut pos = 0usize;
+    let mut obj = Map::new();
+    while pos < bytes.len() {
+        let tag = decode_varint(bytes, &mut pos)?;
+        match (tag >> 3, tag & 0x7) {
+            (1, 2) => {
+                let entry = read_length_delimited(bytes, &mut pos)?;
+                let mut ep = 0usize;
+                let mut k = String::new();
+                let mut v = Value::Null;
+                while ep < entry.len() {
+                    let et = decode_varint(entry, &mut ep)?;
+                    match (et >> 3, et & 0x7) {
+                        (1, 2) => {
+                            k = String::from_utf8_lossy(read_length_delimited(entry, &mut ep)?)
+                                .to_string();
+                        }
+                        (2, 2) => {
+                            v = decode_wkt_value(
+                                read_length_delimited(entry, &mut ep)?,
+                                depth + 1,
+                            )?;
+                        }
+                        _ => skip_wire_field(entry, &mut ep, et & 0x7)?,
+                    }
+                }
+                obj.insert(k, v);
+            }
+            _ => skip_wire_field(bytes, &mut pos, tag & 0x7)?,
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
+fn decode_wkt_list_value(bytes: &[u8], depth: usize) -> Result<Value, String> {
+    let mut pos = 0usize;
+    let mut arr = Vec::new();
+    while pos < bytes.len() {
+        let tag = decode_varint(bytes, &mut pos)?;
+        match (tag >> 3, tag & 0x7) {
+            (1, 2) => {
+                let vb = read_length_delimited(bytes, &mut pos)?;
+                arr.push(decode_wkt_value(vb, depth + 1)?);
+            }
+            _ => skip_wire_field(bytes, &mut pos, tag & 0x7)?,
+        }
+    }
+    Ok(Value::Array(arr))
+}
+
+fn encode_wkt_message(
+    wkt: &str,
+    val: &Value,
+    schema: &ProtoSchema,
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    match wkt {
+        "google.protobuf.Empty" => Ok(()),
+        "google.protobuf.Timestamp" => {
+            let (secs, nanos) = if let Some(s) = val.as_str() {
+                parse_rfc3339_timestamp(s)?
+            } else if let Some(obj) = val.as_object() {
+                (
+                    obj.get("seconds").map(json_as_i64).unwrap_or(0),
+                    obj.get("nanos").map(json_as_i64).unwrap_or(0) as i32,
+                )
+            } else {
+                return Err("Timestamp 期望 RFC3339 字符串或 {seconds, nanos} 对象".to_string());
+            };
+            if secs != 0 {
+                encode_tag(1, 0, out);
+                encode_varint(secs as u64, out);
+            }
+            if nanos != 0 {
+                encode_tag(2, 0, out);
+                encode_varint(nanos as i64 as u64, out);
+            }
+            Ok(())
+        }
+        "google.protobuf.Duration" => {
+            let (secs, nanos) = if let Some(s) = val.as_str() {
+                parse_duration_str(s)?
+            } else if let Some(obj) = val.as_object() {
+                (
+                    obj.get("seconds").map(json_as_i64).unwrap_or(0),
+                    obj.get("nanos").map(json_as_i64).unwrap_or(0) as i32,
+                )
+            } else {
+                return Err("Duration 期望 \"3.5s\" 字符串或 {seconds, nanos} 对象".to_string());
+            };
+            if secs != 0 {
+                encode_tag(1, 0, out);
+                encode_varint(secs as u64, out);
+            }
+            if nanos != 0 {
+                encode_tag(2, 0, out);
+                encode_varint(nanos as i64 as u64, out);
+            }
+            Ok(())
+        }
+        "google.protobuf.FieldMask" => {
+            if let Some(s) = val.as_str() {
+                for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    encode_string_field(1, p, out);
+                }
+            } else if let Some(arr) = val.get("paths").and_then(|v| v.as_array()) {
+                for p in arr.iter().filter_map(|x| x.as_str()) {
+                    encode_string_field(1, p, out);
+                }
+            }
+            Ok(())
+        }
+        "google.protobuf.Value" => encode_wkt_value(val, depth, out),
+        "google.protobuf.Struct" => {
+            if let Some(obj) = val.as_object() {
+                encode_wkt_struct(obj, depth, out)?;
+            }
+            Ok(())
+        }
+        "google.protobuf.ListValue" => {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    let mut vb = Vec::new();
+                    encode_wkt_value(item, depth + 1, &mut vb)?;
+                    encode_bytes_field(1, &vb, out);
+                }
+            }
+            Ok(())
+        }
+        "google.protobuf.Any" => {
+            let Some(obj) = val.as_object() else {
+                return Err("Any 期望包含 @type 的 JSON 对象".to_string());
+            };
+            let type_url = obj
+                .get("@type")
+                .or_else(|| obj.get("type_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !type_url.is_empty() {
+                encode_string_field(1, type_url, out);
+            }
+            let type_name = type_url.rsplit('/').next().unwrap_or(type_url);
+            if let Some(inner_b64) = obj.get("value").and_then(|v| v.as_str())
+                && obj.len() <= 2
+                && let Ok(raw) = base64_decode(inner_b64)
+            {
+                encode_bytes_field(2, &raw, out);
+            } else if !type_name.is_empty() {
+                let mut inner_bytes = Vec::new();
+                if canonical_wkt_name(type_name).is_some()
+                    && let Some(inner_v) = obj.get("value")
+                {
+                    encode_message_value(inner_v, type_name, schema, depth + 1, &mut inner_bytes)?;
+                } else {
+                    encode_message_value(val, type_name, schema, depth + 1, &mut inner_bytes)?;
+                }
+                if !inner_bytes.is_empty() {
+                    encode_bytes_field(2, &inner_bytes, out);
+                }
+            }
+            Ok(())
+        }
+        "google.protobuf.DoubleValue" => {
+            encode_single_field(1, &ProtoType::Double, val, schema, depth, out)
+        }
+        "google.protobuf.FloatValue" => {
+            encode_single_field(1, &ProtoType::Float, val, schema, depth, out)
+        }
+        "google.protobuf.Int64Value" => {
+            encode_single_field(1, &ProtoType::Int64, val, schema, depth, out)
+        }
+        "google.protobuf.UInt64Value" => {
+            encode_single_field(1, &ProtoType::Uint64, val, schema, depth, out)
+        }
+        "google.protobuf.Int32Value" => {
+            encode_single_field(1, &ProtoType::Int32, val, schema, depth, out)
+        }
+        "google.protobuf.UInt32Value" => {
+            encode_single_field(1, &ProtoType::Uint32, val, schema, depth, out)
+        }
+        "google.protobuf.BoolValue" => {
+            encode_single_field(1, &ProtoType::Bool, val, schema, depth, out)
+        }
+        "google.protobuf.StringValue" => {
+            encode_single_field(1, &ProtoType::String, val, schema, depth, out)
+        }
+        "google.protobuf.BytesValue" => {
+            encode_single_field(1, &ProtoType::Bytes, val, schema, depth, out)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn decode_wkt_message(
+    wkt: &str,
+    bytes: &[u8],
+    schema: &ProtoSchema,
+    depth: usize,
+) -> Result<Value, String> {
+    match wkt {
+        "google.protobuf.Empty" => Ok(Value::Object(Map::new())),
+        "google.protobuf.Timestamp" | "google.protobuf.Duration" => {
+            let mut pos = 0usize;
+            let mut secs = 0i64;
+            let mut nanos = 0i32;
+            while pos < bytes.len() {
+                let tag = decode_varint(bytes, &mut pos)?;
+                match (tag >> 3, tag & 0x7) {
+                    (1, 0) => secs = decode_varint(bytes, &mut pos)? as i64,
+                    (2, 0) => nanos = decode_varint(bytes, &mut pos)? as i32,
+                    _ => skip_wire_field(bytes, &mut pos, tag & 0x7)?,
+                }
+            }
+            if wkt == "google.protobuf.Timestamp" {
+                Ok(Value::String(format_rfc3339_timestamp(secs, nanos)))
+            } else {
+                Ok(Value::String(format_duration_str(secs, nanos)))
+            }
+        }
+        "google.protobuf.FieldMask" => {
+            let mut pos = 0usize;
+            let mut paths = Vec::new();
+            while pos < bytes.len() {
+                let tag = decode_varint(bytes, &mut pos)?;
+                match (tag >> 3, tag & 0x7) {
+                    (1, 2) => {
+                        let b = read_length_delimited(bytes, &mut pos)?;
+                        paths.push(String::from_utf8_lossy(b).to_string());
+                    }
+                    _ => skip_wire_field(bytes, &mut pos, tag & 0x7)?,
+                }
+            }
+            Ok(Value::String(paths.join(",")))
+        }
+        "google.protobuf.Value" => decode_wkt_value(bytes, depth),
+        "google.protobuf.Struct" => decode_wkt_struct(bytes, depth),
+        "google.protobuf.ListValue" => decode_wkt_list_value(bytes, depth),
+        "google.protobuf.Any" => {
+            let mut pos = 0usize;
+            let mut type_url = String::new();
+            let mut raw_val: Vec<u8> = Vec::new();
+            while pos < bytes.len() {
+                let tag = decode_varint(bytes, &mut pos)?;
+                match (tag >> 3, tag & 0x7) {
+                    (1, 2) => {
+                        type_url = String::from_utf8_lossy(read_length_delimited(bytes, &mut pos)?)
+                            .to_string();
+                    }
+                    (2, 2) => {
+                        raw_val = read_length_delimited(bytes, &mut pos)?.to_vec();
+                    }
+                    _ => skip_wire_field(bytes, &mut pos, tag & 0x7)?,
+                }
+            }
+            let type_name = type_url.rsplit('/').next().unwrap_or(&type_url);
+            let mut out = Map::new();
+            out.insert("@type".to_string(), Value::String(type_url.clone()));
+            if let Some(wkt_inner) = canonical_wkt_name(type_name) {
+                let decoded = decode_wkt_message(wkt_inner, &raw_val, schema, depth + 1)?;
+                out.insert("value".to_string(), decoded);
+            } else if let Some(msg) = schema.resolve_message(type_name) {
+                if let Value::Object(inner_map) =
+                    decode_typed_message(&raw_val, msg, schema, depth + 1)?
+                {
+                    for (k, v) in inner_map {
+                        out.insert(k, v);
+                    }
+                }
+            } else if !raw_val.is_empty() {
+                out.insert("value".to_string(), Value::String(base64_encode(&raw_val)));
+            }
+            Ok(Value::Object(out))
+        }
+        "google.protobuf.DoubleValue"
+        | "google.protobuf.FloatValue"
+        | "google.protobuf.Int64Value"
+        | "google.protobuf.UInt64Value"
+        | "google.protobuf.Int32Value"
+        | "google.protobuf.UInt32Value"
+        | "google.protobuf.BoolValue"
+        | "google.protobuf.StringValue"
+        | "google.protobuf.BytesValue" => {
+            let ft = match wkt {
+                "google.protobuf.DoubleValue" => ProtoType::Double,
+                "google.protobuf.FloatValue" => ProtoType::Float,
+                "google.protobuf.Int64Value" => ProtoType::Int64,
+                "google.protobuf.UInt64Value" => ProtoType::Uint64,
+                "google.protobuf.Int32Value" => ProtoType::Int32,
+                "google.protobuf.UInt32Value" => ProtoType::Uint32,
+                "google.protobuf.BoolValue" => ProtoType::Bool,
+                "google.protobuf.StringValue" => ProtoType::String,
+                _ => ProtoType::Bytes,
+            };
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let tag = decode_varint(bytes, &mut pos)?;
+                let wire_type = tag & 0x7;
+                if (tag >> 3) == 1 {
+                    return decode_single_value(bytes, &mut pos, wire_type, &ft, schema, depth + 1);
+                }
+                skip_wire_field(bytes, &mut pos, wire_type)?;
+            }
+            Ok(match ft {
+                ProtoType::Bool => Value::Bool(false),
+                ProtoType::String | ProtoType::Bytes => Value::String(String::new()),
+                ProtoType::Double | ProtoType::Float => serde_json::json!(0.0),
+                _ => serde_json::json!(0),
+            })
+        }
+        _ => decode_schemaless_message(bytes, depth),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dynamic JSON <-> Protobuf Wire Encoding / Decoding
 // ---------------------------------------------------------------------------
 
@@ -1120,6 +1707,9 @@ fn encode_message_value(
 ) -> Result<(), String> {
     if depth >= MAX_WIRE_DEPTH {
         return Err("Protobuf 消息嵌套超过最大深度限制".to_string());
+    }
+    if let Some(wkt) = canonical_wkt_name(msg_type) {
+        return encode_wkt_message(wkt, val, schema, depth, out);
     }
     let Some(obj) = val.as_object() else {
         return Err(format!("Protobuf 消息 {msg_type} 期望 JSON 对象"));
@@ -1321,10 +1911,13 @@ pub fn decode_wire_to_json(
     msg_type: Option<&str>,
     schema: &ProtoSchema,
 ) -> Result<Value, String> {
-    if let Some(mt) = msg_type
-        && let Some(msg) = schema.resolve_message(mt)
-    {
-        return decode_typed_message(bytes, msg, schema, 0);
+    if let Some(mt) = msg_type {
+        if let Some(wkt) = canonical_wkt_name(mt) {
+            return decode_wkt_message(wkt, bytes, schema, 0);
+        }
+        if let Some(msg) = schema.resolve_message(mt) {
+            return decode_typed_message(bytes, msg, schema, 0);
+        }
     }
     decode_schemaless_message(bytes, 0)
 }
@@ -1480,7 +2073,9 @@ fn decode_single_value(
         }
         (ProtoType::Message(mn), 2) => {
             let sub = read_length_delimited(bytes, pos)?;
-            if let Some(sub_msg) = schema.resolve_message(mn) {
+            if let Some(wkt) = canonical_wkt_name(mn) {
+                decode_wkt_message(wkt, sub, schema, depth)
+            } else if let Some(sub_msg) = schema.resolve_message(mn) {
                 decode_typed_message(sub, sub_msg, schema, depth)
             } else {
                 decode_schemaless_message(sub, depth)
@@ -1656,4 +2251,103 @@ pub fn grpc_status_name(code: i32) -> &'static str {
         16 => "UNAUTHENTICATED",
         _ => "UNKNOWN_STATUS",
     }
+}
+
+/// Encode a gRPC frame with optional gzip compression (`grpc-encoding: gzip`) (#033).
+pub fn encode_grpc_frame_compressed(payload: &[u8], gzip: bool) -> Result<Vec<u8>, String> {
+    if !gzip {
+        return Ok(encode_grpc_frame(payload));
+    }
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(payload)
+        .map_err(|e| format!("gRPC gzip 压缩失败: {e}"))?;
+    let gz = enc
+        .finish()
+        .map_err(|e| format!("gRPC gzip 完成失败: {e}"))?;
+    let mut frame = Vec::with_capacity(5 + gz.len());
+    frame.push(1);
+    frame.extend_from_slice(&(gz.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&gz);
+    Ok(frame)
+}
+
+/// Format a standard gRPC `grpc-timeout` header value (e.g. `30S` or `5000m`) (#032).
+pub fn format_grpc_timeout_header(timeout_ms: u64) -> String {
+    let ms = timeout_ms.max(1);
+    if ms.is_multiple_of(1000) {
+        format!("{}S", ms / 1000)
+    } else {
+        format!("{ms}m")
+    }
+}
+
+/// Decode `grpc-status-details-bin` (Base64 `google.rpc.Status { code=1, message=2, details=3 }`) (#035).
+pub fn decode_grpc_status_details_bin(b64: &str) -> Result<Value, String> {
+    let raw = base64_decode(b64.trim()).map_err(|e| format!("Base64 解码失败: {e}"))?;
+    let mut pos = 0usize;
+    let mut code = 0i32;
+    let mut message = String::new();
+    let mut details = Vec::new();
+    let empty_schema = ProtoSchema::default();
+    while pos < raw.len() {
+        let tag = decode_varint(&raw, &mut pos)?;
+        match (tag >> 3, tag & 0x7) {
+            (1, 0) => code = decode_varint(&raw, &mut pos)? as i32,
+            (2, 2) => {
+                message =
+                    String::from_utf8_lossy(read_length_delimited(&raw, &mut pos)?).to_string();
+            }
+            (3, 2) => {
+                let any_bytes = read_length_delimited(&raw, &mut pos)?;
+                let decoded =
+                    decode_wkt_message("google.protobuf.Any", any_bytes, &empty_schema, 0)
+                        .unwrap_or_else(|_| Value::String(base64_encode(any_bytes)));
+                details.push(decoded);
+            }
+            _ => skip_wire_field(&raw, &mut pos, tag & 0x7)?,
+        }
+    }
+    Ok(serde_json::json!({
+        "code": code,
+        "statusName": grpc_status_name(code),
+        "message": message,
+        "details": details,
+    }))
+}
+
+/// Parse `.proto` content with multiple `-I` import search paths (#034).
+pub fn parse_proto_to_schema_with_search_paths(
+    content: &str,
+    search_paths: &[PathBuf],
+) -> ProtoSchema {
+    let normalized = content.replace("import public ", "import ");
+    let mut schema = parse_proto_to_schema(&normalized, search_paths.first().map(|p| p.as_path()));
+    for line in normalized.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("import ") {
+            let imp = rest
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            for dir in search_paths.iter().skip(1) {
+                let candidate = dir.join(imp);
+                if candidate.is_file()
+                    && let Ok(sub_content) = std::fs::read_to_string(&candidate)
+                {
+                    let sub_schema = parse_proto_to_schema(&sub_content, candidate.parent());
+                    schema.messages.extend(sub_schema.messages);
+                    schema.enums.extend(sub_schema.enums);
+                    schema.methods.extend(sub_schema.methods);
+                    break;
+                }
+            }
+        }
+    }
+    schema.finalize();
+    schema
 }

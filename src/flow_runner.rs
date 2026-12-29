@@ -1,7 +1,11 @@
-use crate::http_engine::{execute_request_with_options, extract_set_cookies, resolve_template};
+use crate::http_engine::{
+    execute_request_with_options, extract_set_cookies, resolve_effective_auth, resolve_template,
+};
 use crate::model::{CookieRecord, EnvConfig, ProxyConfig, TreeNode};
 use crate::plugins::{InstalledPlugin, execute_plugin_node};
-use crate::script_engine::{apply_added_headers, run_script};
+use crate::script_engine::{
+    AssertionResult, apply_pre_script_mutations, run_pre_script_with_request, run_script,
+};
 use std::collections::HashMap;
 use std::sync::{
     Arc,
@@ -33,6 +37,8 @@ pub struct FlowStepResult {
     pub skipped: bool,
     pub assertions_passed: usize,
     pub assertions_total: usize,
+    pub assertions: Vec<AssertionResult>,
+    pub logs: Vec<String>,
     pub extracted_vars: Vec<(String, String)>,
     pub error: Option<String>,
 }
@@ -342,6 +348,8 @@ pub async fn execute_flow_cancellable(
                 skipped: false,
                 assertions_passed: 0,
                 assertions_total: 0,
+                assertions: vec![],
+                logs: vec![],
                 extracted_vars: vec![],
                 error: Some("接口节点不存在".to_string()),
             });
@@ -368,6 +376,8 @@ pub async fn execute_flow_cancellable(
                     skipped: true,
                     assertions_passed: 0,
                     assertions_total: 0,
+                    assertions: vec![],
+                    logs: vec![],
                     extracted_vars: vec![],
                     error: Some(format!("条件不满足跳过: {}", step.condition)),
                 });
@@ -391,27 +401,34 @@ pub async fn execute_flow_cancellable(
             }
 
             let mut node = orig_node.clone();
+            if let Some((eff_auth, _)) = resolve_effective_auth(&node, &all_nodes) {
+                node.auth = Some(eff_auth);
+            }
             let mut extracted: Vec<(String, String)> = Vec::new();
             let mut pre_script_errors: Vec<String> = Vec::new();
+            let mut step_logs: Vec<String> = Vec::new();
+            let mut step_assertions: Vec<AssertionResult> = Vec::new();
 
-            // Pre-request script
+            // Pre-request script (with full request read/write access)
             if let Some(pre) = node.pre_script.as_deref()
                 && !pre.trim().is_empty()
             {
-                let pre_res = run_script(pre, &live_env.vars, None);
+                let pre_res = run_pre_script_with_request(pre, &live_env.vars, &node);
                 pre_script_errors = collect_script_errors(&pre_res.logs);
-                for (k, v) in pre_res.env_updates {
+                step_logs.extend(pre_res.logs.clone());
+                step_assertions.extend(pre_res.assertions.clone());
+                for (k, v) in &pre_res.env_updates {
                     match v {
                         Some(val) => {
                             live_env.vars.insert(k.clone(), val.clone());
-                            extracted.push((k, val));
+                            extracted.push((k.clone(), val.clone()));
                         }
                         None => {
-                            live_env.vars.remove(&k);
+                            live_env.vars.remove(k);
                         }
                     }
                 }
-                apply_added_headers(&mut node.headers, &pre_res.added_headers);
+                apply_pre_script_mutations(&mut node, &pre_res);
             }
 
             let exec = if node.method_str().eq_ignore_ascii_case("PLUGIN") {
@@ -421,6 +438,45 @@ pub async fn execute_flow_cancellable(
                     live_env.vars.clone(),
                     proxy_mode.clone(),
                     proxy_config.clone(),
+                )
+                .await
+            } else if node.method_str().eq_ignore_ascii_case("GRPC") {
+                let raw_url = resolve_template(node.url_str(), &live_env.vars);
+                let svc_method = node
+                    .params
+                    .iter()
+                    .find(|p| p.key == "grpc_method" || p.key == "method")
+                    .map(|p| resolve_template(&p.value, &live_env.vars))
+                    .unwrap_or_default();
+                let proto_path = node
+                    .params
+                    .iter()
+                    .find(|p| p.key == "grpc_proto")
+                    .map(|p| resolve_template(&p.value, &live_env.vars))
+                    .filter(|s| !s.trim().is_empty());
+                let plaintext = raw_url.starts_with("http://");
+                let hdrs: Vec<(String, String)> = node
+                    .headers
+                    .iter()
+                    .filter(|h| h.enabled && !h.key.trim().is_empty())
+                    .map(|h| {
+                        (
+                            resolve_template(&h.key, &live_env.vars),
+                            resolve_template(&h.value, &live_env.vars),
+                        )
+                    })
+                    .collect();
+                let body = resolve_template(node.body_str(), &live_env.vars);
+                crate::grpc_engine::execute_grpc_request_with_options(
+                    raw_url,
+                    svc_method,
+                    proto_path,
+                    plaintext,
+                    hdrs,
+                    body,
+                    node.auth.clone(),
+                    live_env.vars.clone(),
+                    verify_ssl,
                 )
                 .await
             } else {
@@ -454,6 +510,8 @@ pub async fn execute_flow_cancellable(
                         assertions_total += post_res.assertions.len();
                         assertions_passed +=
                             post_res.assertions.iter().filter(|a| a.passed).count();
+                        step_assertions.extend(post_res.assertions.clone());
+                        step_logs.extend(post_res.logs.clone());
 
                         let post_errs = collect_script_errors(&post_res.logs);
                         let already_counted = post_res.assertions.iter().any(|a| {
@@ -495,6 +553,8 @@ pub async fn execute_flow_cancellable(
                         skipped: false,
                         assertions_passed,
                         assertions_total,
+                        assertions: step_assertions,
+                        logs: step_logs,
                         extracted_vars: extracted,
                         error: if passed {
                             None
@@ -522,6 +582,8 @@ pub async fn execute_flow_cancellable(
                         skipped: false,
                         assertions_passed: 0,
                         assertions_total: pre_script_errors.len(),
+                        assertions: step_assertions,
+                        logs: step_logs,
                         extracted_vars: extracted,
                         error: Some(err),
                     });
@@ -663,6 +725,65 @@ pub fn export_flow_junit_xml(suite_name: &str, results: &[FlowStepResult]) -> St
     xml
 }
 
+/// Retry & poll-until policy for a Flow Runner step (#084).
+#[derive(Debug, Clone, Default)]
+pub struct FlowRetryPolicy {
+    pub retry_count: u32,
+    pub retry_delay_ms: u64,
+    pub retry_on_status: Vec<u16>,
+    pub poll_until_condition: String,
+}
+
+impl FlowRetryPolicy {
+    pub fn should_retry(
+        &self,
+        attempt: u32,
+        status: u16,
+        passed: bool,
+        vars: &HashMap<String, String>,
+    ) -> bool {
+        if attempt >= self.retry_count {
+            return false;
+        }
+        if !self.poll_until_condition.trim().is_empty() {
+            return !eval_flow_condition(&self.poll_until_condition, vars);
+        }
+        if !self.retry_on_status.is_empty() {
+            return self.retry_on_status.contains(&status);
+        }
+        !passed
+    }
+}
+
+/// DAG branching & parallel stage metadata for a Flow step (#085).
+#[derive(Debug, Clone, Default)]
+pub struct FlowBranchRule {
+    pub on_pass_goto: Option<usize>,
+    pub on_fail_goto: Option<usize>,
+    pub parallel_group: Option<String>,
+}
+
+/// Compute the next step index given current index, pass/fail result, and optional DAG branch rule (#085).
+pub fn resolve_next_flow_step_index(
+    current_idx: usize,
+    total_steps: usize,
+    passed: bool,
+    branch: Option<&FlowBranchRule>,
+) -> Option<usize> {
+    if let Some(b) = branch {
+        let target = if passed {
+            b.on_pass_goto
+        } else {
+            b.on_fail_goto
+        };
+        if let Some(next) = target {
+            return (next < total_steps).then_some(next);
+        }
+    }
+    let next = current_idx + 1;
+    (next < total_steps).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,6 +853,7 @@ mod tests {
             http_only: false,
             same_site: None,
             expires_at: None,
+            host_only: false,
         }];
         let incoming = vec![
             CookieRecord {
@@ -744,6 +866,7 @@ mod tests {
                 http_only: true,
                 same_site: None,
                 expires_at: None,
+                host_only: false,
             },
             CookieRecord {
                 id: "3".into(),
@@ -755,6 +878,7 @@ mod tests {
                 http_only: false,
                 same_site: None,
                 expires_at: None,
+                host_only: false,
             },
         ];
         merge_flow_cookies(&mut jar, incoming);

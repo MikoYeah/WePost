@@ -56,6 +56,10 @@ pub struct AssertionResult {
 pub struct ScriptExecutionResult {
     pub env_updates: HashMap<String, Option<String>>, // Some(v) = set, None = unset
     pub added_headers: Vec<(String, String)>,
+    pub added_params: Vec<(String, String)>,
+    pub req_url_override: Option<String>,
+    pub req_method_override: Option<String>,
+    pub req_body_override: Option<String>,
     pub assertions: Vec<AssertionResult>,
     pub logs: Vec<String>,
 }
@@ -217,6 +221,11 @@ fn replace_aliases_in_code_segment(segment: &str) -> String {
         .replace("pm.response.code", "resp_status")
         .replace("pm.response.time", "resp_time")
         .replace("pm.response.text()", "resp_body")
+        .replace("pm.response.json()", "resp_body")
+        .replace("pm.test(", "assertTest(")
+        .replace("pm.request.url", "req_url")
+        .replace("pm.request.method", "req_method")
+        .replace("pm.request.body", "req_body")
 }
 
 /// Normalize JS/Postman-style aliases into Rhai-compatible syntax while preserving
@@ -568,6 +577,94 @@ pub fn run_script(
             compute_hmac_sha256(secret, msg)
         }
     });
+    engine.register_fn("sha512", |s: &str| {
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            crate::toolbox::sha512_hex(s)
+        }
+    });
+    engine.register_fn("hmacSha512", |secret: &str, msg: &str| {
+        if secret.len() > MAX_FFI_INPUT_BYTES || msg.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            crate::toolbox::hmac_sha512_hex(secret, msg)
+        }
+    });
+    engine.register_fn("urlEncode", |s: &str| {
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            crate::toolbox::url_encode(s)
+        }
+    });
+    engine.register_fn("urlDecode", |s: &str| {
+        if s.len() > MAX_FFI_INPUT_BYTES {
+            String::new()
+        } else {
+            crate::toolbox::url_decode(s).unwrap_or_else(|_| s.to_string())
+        }
+    });
+    {
+        let st = Arc::clone(&state);
+        engine.register_fn("assertTest", move |name: &str, passed: bool| {
+            if let Ok(mut s) = st.lock() {
+                push_assertion(
+                    &mut s,
+                    AssertionResult {
+                        name: name.to_string(),
+                        passed,
+                        message: if passed {
+                            "通过".to_string()
+                        } else {
+                            "断言条件为 false".to_string()
+                        },
+                    },
+                );
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        engine.register_fn("setUrl", move |url: &str| {
+            if url.len() <= 8192
+                && let Ok(mut s) = st.lock()
+            {
+                s.req_url_override = Some(url.to_string());
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        engine.register_fn("setMethod", move |method: &str| {
+            if method.len() <= 16
+                && let Ok(mut s) = st.lock()
+            {
+                s.req_method_override = Some(method.trim().to_ascii_uppercase());
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        engine.register_fn("setBody", move |body: &str| {
+            if body.len() <= MAX_FFI_INPUT_BYTES
+                && let Ok(mut s) = st.lock()
+            {
+                s.req_body_override = Some(body.to_string());
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        engine.register_fn("setParam", move |k: &str, v: &str| {
+            if !k.trim().is_empty()
+                && let Ok(mut s) = st.lock()
+                && s.added_params.len() < MAX_SCRIPT_HEADERS
+            {
+                s.added_params.push((k.trim().to_string(), v.to_string()));
+            }
+        });
+    }
     engine.register_fn("base64Encode", |s: &str| {
         if s.len() > MAX_FFI_INPUT_BYTES {
             String::new()
@@ -647,6 +744,98 @@ pub fn run_script(
     result
 }
 
+/// Compile-check a Rhai script offline and return `(line, col, message)` on syntax errors (#092).
+pub fn check_rhai_syntax_with_position(script: &str) -> Result<(), (usize, usize, String)> {
+    let engine = Engine::new();
+    engine.compile(script).map(|_| ()).map_err(|e| {
+        let pos = e.position();
+        (
+            pos.line().unwrap_or(1),
+            pos.position().unwrap_or(1),
+            e.to_string(),
+        )
+    })
+}
+
+/// Collect inherited pre/post scripts in onion order (#081):
+/// - `pre_scripts`: Collection -> Folder -> ... -> Request
+/// - `post_scripts`: Request -> ... -> Folder -> Collection
+pub fn collect_inherited_scripts(
+    node: &crate::model::TreeNode,
+    all_nodes: &[crate::model::TreeNode],
+) -> (Vec<String>, Vec<String>) {
+    let mut chain = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    chain.push(node);
+    visited.insert(node.id.as_str());
+    let mut cur_parent = node.parent_id.as_deref();
+    while let Some(pid) = cur_parent {
+        if !visited.insert(pid) {
+            break;
+        }
+        if let Some(parent) = all_nodes.iter().find(|n| n.id == pid) {
+            chain.push(parent);
+            cur_parent = parent.parent_id.as_deref();
+        } else {
+            break;
+        }
+    }
+    let pre: Vec<String> = chain
+        .iter()
+        .rev()
+        .filter_map(|n| n.pre_script.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let post: Vec<String> = chain
+        .iter()
+        .filter_map(|n| n.post_script.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (pre, post)
+}
+
+/// Bounded HTTP sub-request descriptor callable from pre/post scripts (`sendRequest`) (#082).
+#[derive(Debug, Clone)]
+pub struct ScriptSubRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// Execute up to `max_calls` bounded HTTP sub-requests asynchronously on Tokio (#082).
+pub async fn execute_script_subrequest(
+    sub: &ScriptSubRequest,
+    timeout_secs: u64,
+    verify_ssl: bool,
+) -> Result<(u16, String), String> {
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(!verify_ssl)
+        .timeout(std::time::Duration::from_secs(timeout_secs.clamp(1, 30)))
+        .build()
+        .map_err(|e| format!("构造子请求客户端失败: {e}"))?;
+    let method = reqwest::Method::from_bytes(sub.method.trim().to_uppercase().as_bytes())
+        .map_err(|e| format!("无效子请求方法: {e}"))?;
+    let mut rb = client.request(method, sub.url.trim());
+    for (k, v) in &sub.headers {
+        rb = rb.header(k.as_str(), v.as_str());
+    }
+    if let Some(ref b) = sub.body {
+        rb = rb.body(b.clone());
+    }
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("脚本子请求失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    Ok((status, text))
+}
+
 /// Apply added headers from a pre-request script onto a cloned node's header list.
 /// Strips CR/LF control characters to prevent HTTP header injection.
 pub fn apply_added_headers(headers: &mut Vec<KVItem>, added: &[(String, String)]) {
@@ -672,6 +861,54 @@ pub fn apply_added_headers(headers: &mut Vec<KVItem>, added: &[(String, String)]
             });
         }
     }
+}
+
+/// Apply all mutations from a pre-request script (`added_headers`, `added_params`, URL/method/body overrides)
+/// onto a cloned request `TreeNode`.
+pub fn apply_pre_script_mutations(node: &mut crate::model::TreeNode, res: &ScriptExecutionResult) {
+    apply_added_headers(&mut node.headers, &res.added_headers);
+    for (k, v) in &res.added_params {
+        if let Some(existing) = node.params.iter_mut().find(|p| p.key == *k) {
+            existing.value = v.clone();
+            existing.enabled = true;
+        } else {
+            node.params.push(KVItem {
+                id: crate::model::new_id(),
+                key: k.clone(),
+                value: v.clone(),
+                enabled: true,
+                description: None,
+            });
+        }
+    }
+    if let Some(url) = &res.req_url_override {
+        node.url = Some(url.clone());
+    }
+    if let Some(method) = &res.req_method_override {
+        node.method = Some(method.clone());
+    }
+    if let Some(body) = &res.req_body_override {
+        node.body = Some(body.clone());
+    }
+}
+
+/// Execute a pre-request script with full read access to `req_method`, `req_url`, `req_body`.
+pub fn run_pre_script_with_request(
+    script: &str,
+    env: &HashMap<String, String>,
+    node: &crate::model::TreeNode,
+) -> ScriptExecutionResult {
+    if script.trim().is_empty() {
+        return ScriptExecutionResult::default();
+    }
+    let prefix = format!(
+        "let req_method = {};\nlet req_url = {};\nlet req_body = {};\n",
+        serde_json::to_string(node.method_str()).unwrap_or_else(|_| "\"GET\"".to_string()),
+        serde_json::to_string(node.url_str()).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(node.body_str()).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    let combined = format!("{prefix}{script}");
+    run_script(&combined, env, None)
 }
 
 #[cfg(test)]
@@ -707,6 +944,7 @@ mod tests {
             final_url: "https://api.test".into(),
             timeline: None,
             ai_metrics: None,
+            raw_bytes: None,
             cached_pretty_lines: std::sync::Arc::new(Vec::new()),
             cached_raw_lines: std::sync::Arc::new(Vec::new()),
             cached_json: None,

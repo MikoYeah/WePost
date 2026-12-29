@@ -63,9 +63,8 @@ fn format_object_child_path(parent: &str, key: &str) -> String {
 fn format_string_preview(s: &str) -> String {
     let mut preview = String::with_capacity(s.len().min(MAX_STRING_PREVIEW_CHARS * 2) + 2);
     preview.push('"');
-    let mut taken = 0usize;
     let mut truncated = false;
-    for ch in s.chars() {
+    for (taken, ch) in s.chars().enumerate() {
         if taken >= MAX_STRING_PREVIEW_CHARS {
             truncated = true;
             break;
@@ -79,7 +78,6 @@ fn format_string_preview(s: &str) -> String {
             }
             c => preview.push(c),
         }
-        taken += 1;
     }
     if truncated {
         // Count Unicode scalar values without decoding every codepoint on multi-MB strings.
@@ -319,6 +317,61 @@ fn walk_value(
             });
         }
     }
+}
+
+/// Filter a JSON tree by keyword query, retaining matching leaf/key nodes and their ancestor paths (#187).
+pub fn filter_json_tree(root: &Value, query: &str) -> Option<Value> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(root.clone());
+    }
+    filter_json_node(root, None, &q, 0)
+}
+
+fn filter_json_node(val: &Value, key: Option<&str>, q: &str, depth: usize) -> Option<Value> {
+    if depth > MAX_TREE_DEPTH {
+        return None;
+    }
+    let key_hit = key.is_some_and(|k| k.to_ascii_lowercase().contains(q));
+    if key_hit {
+        return Some(val.clone());
+    }
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if let Some(sub) = filter_json_node(v, Some(k), q, depth + 1) {
+                    out.insert(k.clone(), sub);
+                }
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                if let Some(sub) = filter_json_node(item, None, q, depth + 1) {
+                    out.push(sub);
+                }
+            }
+            (!out.is_empty()).then_some(Value::Array(out))
+        }
+        other => {
+            let s = other
+                .as_str()
+                .map(|x| x.to_ascii_lowercase())
+                .unwrap_or_else(|| other.to_string().to_ascii_lowercase());
+            s.contains(q).then(|| other.clone())
+        }
+    }
+}
+
+/// Collect all expandable JSON paths at `depth >= max_depth` for "Collapse to depth N" (#187).
+pub fn collect_paths_to_collapse_at_depth(root: &Value, max_depth: usize) -> HashSet<String> {
+    let rows = flatten_json_tree(root, &HashSet::new(), 50_000);
+    rows.into_iter()
+        .filter(|r| r.is_expandable && r.depth >= max_depth)
+        .map(|r| r.path)
+        .collect()
 }
 
 #[cfg(test)]

@@ -189,20 +189,50 @@ impl WePostApp {
                 node.method = Some("POST".to_string());
                 node.url = Some(url.trim().to_string());
                 node.body_type = Some("json".to_string());
-                node.body = Some(
-                    serde_json::json!({
-                        "model": model.trim(),
-                        "messages": [{ "role": "user", "content": prompt }],
-                        "stream": true
-                    })
-                    .to_string(),
-                );
-                if !key.trim().is_empty() {
-                    node.auth = Some(wepost::model::AuthConfig {
-                        auth_type: "bearer".to_string(),
-                        token: Some(key.trim().to_string()),
-                        ..Default::default()
-                    });
+                let url_lower = url.trim().to_ascii_lowercase();
+                if url_lower.contains("/v1/messages") || url_lower.contains("anthropic") {
+                    node.body = Some(
+                        serde_json::json!({
+                            "model": model.trim(),
+                            "max_tokens": 2048,
+                            "messages": [{ "role": "user", "content": prompt }],
+                            "stream": true
+                        })
+                        .to_string(),
+                    );
+                    if !key.trim().is_empty() {
+                        node.headers.push(wepost::model::KVItem {
+                            id: wepost::model::new_id(),
+                            key: "x-api-key".to_string(),
+                            value: key.trim().to_string(),
+                            enabled: true,
+                            description: None,
+                        });
+                        node.headers.push(wepost::model::KVItem {
+                            id: wepost::model::new_id(),
+                            key: "anthropic-version".to_string(),
+                            value: "2023-06-01".to_string(),
+                            enabled: true,
+                            description: None,
+                        });
+                    }
+                } else {
+                    node.body = Some(
+                        serde_json::json!({
+                            "model": model.trim(),
+                            "messages": [{ "role": "user", "content": prompt }],
+                            "stream": true,
+                            "stream_options": { "include_usage": true }
+                        })
+                        .to_string(),
+                    );
+                    if !key.trim().is_empty() {
+                        node.auth = Some(wepost::model::AuthConfig {
+                            auth_type: "bearer".to_string(),
+                            token: Some(key.trim().to_string()),
+                            ..Default::default()
+                        });
+                    }
                 }
                 EvalMatrixTarget {
                     label: if label.trim().is_empty() {
@@ -392,6 +422,9 @@ impl WePostApp {
                             .truncate()
                             .child(if self.mcp_client_token.is_empty() && !tok_focused {
                                 div().child("Bearer Token (可选)").into_any_element()
+                            } else if !tok_focused && !self.mcp_client_token.trim().starts_with("{{") {
+                                let masked = "•".repeat(self.mcp_client_token.chars().count().clamp(6, 18));
+                                self.render_with_caret_el(&masked, false, cx)
                             } else {
                                 self.render_with_caret_el(&self.mcp_client_token, tok_focused, cx)
                             })
@@ -930,6 +963,12 @@ impl WePostApp {
                                     .truncate()
                                     .child(if val.is_empty() && !foc {
                                         div().child(ph.to_string()).into_any_element()
+                                    } else if matches!(field, ActiveField::AiEvalTargetKey(_))
+                                        && !foc
+                                        && !val.trim().starts_with("{{")
+                                    {
+                                        let masked = "•".repeat(val.chars().count().clamp(6, 16));
+                                        self.render_with_caret_el(&masked, false, cx)
                                     } else {
                                         self.render_with_caret_el(val, foc, cx)
                                     })

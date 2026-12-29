@@ -171,16 +171,20 @@ fn find_literal_in_line(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RxTok {
     Any,
     Digit,
     Word,
     Space,
     Lit(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
-fn tok_matches(tok: RxTok, ch: char, case_sensitive: bool) -> bool {
+fn tok_matches(tok: &RxTok, ch: char, case_sensitive: bool) -> bool {
     match tok {
         RxTok::Any => true,
         RxTok::Digit => ch.is_ascii_digit(),
@@ -188,10 +192,29 @@ fn tok_matches(tok: RxTok, ch: char, case_sensitive: bool) -> bool {
         RxTok::Space => ch.is_whitespace(),
         RxTok::Lit(expected) => {
             if case_sensitive {
-                ch == expected
+                ch == *expected
             } else {
                 ch.to_lowercase().eq(expected.to_lowercase())
             }
+        }
+        RxTok::Class { negated, ranges } => {
+            let cmp = if case_sensitive {
+                ch
+            } else {
+                ch.to_lowercase().next().unwrap_or(ch)
+            };
+            let hit = ranges.iter().any(|&(lo, hi)| {
+                let (a, b) = if case_sensitive {
+                    (lo, hi)
+                } else {
+                    (
+                        lo.to_lowercase().next().unwrap_or(lo),
+                        hi.to_lowercase().next().unwrap_or(hi),
+                    )
+                };
+                cmp >= a && cmp <= b
+            });
+            if *negated { !hit } else { hit }
         }
     }
 }
@@ -211,12 +234,35 @@ fn find_regex_lite_in_line(
         .strip_suffix('$')
         .unwrap_or(pat.strip_prefix('^').unwrap_or(pat));
 
-    // Parse simple tokens with optional quantifier (*, +, ?, {n})
+    // Parse simple tokens (including `[a-z]` / `[^...]`) with optional quantifier (*, +, ?, {n})
     let mut seq: Vec<(RxTok, usize, usize)> = Vec::new();
     let pchars: Vec<char> = inner.chars().collect();
     let mut pi = 0;
     while pi < pchars.len() {
-        let tok = if pchars[pi] == '\\' && pi + 1 < pchars.len() {
+        let tok = if pchars[pi] == '[' {
+            if let Some(rel_end) = pchars[pi + 1..].iter().position(|&c| c == ']') {
+                let mut ci = pi + 1;
+                let end_idx = pi + 1 + rel_end;
+                let negated = ci < end_idx && pchars[ci] == '^';
+                if negated {
+                    ci += 1;
+                }
+                let mut ranges = Vec::new();
+                while ci < end_idx {
+                    if ci + 2 < end_idx && pchars[ci + 1] == '-' {
+                        ranges.push((pchars[ci], pchars[ci + 2]));
+                        ci += 3;
+                    } else {
+                        ranges.push((pchars[ci], pchars[ci]));
+                        ci += 1;
+                    }
+                }
+                pi = end_idx;
+                RxTok::Class { negated, ranges }
+            } else {
+                RxTok::Lit('[')
+            }
+        } else if pchars[pi] == '\\' && pi + 1 < pchars.len() {
             pi += 1;
             match pchars[pi] {
                 'd' => RxTok::Digit,
@@ -262,6 +308,8 @@ fn find_regex_lite_in_line(
 
     let lchars: Vec<(usize, char)> = line.char_indices().collect();
 
+    // Bounded-step backtracker prevents catastrophic ReDoS on pathological patterns like `(a+)+$`
+    const MAX_RX_STEPS: usize = 20_000;
     fn match_at(
         lchars: &[(usize, char)],
         pos: usize,
@@ -269,14 +317,19 @@ fn find_regex_lite_in_line(
         si: usize,
         case_sensitive: bool,
         anchored_end: bool,
+        steps: &mut usize,
     ) -> Option<usize> {
+        *steps += 1;
+        if *steps > MAX_RX_STEPS {
+            return None;
+        }
         if si == seq.len() {
             if anchored_end && pos != lchars.len() {
                 return None;
             }
             return Some(pos);
         }
-        let (tok, min_r, max_r) = seq[si];
+        let (ref tok, min_r, max_r) = seq[si];
         let mut count = 0usize;
         let mut cur = pos;
         let cap = max_r.min(lchars.len().saturating_sub(pos));
@@ -284,8 +337,10 @@ fn find_regex_lite_in_line(
             cur += 1;
             count += 1;
         }
-        // Greedy backtrack from count down to min_r
         for try_c in (min_r..=count).rev() {
+            if *steps > MAX_RX_STEPS {
+                return None;
+            }
             if let Some(end_pos) = match_at(
                 lchars,
                 pos + try_c,
@@ -293,6 +348,7 @@ fn find_regex_lite_in_line(
                 si + 1,
                 case_sensitive,
                 anchored_end,
+                steps,
             ) {
                 return Some(end_pos);
             }
@@ -302,9 +358,17 @@ fn find_regex_lite_in_line(
 
     let start_limit = if anchored_start { 1 } else { lchars.len() };
     let mut i = 0;
-    while i < start_limit {
-        if let Some(end_i) = match_at(&lchars, i, &seq, 0, case_sensitive, anchored_end)
-            && end_i > i
+    let mut steps = 0usize;
+    while i < start_limit && steps <= MAX_RX_STEPS {
+        if let Some(end_i) = match_at(
+            &lchars,
+            i,
+            &seq,
+            0,
+            case_sensitive,
+            anchored_end,
+            &mut steps,
+        ) && end_i > i
         {
             let byte_start = lchars[i].0;
             let byte_end = lchars[end_i - 1].0 + lchars[end_i - 1].1.len_utf8();
@@ -499,9 +563,9 @@ pub fn inspect_json_line_insight(line: &str) -> Option<String> {
     None
 }
 
-/// Zero-dependency Howard Hinnant civil-from-days timestamp formatter (UTC+8).
-fn format_unix_secs_utc8(secs: i64) -> String {
-    let adjusted = secs + 8 * 3600;
+/// Zero-dependency Howard Hinnant civil-from-days timestamp formatter with configurable UTC offset (#133, #286).
+fn format_unix_secs_with_offset(secs: i64, offset_secs: i64) -> String {
+    let adjusted = secs + offset_secs;
     let days = adjusted.div_euclid(86_400);
     let rem = adjusted.rem_euclid(86_400);
     let hh = rem / 3600;
@@ -519,6 +583,15 @@ fn format_unix_secs_utc8(secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+/// Format Unix timestamp showing both local (UTC+8 default) and UTC representations (#133, #286).
+fn format_unix_secs_utc8(secs: i64) -> String {
+    format!(
+        "{} Local ({}Z)",
+        format_unix_secs_with_offset(secs, 8 * 3600),
+        format_unix_secs_with_offset(secs, 0).replace(' ', "T")
+    )
 }
 
 /// Concise Chinese semantic hint for standard HTTP status codes.
@@ -555,7 +628,7 @@ pub fn http_status_hint(status: u16) -> &'static str {
 }
 
 /// Validate JSON text and return `(1-based line, 1-based col, message)` if invalid.
-/// Tolerates `{{templateVar}}` placeholders by substituting `0` before parsing.
+/// Tolerates `{{templateVar}}` placeholders with same-length substitution to preserve column numbers.
 pub fn validate_json_syntax(body: &str) -> Option<(usize, usize, String)> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -565,22 +638,38 @@ pub fn validate_json_syntax(body: &str) -> Option<(usize, usize, String)> {
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
     let mut in_str = false;
+    let mut escaped = false;
     while i < chars.len() {
         let c = chars[i];
-        if c == '"' && (i == 0 || chars[i - 1] != '\\') {
-            in_str = !in_str;
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
             sanitized.push(c);
             i += 1;
             continue;
         }
-        if !in_str
-            && c == '{'
+        if c == '"' {
+            in_str = true;
+            sanitized.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '{'
             && i + 1 < chars.len()
             && chars[i + 1] == '{'
             && let Some(end) = (i + 2..chars.len().saturating_sub(1))
                 .find(|&j| chars[j] == '}' && chars[j + 1] == '}')
         {
+            let span_len = (end + 2) - i;
             sanitized.push('0');
+            for _ in 1..span_len {
+                sanitized.push(' ');
+            }
             i = end + 2;
             continue;
         }

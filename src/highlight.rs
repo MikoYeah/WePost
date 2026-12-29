@@ -1141,6 +1141,237 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// Bounded line-level highlight LRU cache keyed by `(line_hash, lang, is_dark, xml_in_comment, needle_hash)`.
+/// Eliminates redundant tokenization and per-token allocations on unchanged visible code lines.
+type HighlightCacheKey = (u64, u8, bool, bool, u64);
+type HighlightCacheVal = Arc<Vec<(std::ops::Range<usize>, HighlightStyle)>>;
+
+const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 4096;
+
+static HIGHLIGHT_LRU: OnceLock<
+    Mutex<std::collections::HashMap<HighlightCacheKey, HighlightCacheVal>>,
+> = OnceLock::new();
+
+fn hash_str_u64(s: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn lang_code_u8(lang: &str) -> u8 {
+    match lang {
+        "json" => 1,
+        "xml" | "html" => 2,
+        "graphql" => 3,
+        "script" | "rhai" | "js" => 4,
+        _ => 0,
+    }
+}
+
+/// Zero-copy slice-based JSON tokenizer returning `(Range<usize>, TokKind)` without allocating per-token `String`s.
+pub fn tokenize_json_ranges(line: &str) -> Vec<(std::ops::Range<usize>, u8)> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(16);
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' {
+            let start = i;
+            while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            out.push((start..i, 8)); // Plain
+        } else if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let mut look = i;
+            while look < n && (bytes[look] == b' ' || bytes[look] == b'\t') {
+                look += 1;
+            }
+            let kind = if look < n && bytes[look] == b':' {
+                0
+            } else {
+                1
+            }; // Key vs Str
+            out.push((start..i, kind));
+        } else if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            out.push((i..n, 7)); // Comment
+            break;
+        } else if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            let kind = if is_valid_json_number(&line[start..i]) {
+                2
+            } else {
+                8
+            };
+            out.push((start..i, kind));
+        } else if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+            out.push((i..i + 1, 4)); // Punct
+            i += 1;
+        } else if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < n && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            let kind = if matches!(tok, "true" | "false" | "null") {
+                3
+            } else {
+                8
+            };
+            out.push((start..i, kind));
+        } else {
+            let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push((i..i + ch_len, 8));
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// Compute collapsible XML/HTML tag line ranges (`start_line -> end_line`) (#193).
+#[allow(dead_code)]
+pub fn compute_xml_fold_ranges(lines: &[String]) -> std::collections::HashMap<usize, usize> {
+    let mut ranges = std::collections::HashMap::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with("<!--") || t.starts_with("<?") || t.starts_with("<!") {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("</") {
+            let tag = rest
+                .split(['>', ' '])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if let Some(pos) = stack.iter().rposition(|(open_t, _)| open_t == &tag) {
+                let (_, start_line) = stack.remove(pos);
+                if idx > start_line {
+                    ranges.insert(start_line, idx);
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix('<')
+            && !t.ends_with("/>")
+            && !t.contains("</")
+        {
+            let tag = rest
+                .split(['>', ' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !tag.is_empty() {
+                stack.push((tag, idx));
+            }
+        }
+    }
+    ranges
+}
+
+/// Find matching bracket index for `{}` / `[]` / `()` at `cursor_byte` for bracket-pair highlighting (#183).
+#[allow(dead_code)]
+pub fn find_matching_bracket(text: &str, cursor_byte: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let b = *bytes.get(cursor_byte)?;
+    let (open, close, forward) = match b {
+        b'{' => (b'{', b'}', true),
+        b'[' => (b'[', b']', true),
+        b'(' => (b'(', b')', true),
+        b'}' => (b'{', b'}', false),
+        b']' => (b'[', b']', false),
+        b')' => (b'(', b')', false),
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    if forward {
+        for (i, &ch) in bytes.iter().enumerate().skip(cursor_byte) {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+    } else {
+        for i in (0..=cursor_byte).rev() {
+            if bytes[i] == close {
+                depth += 1;
+            } else if bytes[i] == open {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compute multi-line block-comment start states (`/* ... */`) for JS/Rhai scripts (#182).
+#[allow(dead_code)]
+pub fn compute_script_line_states(lines: &[String]) -> Vec<bool> {
+    let mut states = Vec::with_capacity(lines.len());
+    let mut in_block = false;
+    for line in lines {
+        states.push(in_block);
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if !in_block && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+            } else if in_block && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    states
+}
+
+/// Clip ultra-long single lines (>4096 chars, e.g. minified JSON / Base64) to a visible
+/// character window so GPUI text shaping & syntax tokenization stay O(viewport) (#436).
+pub fn clip_long_line_window(line: &str, start_col: usize, max_cols: usize) -> (&str, bool) {
+    let cap = max_cols.max(64);
+    let mut char_iter = line.char_indices();
+    let start_byte = char_iter
+        .nth(start_col)
+        .map(|(b, _)| b)
+        .unwrap_or(line.len());
+    let rest = &line[start_byte..];
+    if let Some((end_rel, _)) = rest.char_indices().nth(cap) {
+        (&rest[..end_rel], true)
+    } else {
+        (rest, false)
+    }
+}
+
 pub fn render_highlighted_line_with_cursor(
     line: &str,
     lang: &str,
@@ -1637,102 +1868,220 @@ pub fn render_highlighted_line_with_hit_state(
         0
     };
 
-    // Build sorted, non-overlapping highlight ranges over the single unbroken `line` string
-    // so moving the caret, changing selection, or highlighting search matches NEVER shifts text layout.
-    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-    let mut byte_pos = 0usize;
-    for (text, kind) in tokens {
-        let tok_len = text.len();
-        if tok_len == 0 {
-            continue;
-        }
-        let b_start = byte_pos;
-        let b_end = (byte_pos + tok_len).min(line.len());
-        byte_pos = b_end;
-        if b_start >= b_end {
-            continue;
-        }
-        let color = match kind {
-            TokKind::Key => pal.key,
-            TokKind::Str => pal.string,
-            TokKind::Num => pal.number,
-            TokKind::Kw => pal.keyword,
-            TokKind::Punct => pal.punct,
-            TokKind::Tag => pal.tag,
-            TokKind::Attr => pal.attr,
-            TokKind::Comment => pal.comment,
-            TokKind::Plain => pal.plain,
-        };
-        let font_style = if kind == TokKind::Comment {
-            Some(gpui::FontStyle::Italic)
+    let cache_key: Option<HighlightCacheKey> = if !has_sel {
+        Some((
+            hash_str_u64(line),
+            lang_code_u8(lang),
+            theme.is_dark,
+            starts_in_comment,
+            hash_str_u64(search_needle),
+        ))
+    } else {
+        None
+    };
+
+    let cached_highlights: Option<HighlightCacheVal> = cache_key.and_then(|k| {
+        HIGHLIGHT_LRU
+            .get_or_init(|| Mutex::new(std::collections::HashMap::with_capacity(512)))
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&k).cloned())
+    });
+
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = if let Some(hit) =
+        cached_highlights
+    {
+        (*hit).clone()
+    } else {
+        let mut computed: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        if lang == "json" {
+            for (range, kind_code) in tokenize_json_ranges(line) {
+                let b_start = range.start;
+                let b_end = range.end.min(line.len());
+                if b_start >= b_end {
+                    continue;
+                }
+                let color = match kind_code {
+                    0 => pal.key,
+                    1 => pal.string,
+                    2 => pal.number,
+                    3 => pal.keyword,
+                    4 => pal.punct,
+                    7 => pal.comment,
+                    _ => pal.plain,
+                };
+                let font_style = if kind_code == 7 {
+                    Some(gpui::FontStyle::Italic)
+                } else {
+                    None
+                };
+                let overlaps_sel = has_sel && b_end > sel_b_lo && b_start < sel_b_hi;
+                let overlaps_search = matched
+                    && search_ranges
+                        .iter()
+                        .any(|r| b_end > r.start && b_start < r.end);
+                if !overlaps_sel && !overlaps_search {
+                    computed.push((
+                        b_start..b_end,
+                        HighlightStyle {
+                            color: Some(color),
+                            font_style,
+                            ..Default::default()
+                        },
+                    ));
+                    continue;
+                }
+                let mut pts = Vec::with_capacity(8);
+                pts.push(b_start);
+                pts.push(b_end);
+                if overlaps_sel {
+                    pts.push(sel_b_lo.clamp(b_start, b_end));
+                    pts.push(sel_b_hi.clamp(b_start, b_end));
+                }
+                if overlaps_search {
+                    for r in &search_ranges {
+                        if b_end > r.start && b_start < r.end {
+                            pts.push(r.start.clamp(b_start, b_end));
+                            pts.push(r.end.clamp(b_start, b_end));
+                        }
+                    }
+                }
+                pts.sort_unstable();
+                pts.dedup();
+                for seg in pts.windows(2) {
+                    let (seg_lo, seg_hi) = (seg[0], seg[1]);
+                    if seg_lo >= seg_hi {
+                        continue;
+                    }
+                    let background_color = if has_sel && seg_lo >= sel_b_lo && seg_hi <= sel_b_hi {
+                        Some(sel_bg)
+                    } else if matched
+                        && search_ranges
+                            .iter()
+                            .any(|r| seg_lo >= r.start && seg_hi <= r.end)
+                    {
+                        Some(search_span_bg)
+                    } else {
+                        None
+                    };
+                    computed.push((
+                        seg_lo..seg_hi,
+                        HighlightStyle {
+                            color: Some(color),
+                            font_style,
+                            background_color,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         } else {
-            None
-        };
+            let mut byte_pos = 0usize;
+            for (text, kind) in tokens {
+                let tok_len = text.len();
+                if tok_len == 0 {
+                    continue;
+                }
+                let b_start = byte_pos;
+                let b_end = (byte_pos + tok_len).min(line.len());
+                byte_pos = b_end;
+                if b_start >= b_end {
+                    continue;
+                }
+                let color = match kind {
+                    TokKind::Key => pal.key,
+                    TokKind::Str => pal.string,
+                    TokKind::Num => pal.number,
+                    TokKind::Kw => pal.keyword,
+                    TokKind::Punct => pal.punct,
+                    TokKind::Tag => pal.tag,
+                    TokKind::Attr => pal.attr,
+                    TokKind::Comment => pal.comment,
+                    TokKind::Plain => pal.plain,
+                };
+                let font_style = if kind == TokKind::Comment {
+                    Some(gpui::FontStyle::Italic)
+                } else {
+                    None
+                };
 
-        let overlaps_sel = has_sel && b_end > sel_b_lo && b_start < sel_b_hi;
-        let overlaps_search = matched
-            && search_ranges
-                .iter()
-                .any(|r| b_end > r.start && b_start < r.end);
+                let overlaps_sel = has_sel && b_end > sel_b_lo && b_start < sel_b_hi;
+                let overlaps_search = matched
+                    && search_ranges
+                        .iter()
+                        .any(|r| b_end > r.start && b_start < r.end);
 
-        if !overlaps_sel && !overlaps_search {
-            highlights.push((
-                b_start..b_end,
-                HighlightStyle {
-                    color: Some(color),
-                    font_style,
-                    ..Default::default()
-                },
-            ));
-            continue;
-        }
+                if !overlaps_sel && !overlaps_search {
+                    computed.push((
+                        b_start..b_end,
+                        HighlightStyle {
+                            color: Some(color),
+                            font_style,
+                            ..Default::default()
+                        },
+                    ));
+                    continue;
+                }
 
-        let mut pts = Vec::with_capacity(8);
-        pts.push(b_start);
-        pts.push(b_end);
-        if overlaps_sel {
-            pts.push(sel_b_lo.clamp(b_start, b_end));
-            pts.push(sel_b_hi.clamp(b_start, b_end));
-        }
-        if overlaps_search {
-            for r in &search_ranges {
-                if b_end > r.start && b_start < r.end {
-                    pts.push(r.start.clamp(b_start, b_end));
-                    pts.push(r.end.clamp(b_start, b_end));
+                let mut pts = Vec::with_capacity(8);
+                pts.push(b_start);
+                pts.push(b_end);
+                if overlaps_sel {
+                    pts.push(sel_b_lo.clamp(b_start, b_end));
+                    pts.push(sel_b_hi.clamp(b_start, b_end));
+                }
+                if overlaps_search {
+                    for r in &search_ranges {
+                        if b_end > r.start && b_start < r.end {
+                            pts.push(r.start.clamp(b_start, b_end));
+                            pts.push(r.end.clamp(b_start, b_end));
+                        }
+                    }
+                }
+                pts.sort_unstable();
+                pts.dedup();
+
+                for seg in pts.windows(2) {
+                    let seg_lo = seg[0];
+                    let seg_hi = seg[1];
+                    if seg_lo >= seg_hi {
+                        continue;
+                    }
+                    let background_color = if has_sel && seg_lo >= sel_b_lo && seg_hi <= sel_b_hi {
+                        Some(sel_bg)
+                    } else if matched
+                        && search_ranges
+                            .iter()
+                            .any(|r| seg_lo >= r.start && seg_hi <= r.end)
+                    {
+                        Some(search_span_bg)
+                    } else {
+                        None
+                    };
+                    computed.push((
+                        seg_lo..seg_hi,
+                        HighlightStyle {
+                            color: Some(color),
+                            font_style,
+                            background_color,
+                            ..Default::default()
+                        },
+                    ));
                 }
             }
         }
-        pts.sort_unstable();
-        pts.dedup();
-
-        for seg in pts.windows(2) {
-            let seg_lo = seg[0];
-            let seg_hi = seg[1];
-            if seg_lo >= seg_hi {
-                continue;
+        if let Some(k) = cache_key
+            && let Ok(mut g) = HIGHLIGHT_LRU
+                .get_or_init(|| Mutex::new(std::collections::HashMap::with_capacity(512)))
+                .lock()
+        {
+            if g.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
+                g.clear();
             }
-            let background_color = if has_sel && seg_lo >= sel_b_lo && seg_hi <= sel_b_hi {
-                Some(sel_bg)
-            } else if matched
-                && search_ranges
-                    .iter()
-                    .any(|r| seg_lo >= r.start && seg_hi <= r.end)
-            {
-                Some(search_span_bg)
-            } else {
-                None
-            };
-            highlights.push((
-                seg_lo..seg_hi,
-                HighlightStyle {
-                    color: Some(color),
-                    font_style,
-                    background_color,
-                    ..Default::default()
-                },
-            ));
+            g.insert(k, Arc::new(computed.clone()));
         }
-    }
+        computed
+    };
 
     let styled = if line.is_empty() {
         StyledText::new(SharedString::from(" "))
@@ -1741,6 +2090,7 @@ pub fn render_highlighted_line_with_hit_state(
     };
 
     let caret_hit_box = hit_box.clone();
+    let need_precise_shape = cursor_col.is_some() || has_sel;
     let hit_probe: Option<AnyElement> = hit_box.map(|hb| {
         let line_hit = line.to_string();
         canvas(
@@ -1748,7 +2098,10 @@ pub fn render_highlighted_line_with_hit_state(
                 let style = window.text_style();
                 let font_size = style.font_size.to_pixels(window.rem_size());
                 let line_height = style.line_height_in_pixels(window.rem_size());
-                let (wrapped, shaped) = if line_hit.is_empty() {
+                // Only shape text on the active caret/selection line (#178); all other visible
+                // code lines skip redundant per-frame `shape_line`/`shape_text` CPU work and
+                // fall back to exact monospace advance hit-testing on click.
+                let (wrapped, shaped) = if !need_precise_shape || line_hit.is_empty() {
                     (None, None)
                 } else {
                     let run = style.to_run(line_hit.len());

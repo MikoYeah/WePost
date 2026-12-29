@@ -30,6 +30,8 @@ pub struct RealtimeEvent {
 
 enum WsOutCommand {
     Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
     Close,
 }
 
@@ -83,6 +85,47 @@ impl RealtimeSession {
             EventDir::Sent,
             None,
             text,
+        );
+        Ok(())
+    }
+
+    pub fn send_binary(&self, data: Vec<u8>) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Err("当前会话不支持发送二进制帧".to_string());
+        };
+        if !self.is_connected() {
+            return Err("连接已断开".to_string());
+        }
+        let preview = format_binary_preview(&data);
+        tx.send(WsOutCommand::Binary(data))
+            .map_err(|e| format!("发送二进制帧失败: {e}"))?;
+        push_event(
+            &self.events,
+            &self.version,
+            None,
+            EventDir::Sent,
+            Some("binary".to_string()),
+            preview,
+        );
+        Ok(())
+    }
+
+    pub fn send_ping(&self, payload: Vec<u8>) -> Result<(), String> {
+        let Some(tx) = &self.tx else {
+            return Err("当前会话不支持发送 Ping".to_string());
+        };
+        if !self.is_connected() {
+            return Err("连接已断开".to_string());
+        }
+        tx.send(WsOutCommand::Ping(payload))
+            .map_err(|e| format!("发送 Ping 失败: {e}"))?;
+        push_event(
+            &self.events,
+            &self.version,
+            None,
+            EventDir::System,
+            Some("ping".to_string()),
+            "已手动发送 Ping 帧".to_string(),
         );
         Ok(())
     }
@@ -156,6 +199,19 @@ pub fn connect_websocket(
     url: String,
     headers: Vec<(String, String)>,
 ) -> RealtimeSession {
+    connect_websocket_with_options(rt, url, headers, true, None)
+}
+
+/// Connect to a WebSocket endpoint with explicit TLS verification (`verify_ssl`),
+/// shared enterprise CA/mTLS (`WEPOST_CA_CERT_PEM` / `WEPOST_CLIENT_CERT_PEM`),
+/// and optional HTTP CONNECT / SOCKS5h proxy tunnel.
+pub fn connect_websocket_with_options(
+    rt: &tokio::runtime::Runtime,
+    url: String,
+    headers: Vec<(String, String)>,
+    verify_ssl: bool,
+    proxy_url: Option<String>,
+) -> RealtimeSession {
     let connected = Arc::new(AtomicBool::new(false));
     let version = Arc::new(AtomicU64::new(1));
     let events = Arc::new(Mutex::new(vec![RealtimeEvent {
@@ -197,7 +253,41 @@ pub fn connect_websocket(
             }
         }
 
-        let ws_stream = match tokio_tungstenite::connect_async(req).await {
+        let tls_cfg = Arc::new(crate::grpc_engine::build_tls_client_config_with_alpn(
+            verify_ssl,
+            vec![b"http/1.1".to_vec()],
+        ));
+        let connector = tokio_tungstenite::Connector::Rustls(tls_cfg);
+
+        let connect_result = if let Some(ref p_url) = proxy_url
+            && !p_url.trim().is_empty()
+        {
+            let uri = req.uri();
+            let host = uri.host().unwrap_or("").to_string();
+            let is_wss = uri
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("wss") || s.eq_ignore_ascii_case("https"));
+            let port = uri.port_u16().unwrap_or(if is_wss { 443 } else { 80 });
+            match crate::grpc_engine::connect_tcp_via_proxy(&host, port, Some(p_url)).await {
+                Ok(tcp) => {
+                    tokio_tungstenite::client_async_tls_with_config(
+                        req,
+                        tcp,
+                        None,
+                        Some(connector),
+                    )
+                    .await
+                    .map_err(|e| format!("{e}"))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
+                .await
+                .map_err(|e| format!("{e}"))
+        };
+
+        let ws_stream = match connect_result {
             Ok((stream, resp)) => {
                 connected_bg.store(true, Ordering::Relaxed);
                 push_event(
@@ -303,6 +393,20 @@ pub fn connect_websocket(
                                 push_event(&events_bg, &version_bg, Some(&wake_tx), EventDir::Error, None, format!("发送失败: {e}"));
                                 break;
                             }
+                        }
+                        Some(WsOutCommand::Binary(bin)) => {
+                            if let Err(e) = write.send(Message::Binary(bin.into())).await {
+                                push_event(&events_bg, &version_bg, Some(&wake_tx), EventDir::Error, None, format!("发送二进制帧失败: {e}"));
+                                break;
+                            }
+                            let _ = write.flush().await;
+                        }
+                        Some(WsOutCommand::Ping(p)) => {
+                            if let Err(e) = write.send(Message::Ping(p.into())).await {
+                                push_event(&events_bg, &version_bg, Some(&wake_tx), EventDir::Error, None, format!("发送 Ping 失败: {e}"));
+                                break;
+                            }
+                            let _ = write.flush().await;
                         }
                         Some(WsOutCommand::Close) | None => {
                             let _ = tokio::time::timeout(
@@ -440,6 +544,18 @@ pub fn connect_sse_with_options(
     body: Option<String>,
     verify_ssl: bool,
 ) -> RealtimeSession {
+    connect_sse_with_proxy(rt, method, url, headers, body, verify_ssl, None)
+}
+
+pub fn connect_sse_with_proxy(
+    rt: &tokio::runtime::Runtime,
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    verify_ssl: bool,
+    proxy_url: Option<String>,
+) -> RealtimeSession {
     let connected = Arc::new(AtomicBool::new(false));
     let version = Arc::new(AtomicU64::new(1));
     let events = Arc::new(Mutex::new(vec![RealtimeEvent {
@@ -457,11 +573,25 @@ pub fn connect_sse_with_options(
     let url_bg = url.clone();
 
     let handle = rt.spawn(async move {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .danger_accept_invalid_certs(!verify_ssl)
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .connect_timeout(Duration::from_secs(10));
+        if let Some(ref p_url) = proxy_url
+            && !p_url.trim().is_empty()
+            && let Ok(p) = reqwest::Proxy::all(p_url.trim())
+        {
+            builder = builder.proxy(p);
+        }
+        if let Ok(ca_path) = std::env::var("WEPOST_CA_CERT_PEM")
+            && !ca_path.trim().is_empty()
+            && let Ok(pem_bytes) = std::fs::read(ca_path.trim())
+            && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem_bytes)
+        {
+            for c in certs {
+                builder = builder.add_root_certificate(c);
+            }
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
 
         let has_non_empty_body = body.as_deref().is_some_and(|b| !b.is_empty());
         let mut m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
@@ -635,17 +765,171 @@ fn push_event(
 }
 
 /// Package a GraphQL query and variables JSON string into a standard JSON request body.
+/// Reconnect backoff configuration for SSE / WebSocket (#038).
+#[derive(Debug, Clone)]
+pub struct ReconnectConfig {
+    pub enabled: bool,
+    pub max_retries: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: 5,
+            base_delay_ms: 1000,
+            max_delay_ms: 30_000,
+        }
+    }
+}
+
+impl ReconnectConfig {
+    pub fn backoff_delay_ms(&self, attempt: u32, server_retry_ms: Option<u64>) -> u64 {
+        if let Some(sr) = server_retry_ms {
+            return sr.clamp(100, self.max_delay_ms.max(100));
+        }
+        let mult = 1u64.checked_shl(attempt.min(10)).unwrap_or(1024);
+        self.base_delay_ms
+            .saturating_mul(mult)
+            .min(self.max_delay_ms.max(100))
+    }
+}
+
+/// Build Auth + Cookie Jar handshake headers for WebSocket / SSE connections (#039).
+pub fn build_realtime_auth_and_cookie_headers(
+    auth: Option<&crate::model::AuthConfig>,
+    vars: &std::collections::HashMap<String, String>,
+    cookies: &[crate::model::CookieRecord],
+    url: &str,
+    subprotocol: Option<&str>,
+    existing: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = existing.to_vec();
+    crate::grpc_engine::apply_grpc_auth_headers(auth, vars, &mut out);
+    if let Some(proto) = subprotocol.map(str::trim).filter(|s| !s.is_empty())
+        && !out
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-protocol"))
+    {
+        out.push(("Sec-WebSocket-Protocol".to_string(), proto.to_string()));
+    }
+    let has_cookie = out.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
+    if !has_cookie
+        && let Ok(parsed) = reqwest::Url::parse(url)
+        && let Some(host) = parsed.host_str()
+    {
+        let host_l = host.to_ascii_lowercase();
+        let path = parsed.path();
+        let is_tls = matches!(parsed.scheme(), "https" | "wss");
+        let pairs: Vec<String> = cookies
+            .iter()
+            .filter(|c| {
+                let d = c.domain.trim_start_matches('.').to_ascii_lowercase();
+                let domain_ok = if c.host_only {
+                    host_l == d
+                } else {
+                    host_l == d || host_l.ends_with(&format!(".{d}"))
+                };
+                domain_ok && path.starts_with(c.path.as_str()) && (!c.secure || is_tls)
+            })
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        if !pairs.is_empty() {
+            out.push(("Cookie".to_string(), pairs.join("; ")));
+        }
+    }
+    out
+}
+
+/// Millisecond-precision timestamp `HH:MM:SS.mmm` for real-time event streams (#043).
+pub fn now_hms_millis() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() + 8 * 3600;
+    let ms = dur.subsec_millis();
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60,
+        ms
+    )
+}
+
+/// Filter real-time WS/SSE events by direction and keyword (#044).
+pub fn filter_realtime_events<'a>(
+    events: &'a [RealtimeEvent],
+    dir: Option<EventDir>,
+    keyword: &str,
+) -> Vec<&'a RealtimeEvent> {
+    let kw = keyword.trim().to_ascii_lowercase();
+    events
+        .iter()
+        .filter(|e| {
+            dir.is_none_or(|d| e.direction == d)
+                && (kw.is_empty()
+                    || e.payload.to_ascii_lowercase().contains(&kw)
+                    || e.event_type
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&kw)))
+        })
+        .collect()
+}
+
+/// Lightweight Socket.IO v4 / Engine.IO event packet parser (`42["event", payload]`) (#048).
+pub fn parse_socketio_v4_event(frame: &str) -> Option<(String, serde_json::Value)> {
+    let rest = frame.trim().strip_prefix("42")?;
+    let json_part = if rest.starts_with('/') {
+        rest.split_once(',').map(|(_, r)| r)?
+    } else {
+        rest
+    };
+    let arr: serde_json::Value = serde_json::from_str(json_part).ok()?;
+    let items = arr.as_array()?;
+    let ev_name = items.first()?.as_str()?.to_string();
+    let payload = items.get(1).cloned().unwrap_or(serde_json::Value::Null);
+    Some((ev_name, payload))
+}
+
 pub fn build_graphql_payload(query: &str, variables_json: &str) -> String {
+    build_graphql_payload_checked(query, variables_json, None).unwrap_or_else(|_| {
+        serde_json::to_string(&serde_json::json!({
+            "query": query,
+            "variables": {}
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    })
+}
+
+/// Strict GraphQL payload builder that validates `variables_json` and supports optional `operationName`.
+pub fn build_graphql_payload_checked(
+    query: &str,
+    variables_json: &str,
+    operation_name: Option<&str>,
+) -> Result<String, String> {
     let vars: serde_json::Value = if variables_json.trim().is_empty() {
         serde_json::json!({})
     } else {
-        serde_json::from_str(variables_json).unwrap_or(serde_json::json!({}))
+        serde_json::from_str(variables_json)
+            .map_err(|e| format!("GraphQL Variables JSON 语法错误: {e}"))?
     };
-    serde_json::to_string(&serde_json::json!({
-        "query": query,
-        "variables": vars
-    }))
-    .unwrap_or_else(|_| "{}".to_string())
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "query".to_string(),
+        serde_json::Value::String(query.to_string()),
+    );
+    obj.insert("variables".to_string(), vars);
+    if let Some(op) = operation_name.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert(
+            "operationName".to_string(),
+            serde_json::Value::String(op.to_string()),
+        );
+    }
+    serde_json::to_string(&serde_json::Value::Object(obj))
+        .map_err(|e| format!("序列化 GraphQL 请求失败: {e}"))
 }
 
 #[cfg(test)]

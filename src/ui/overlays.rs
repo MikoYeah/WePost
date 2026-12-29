@@ -172,6 +172,15 @@ pub fn tab_tip_fn(
     }
 }
 
+#[allow(dead_code)]
+pub fn tip_fn_themed(
+    text: impl Into<SharedString>,
+    shortcut: Option<String>,
+    theme: &AppTheme,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    tip_fn(text, shortcut, theme.is_dark)
+}
+
 pub fn tip_fn(
     text: impl Into<SharedString>,
     shortcut: Option<String>,

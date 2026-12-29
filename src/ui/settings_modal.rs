@@ -1006,7 +1006,7 @@ impl WePostApp {
                             move |bounds, _, window, cx| {
                                 let bw: f32 = bounds.size.width.into();
                                 let bh: f32 = bounds.size.height.into();
-                                let scale = (bh * 0.86 / prev_h.max(1.0)).min(0.88).max(0.55);
+                                let scale = (bh * 0.86 / prev_h.max(1.0)).clamp(0.55, 0.88);
                                 let tw = prev_w * scale;
                                 let th = prev_h * scale;
                                 let positions = [

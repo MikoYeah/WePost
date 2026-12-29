@@ -133,6 +133,7 @@ pub enum McpUiMutation {
 pub struct McpBridge {
     active_ws_id: RwLock<String>,
     active_req_id: RwLock<Option<String>>,
+    app_snapshot: RwLock<Option<Arc<AppData>>>,
     last_responses: RwLock<HashMap<String, CachedResponseSnapshot>>,
     latest_executed_req_id: RwLock<Option<String>>,
     pending_mutations: Mutex<Vec<McpUiMutation>>,
@@ -150,11 +151,25 @@ impl McpBridge {
         Self {
             active_ws_id: RwLock::new(String::new()),
             active_req_id: RwLock::new(None),
+            app_snapshot: RwLock::new(None),
             last_responses: RwLock::new(HashMap::new()),
             latest_executed_req_id: RwLock::new(None),
             pending_mutations: Mutex::new(Vec::new()),
             wakeup_tx: Mutex::new(None),
         }
+    }
+
+    /// Sync the live in-memory `AppData` snapshot from the GPUI main thread so MCP
+    /// reads never race with pending async disk writes or return stale on-disk data.
+    pub fn sync_app_snapshot(&self, data: &AppData) {
+        if let Ok(mut g) = self.app_snapshot.write() {
+            *g = Some(Arc::new(data.clone()));
+        }
+    }
+
+    /// Read the latest in-memory `AppData` snapshot synced by the GPUI app (if available).
+    pub fn snapshot_app_data(&self) -> Option<Arc<AppData>> {
+        self.app_snapshot.read().ok().and_then(|g| g.clone())
     }
 
     pub fn register_wakeup(&self, tx: tokio::sync::mpsc::UnboundedSender<()>) {
@@ -264,15 +279,39 @@ pub fn sanitize_custom_watermark_svg(raw: &str) -> Result<String, &'static str> 
         "javascript:",
         "<foreignobject",
         "<iframe",
-        "onload=",
-        "onerror=",
-        "onclick=",
-        "onmouseover=",
+        "<embed",
+        "<object",
+        "<use",
+        "<animate",
+        "<set",
+        "xlink:href",
+        "data:text/html",
+        "url(",
         "href=\"http",
         "href='http",
     ] {
         if lower.contains(forbidden) {
             return Err("Unsafe SVG construct rejected");
+        }
+    }
+    // Reject any `on<event>=` inline event handler attribute (e.g. `onload=`, `onfocus=`, `onbegin=`)
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i] == b'o'
+            && bytes[i + 1] == b'n'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/')
+            && bytes[i + 2].is_ascii_alphabetic()
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                return Err("Unsafe SVG event handler rejected");
+            }
         }
     }
     Ok(trimmed.to_string())
@@ -1109,9 +1148,13 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
                 .and_then(|p| p.get("uri"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let data = tokio::task::spawn_blocking(load_app_data)
-                .await
-                .unwrap_or_default();
+            let data = if let Some(snap) = bridge.snapshot_app_data() {
+                (*snap).clone()
+            } else {
+                tokio::task::spawn_blocking(load_app_data)
+                    .await
+                    .unwrap_or_default()
+            };
             let ws_idx = find_active_ws_idx(&data, bridge);
             let content = match (uri, ws_idx.and_then(|i| data.workspaces.get(i))) {
                 ("wepost://workspace/overview", Some(ws)) => json!({
@@ -1215,15 +1258,23 @@ async fn handle_jsonrpc(body: &str, bridge: &Arc<McpBridge>) -> JsonRpcOutcome {
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-            // Serialize read-modify-write tool calls and offload blocking disk I/O off Tokio workers
+            // Serialize read-modify-write tool calls; prefer live in-memory snapshot from GPUI app
+            // to eliminate disk read/write races, and sync back after tool execution.
             let _rmw_guard = mcp_rmw_lock().lock().await;
-            let mut data = tokio::task::spawn_blocking(load_app_data)
-                .await
-                .unwrap_or_default();
+            let mut data = if let Some(snap) = bridge.snapshot_app_data() {
+                (*snap).clone()
+            } else {
+                tokio::task::spawn_blocking(load_app_data)
+                    .await
+                    .unwrap_or_default()
+            };
             let ws_idx = find_active_ws_idx(&data, bridge);
 
             let (text_out, is_error) =
                 execute_mcp_tool(tool, &args, &mut data, ws_idx, bridge).await;
+            if !is_error {
+                bridge.sync_app_snapshot(&data);
+            }
 
             let result_obj = if is_error {
                 json!({
@@ -1452,31 +1503,65 @@ async fn execute_mcp_tool(
                     true,
                 );
             };
-            let env = ws
-                .envs
-                .iter()
-                .find(|e| e.id == ws.active_env_id)
+            let env_override = args.get("env_name").and_then(|v| v.as_str());
+            let mut env = env_override
+                .and_then(|name| ws.envs.iter().find(|e| e.name.eq_ignore_ascii_case(name)))
+                .or_else(|| ws.envs.iter().find(|e| e.id == ws.active_env_id))
                 .or_else(|| ws.envs.first())
                 .cloned();
             match ws.nodes.iter().find(|n| n.id == rid).cloned() {
-                Some(node) if node.is_request() => {
+                Some(mut node) if node.is_request() => {
+                    if let Some((eff_auth, _)) =
+                        crate::http_engine::resolve_effective_auth(&node, &ws.nodes)
+                    {
+                        node.auth = Some(eff_auth);
+                    }
+                    let mut script_logs: Vec<String> = Vec::new();
+                    let mut assertions: Vec<(String, bool, String)> = Vec::new();
+                    let mut live_vars = env.as_ref().map(|e| e.vars.clone()).unwrap_or_default();
+
+                    if let Some(pre) = node.pre_script.as_deref()
+                        && !pre.trim().is_empty()
+                    {
+                        let pre_res = crate::script_engine::run_pre_script_with_request(
+                            pre, &live_vars, &node,
+                        );
+                        script_logs.extend(pre_res.logs.clone());
+                        for a in &pre_res.assertions {
+                            assertions.push((a.name.clone(), a.passed, a.message.clone()));
+                        }
+                        for (k, v) in &pre_res.env_updates {
+                            match v {
+                                Some(val) => {
+                                    live_vars.insert(k.clone(), val.clone());
+                                }
+                                None => {
+                                    live_vars.remove(k);
+                                }
+                            }
+                        }
+                        crate::script_engine::apply_pre_script_mutations(&mut node, &pre_res);
+                        if let Some(e) = env.as_mut() {
+                            e.vars = live_vars.clone();
+                        }
+                    }
+
                     let req_name = node.name.clone();
                     let req_method = node.method_str().to_string();
                     let req_url = node.url_str().to_string();
                     let res = if node.method_str().eq_ignore_ascii_case("PLUGIN") {
-                        let vars = env.map(|e| e.vars).unwrap_or_default();
                         execute_plugin_node(
-                            node,
+                            node.clone(),
                             ws.nodes.clone(),
-                            vars,
+                            live_vars.clone(),
                             data.proxy_mode.clone(),
                             data.proxy_config.clone(),
                         )
                         .await
                     } else {
                         execute_request_with_options(
-                            node,
-                            env,
+                            node.clone(),
+                            env.clone(),
                             data.proxy_mode.clone(),
                             data.proxy_config.clone(),
                             &data.cookies,
@@ -1492,6 +1577,16 @@ async fn execute_mcp_tool(
                         .unwrap_or(0);
                     match res {
                         Ok(r) => {
+                            if let Some(post) = node.post_script.as_deref()
+                                && !post.trim().is_empty()
+                            {
+                                let post_res =
+                                    crate::script_engine::run_script(post, &live_vars, Some(&r));
+                                script_logs.extend(post_res.logs);
+                                for a in post_res.assertions {
+                                    assertions.push((a.name, a.passed, a.message));
+                                }
+                            }
                             let (ret_body, body_truncated) =
                                 if r.formatted_body.len() > MAX_MCP_RETURN_BODY_BYTES {
                                     let mut cut = MAX_MCP_RETURN_BODY_BYTES;
@@ -1524,8 +1619,8 @@ async fn execute_mcp_tool(
                                 truncated: false,
                                 timestamp_ms: ts,
                                 error: None,
-                                assertions: Vec::new(),
-                                script_logs: Vec::new(),
+                                assertions: assertions.clone(),
+                                script_logs: script_logs.clone(),
                             };
                             bridge.record_response(snap.clone());
                             bridge.push_mutation(McpUiMutation::SyncExecutedResponse {
@@ -2090,6 +2185,122 @@ async fn execute_mcp_tool(
 
         _ => (format!("Unknown MCP tool `{tool}`"), true),
     }
+}
+
+/// MCP 2025-06-18 / Streamable HTTP & write-permission policy helpers (#231, #232, #233, #234, #237).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpPermissionTier {
+    ReadOnly,
+    WriteConfirm,
+    FullAccess,
+}
+
+/// Classify whether an MCP tool name performs a mutating or network-executing action (#232, #466).
+pub fn is_mutating_mcp_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "execute_request"
+            | "upsert_request"
+            | "manage_env_vars"
+            | "set_request_scripts"
+            | "set_request_docs"
+            | "update_field_notes"
+            | "save_watermark_plugin"
+            | "run_flow"
+            | "import_api_spec"
+    )
+}
+
+/// Check if an MCP tool call is permitted under the active `McpPermissionTier` (#232, #466).
+pub fn check_mcp_tool_permission(tier: McpPermissionTier, tool_name: &str) -> Result<(), String> {
+    if tier == McpPermissionTier::ReadOnly && is_mutating_mcp_tool(tool_name) {
+        return Err(format!(
+            "MCP 当前处于只读模式，已拒绝写/执行工具 `{tool_name}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Resource templates exposed by MCP `resources/templates/list` (#237).
+pub fn mcp_resource_templates() -> Value {
+    json!({
+        "resourceTemplates": [
+            {
+                "uriTemplate": "wepost://request/{id}",
+                "name": "Request Definition",
+                "mimeType": "application/json"
+            },
+            {
+                "uriTemplate": "wepost://response/{id}",
+                "name": "Latest Response Snapshot",
+                "mimeType": "application/json"
+            },
+            {
+                "uriTemplate": "wepost://environment/{name}",
+                "name": "Environment Variables (Redacted)",
+                "mimeType": "application/json"
+            }
+        ]
+    })
+}
+
+/// Generate a typed form schema descriptor from an MCP tool's JSON Schema `inputSchema` (#233).
+#[derive(Debug, Clone)]
+pub struct McpFormField {
+    pub name: String,
+    pub field_type: String,
+    pub required: bool,
+    pub description: String,
+    pub enum_values: Vec<String>,
+}
+
+pub fn parse_mcp_input_schema_fields(input_schema: &Value) -> Vec<McpFormField> {
+    let required_set: std::collections::HashSet<String> = input_schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut fields = Vec::new();
+    if let Some(props) = input_schema.get("properties").and_then(|v| v.as_object()) {
+        for (k, prop) in props {
+            let ftype = prop
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("string")
+                .to_string();
+            let desc = prop
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let enum_values = prop
+                .get("enum")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            fields.push(McpFormField {
+                name: k.clone(),
+                field_type: ftype,
+                required: required_set.contains(k),
+                description: desc,
+                enum_values,
+            });
+        }
+    }
+    fields.sort_by(|a, b| {
+        b.required
+            .cmp(&a.required)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    fields
 }
 
 #[cfg(test)]

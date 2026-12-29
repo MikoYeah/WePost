@@ -689,6 +689,88 @@ fn infer_type(
     }
 }
 
+/// Additional entity model generators: Python Pydantic v2, Kotlin data class, Swift Codable, C# record (#261, #262).
+pub fn generate_extended_model(
+    json_str: &str,
+    root_name: &str,
+    target: &str,
+) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json_str.trim()).map_err(|e| format!("JSON 解析失败: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("根节点必须是 JSON 对象".to_string());
+    };
+    let mut out = String::new();
+    match target.to_ascii_lowercase().as_str() {
+        "pydantic" | "python" => {
+            out.push_str("from pydantic import BaseModel\nfrom typing import Any, Optional\n\n");
+            out.push_str(&format!("class {root_name}(BaseModel):\n"));
+            for (k, v) in obj {
+                let ty = match v {
+                    serde_json::Value::String(_) => "str",
+                    serde_json::Value::Bool(_) => "bool",
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "int",
+                    serde_json::Value::Number(_) => "float",
+                    serde_json::Value::Array(_) => "list[Any]",
+                    serde_json::Value::Object(_) => "dict[str, Any]",
+                    serde_json::Value::Null => "Optional[Any] = None",
+                };
+                out.push_str(&format!("    {k}: {ty}\n"));
+            }
+        }
+        "kotlin" => {
+            out.push_str(&format!("data class {root_name}(\n"));
+            for (k, v) in obj {
+                let ty = match v {
+                    serde_json::Value::String(_) => "String",
+                    serde_json::Value::Bool(_) => "Boolean",
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "Long",
+                    serde_json::Value::Number(_) => "Double",
+                    serde_json::Value::Array(_) => "List<Any>",
+                    serde_json::Value::Object(_) => "Map<String, Any>",
+                    serde_json::Value::Null => "Any? = null",
+                };
+                out.push_str(&format!("    val {k}: {ty},\n"));
+            }
+            out.push_str(")\n");
+        }
+        "swift" => {
+            out.push_str(&format!("struct {root_name}: Codable {{\n"));
+            for (k, v) in obj {
+                let ty = match v {
+                    serde_json::Value::String(_) => "String",
+                    serde_json::Value::Bool(_) => "Bool",
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "Int64",
+                    serde_json::Value::Number(_) => "Double",
+                    serde_json::Value::Null => "String?",
+                    _ => "AnyCodable",
+                };
+                out.push_str(&format!("    let {k}: {ty}\n"));
+            }
+            out.push_str("}\n");
+        }
+        "csharp" | "cs" => {
+            out.push_str(&format!("public record {root_name}(\n"));
+            let keys: Vec<_> = obj.iter().collect();
+            for (idx, (k, v)) in keys.iter().enumerate() {
+                let ty = match v {
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Bool(_) => "bool",
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "long",
+                    serde_json::Value::Number(_) => "double",
+                    serde_json::Value::Null => "object?",
+                    _ => "object",
+                };
+                let comma = if idx + 1 < keys.len() { "," } else { "" };
+                out.push_str(&format!("    {ty} {k}{comma}\n"));
+            }
+            out.push_str(");\n");
+        }
+        other => return Err(format!("不支持的目标模型语言: {other}")),
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

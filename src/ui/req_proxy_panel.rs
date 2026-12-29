@@ -9,7 +9,7 @@ use gpui::{
 };
 use wepost::model::{RequestProxyOverride, SavedProxyPreset, new_id};
 use wepost::ssh_tunnel::{
-    active_ssh_tunnel_port, disconnect_all_ssh_tunnels, ensure_ssh_socks5_tunnel,
+    active_ssh_tunnel_port, ensure_ssh_socks5_tunnel, resolve_live_proxy_override,
 };
 
 impl WePostApp {
@@ -17,7 +17,7 @@ impl WePostApp {
         self.active_req_id
             .as_deref()
             .and_then(|rid| self.data.request_proxy_overrides.get(rid))
-            .cloned()
+            .map(|ov| resolve_live_proxy_override(ov, &self.data.saved_proxy_presets))
             .unwrap_or_default()
     }
 
@@ -127,6 +127,10 @@ impl WePostApp {
                 .iter_mut()
                 .find(|p| p.id == edit_id)
         {
+            let old_kind = existing.kind.clone();
+            let old_host = existing.host.clone();
+            let old_port = existing.port.clone();
+            let old_user = existing.username.clone();
             existing.name = name.clone();
             existing.kind = self.req_proxy_draft.kind.clone();
             existing.scheme = self.req_proxy_draft.scheme.clone();
@@ -134,7 +138,39 @@ impl WePostApp {
             existing.port = port;
             existing.username = self.req_proxy_draft.username.trim().to_string();
             existing.password = self.req_proxy_draft.password.clone();
-            existing.clone()
+            let updated = existing.clone();
+            // Propagate edits to all requests bound to this preset so disk snapshots stay in sync.
+            for ov in self.data.request_proxy_overrides.values_mut() {
+                let bound_by_id = ov.profile_id.as_deref() == Some(updated.id.as_str());
+                let bound_legacy = ov.profile_id.is_none()
+                    && ((old_kind == "ssh"
+                        && ov.mode == "ssh"
+                        && ov.ssh_host.trim() == old_host.trim()
+                        && ov.ssh_port.trim() == old_port.trim()
+                        && ov.ssh_username.trim() == old_user.trim())
+                        || (old_kind != "ssh"
+                            && ov.mode == "proxy"
+                            && ov.proxy_host.trim() == old_host.trim()
+                            && ov.proxy_port.trim() == old_port.trim()));
+                if bound_by_id || bound_legacy {
+                    ov.profile_id = Some(updated.id.clone());
+                    if updated.kind == "ssh" {
+                        ov.mode = "ssh".to_string();
+                        ov.ssh_host = updated.host.clone();
+                        ov.ssh_port = updated.port.clone();
+                        ov.ssh_username = updated.username.clone();
+                        ov.ssh_password = updated.password.clone();
+                    } else {
+                        ov.mode = "proxy".to_string();
+                        ov.proxy_scheme = updated.scheme.clone();
+                        ov.proxy_host = updated.host.clone();
+                        ov.proxy_port = updated.port.clone();
+                        ov.proxy_username = updated.username.clone();
+                        ov.proxy_password = updated.password.clone();
+                    }
+                }
+            }
+            updated
         } else {
             let item = SavedProxyPreset {
                 id: new_id(),
@@ -203,7 +239,12 @@ impl WePostApp {
         let presets = self.data.saved_proxy_presets.clone();
 
         // Check if current request has an unsaved legacy/ad-hoc SSH or Proxy config not yet in saved_proxy_presets
+        let matched_preset_by_id = ov
+            .profile_id
+            .as_deref()
+            .is_some_and(|pid| presets.iter().any(|p| p.id == pid));
         let has_adhoc_ssh = mode == "ssh"
+            && !matched_preset_by_id
             && !ov.ssh_host.trim().is_empty()
             && !presets.iter().any(|p| {
                 p.kind == "ssh"
@@ -211,6 +252,7 @@ impl WePostApp {
                     && p.username.trim() == ov.ssh_username.trim()
             });
         let has_adhoc_proxy = mode == "proxy"
+            && !matched_preset_by_id
             && !ov.proxy_host.trim().is_empty()
             && !presets.iter().any(|p| {
                 p.kind != "ssh"
@@ -811,33 +853,35 @@ impl WePostApp {
                                     }),
                                 ),
                         )
-                        .when(is_ssh, |d| {
-                            d.child(
-                                div()
-                                    .id("btn-draft-test-ssh")
-                                    .h(px(28.0))
-                                    .px(px(11.0))
-                                    .rounded(px(theme.radius_sm))
-                                    .bg(theme.bg_surface)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_primary)
-                                    .child("测试连通")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let h = draft_host.clone();
-                                            let p = draft_port.clone();
-                                            let u = draft_user.clone();
-                                            let pw = draft_pass.clone();
+                        .child({
+                            let draft_scheme = self.req_proxy_draft.scheme.clone();
+                            div()
+                                .id("btn-draft-test-route")
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .rounded(px(theme.radius_sm))
+                                .bg(theme.bg_surface)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child("测试连通")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let h = draft_host.clone();
+                                        let p = draft_port.clone();
+                                        let u = draft_user.clone();
+                                        let pw = draft_pass.clone();
+                                        let sch = draft_scheme.clone();
+                                        let rt = std::sync::Arc::clone(&this.rt);
+                                        if is_ssh {
                                             this.show_toast("正在测试 SSH 连通性...", cx);
-                                            let rt = std::sync::Arc::clone(&this.rt);
                                             cx.spawn(async move |this, cx| {
                                                 let res = rt
                                                     .spawn_blocking(move || {
@@ -864,9 +908,45 @@ impl WePostApp {
                                                 });
                                             })
                                             .detach();
-                                        }),
-                                    ),
-                            )
+                                        } else {
+                                            let cfg = wepost::model::ProxyConfig {
+                                                scheme: sch,
+                                                host: h,
+                                                port: p,
+                                                username: u,
+                                                password: pw,
+                                                no_proxy: String::new(),
+                                            };
+                                            this.show_toast("正在测试代理连通性...", cx);
+                                            cx.spawn(async move |this, cx| {
+                                                let res = rt
+                                                    .spawn(async move {
+                                                        wepost::http_engine::test_proxy_connection(
+                                                            cfg,
+                                                        )
+                                                        .await
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| {
+                                                        Err(format!("任务异常: {e}"))
+                                                    });
+                                                cx.update(|cx| {
+                                                    let _ = this.update(cx, |app, cx| match res {
+                                                        Ok(msg) => {
+                                                            app.show_toast(format!("✓ {msg}"), cx);
+                                                            cx.notify();
+                                                        }
+                                                        Err(err) => {
+                                                            app.show_toast(err, cx);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                });
+                                            })
+                                            .detach();
+                                        }
+                                    }),
+                                )
                         })
                         .child(
                             div()
@@ -953,7 +1033,10 @@ impl WePostApp {
             None,
             Box::new(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.update_active_req_proxy_override(|o| o.mode = "inherit".to_string());
+                this.update_active_req_proxy_override(|o| {
+                    o.mode = "inherit".to_string();
+                    o.profile_id = None;
+                });
                 cx.notify();
             })),
         ));
@@ -968,7 +1051,10 @@ impl WePostApp {
             None,
             Box::new(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.update_active_req_proxy_override(|o| o.mode = "direct".to_string());
+                this.update_active_req_proxy_override(|o| {
+                    o.mode = "direct".to_string();
+                    o.profile_id = None;
+                });
                 cx.notify();
             })),
         ));
@@ -1096,15 +1182,25 @@ impl WePostApp {
         }
 
         // Saved reusable SSH Jumpboxes & Proxy Presets
+        fn norm_port<'a>(p: &'a str, default_p: &'a str) -> &'a str {
+            let t = p.trim();
+            if t.is_empty() { default_p } else { t }
+        }
         for preset in presets {
-            let is_used = (preset.kind == "ssh"
-                && mode == "ssh"
-                && ov.ssh_host.trim() == preset.host.trim()
-                && ov.ssh_username.trim() == preset.username.trim())
+            let by_id = ov.profile_id.as_deref() == Some(preset.id.as_str())
+                && ((preset.kind == "ssh" && mode == "ssh")
+                    || (preset.kind != "ssh" && mode == "proxy"));
+            let is_used = by_id
+                || (preset.kind == "ssh"
+                    && mode == "ssh"
+                    && ov.ssh_host.trim() == preset.host.trim()
+                    && norm_port(&ov.ssh_port, "22") == norm_port(&preset.port, "22")
+                    && ov.ssh_username.trim() == preset.username.trim())
                 || (preset.kind != "ssh"
                     && mode == "proxy"
+                    && ov.proxy_scheme.eq_ignore_ascii_case(preset.scheme.trim())
                     && ov.proxy_host.trim() == preset.host.trim()
-                    && ov.proxy_port.trim() == preset.port.trim());
+                    && norm_port(&ov.proxy_port, "8080") == norm_port(&preset.port, "8080"));
             let tag_lbl = if preset.kind == "ssh" {
                 "SSH".to_string()
             } else {
@@ -1127,6 +1223,7 @@ impl WePostApp {
             };
             let p_apply = preset.clone();
             let p_edit = preset.clone();
+            let p_disc = preset.clone();
             let pid_del = preset.id.clone();
             let pname_del = preset.name.clone();
 
@@ -1136,6 +1233,11 @@ impl WePostApp {
                 .gap(px(4.0))
                 .flex_shrink_0()
                 .when_some(live_port, |d, lp| {
+                    let disc_host = p_disc.host.clone();
+                    let disc_port = p_disc.port.clone();
+                    let disc_user = p_disc.username.clone();
+                    let disc_pass = p_disc.password.clone();
+                    let disc_name = p_disc.name.clone();
                     d.child(
                         div()
                             .id(SharedString::from(format!("btn-disc-{}", preset.id)))
@@ -1154,10 +1256,12 @@ impl WePostApp {
                             .child(format!("● :{lp}"))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    disconnect_all_ssh_tunnels();
-                                    this.show_toast("已断开 SSH 隧道", cx);
+                                    wepost::ssh_tunnel::disconnect_ssh_tunnel(
+                                        &disc_host, &disc_port, &disc_user, &disc_pass,
+                                    );
+                                    this.show_toast(format!("已断开隧道「{disc_name}」"), cx);
                                     cx.notify();
                                 }),
                             ),
@@ -1202,6 +1306,11 @@ impl WePostApp {
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.data.saved_proxy_presets.retain(|x| x.id != pid_del);
+                                for ov in this.data.request_proxy_overrides.values_mut() {
+                                    if ov.profile_id.as_deref() == Some(pid_del.as_str()) {
+                                        ov.profile_id = None;
+                                    }
+                                }
                                 if this.req_proxy_editing_id.as_deref() == Some(pid_del.as_str()) {
                                     this.req_proxy_editing_id = None;
                                     this.req_proxy_form_open = false;

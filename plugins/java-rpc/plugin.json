@@ -9,6 +9,9 @@
   "executor": {
     "command": "{{config.javaPath}}",
     "defaultCommand": "java",
+    "mode": "daemon",
+    "daemonArgs": ["--daemon"],
+    "heartbeatSecs": 30,
     "args": [
       "-Dfile.encoding=UTF-8",
       "-jar",
@@ -49,14 +52,14 @@
       "label": "目标服务接口 / Spring Bean 全限定名",
       "type": "text",
       "required": true,
-      "placeholder": "com.travelsky.ezres.profile.centerpar.uiservice.IUICenterParService"
+      "placeholder": "com.example.order.OrderService"
     },
     {
       "key": "methodName",
       "label": "调用方法名",
       "type": "text",
       "required": true,
-      "placeholder": "queryCenterParVOByParas06"
+      "placeholder": "queryOrderById"
     },
     {
       "key": "params",

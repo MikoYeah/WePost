@@ -56,7 +56,7 @@ struct CrossProcessFileLock {
 }
 
 impl CrossProcessFileLock {
-    fn acquire(dir: &Path) -> Self {
+    fn acquire(dir: &Path) -> Result<Self, String> {
         let lock_path = dir.join(".wepost.lock");
         let _ = fs::create_dir_all(dir);
         for attempt in 0..40 {
@@ -70,10 +70,10 @@ impl CrossProcessFileLock {
             match opts.open(&lock_path) {
                 Ok(mut f) => {
                     let _ = write!(f, "{}", std::process::id());
-                    return Self {
+                    return Ok(Self {
                         path: lock_path,
                         acquired: true,
-                    };
+                    });
                 }
                 Err(_) => {
                     // Break stale lock older than 15 seconds (e.g. from previous crash)
@@ -90,10 +90,10 @@ impl CrossProcessFileLock {
                 }
             }
         }
-        Self {
-            path: lock_path,
-            acquired: false,
-        }
+        Err(format!(
+            "无法获取数据目录写入锁（{}），可能有其他 WePost 实例正在写入",
+            lock_path.display()
+        ))
     }
 }
 
@@ -279,23 +279,131 @@ fn migrate_app_data(data: &mut AppData) -> bool {
     changed
 }
 
+pub fn history_sidecar_path(dir: &Path) -> PathBuf {
+    dir.join("history.jsonl")
+}
+
+pub fn trash_sidecar_path(dir: &Path) -> PathBuf {
+    dir.join("trash.json")
+}
+
+pub fn cookies_sidecar_path(dir: &Path) -> PathBuf {
+    dir.join("cookies.json")
+}
+
+fn load_sidecars_into(dir: &Path, data: &mut AppData) {
+    let h_path = history_sidecar_path(dir);
+    if h_path.exists()
+        && let Ok(raw) = fs::read_to_string(&h_path)
+    {
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<crate::model::HistoryEntry>(t) {
+                entries.push(entry);
+            }
+        }
+        if !entries.is_empty() || data.history.is_empty() {
+            data.history = entries;
+        }
+    }
+
+    let t_path = trash_sidecar_path(dir);
+    if t_path.exists()
+        && let Ok(raw) = fs::read_to_string(&t_path)
+        && let Ok(items) = serde_json::from_str::<Vec<TreeNode>>(&raw)
+    {
+        if !items.is_empty() || data.trash.is_empty() {
+            data.trash = items;
+        }
+    }
+
+    let c_path = cookies_sidecar_path(dir);
+    if c_path.exists()
+        && let Ok(raw) = fs::read_to_string(&c_path)
+        && let Ok(items) = serde_json::from_str::<Vec<crate::model::CookieRecord>>(&raw)
+    {
+        if !items.is_empty() || data.cookies.is_empty() {
+            data.cookies = items;
+        }
+    }
+}
+
+static LAST_HISTORY_FP: AtomicU64 = AtomicU64::new(0);
+static LAST_TRASH_FP: AtomicU64 = AtomicU64::new(0);
+static LAST_COOKIES_FP: AtomicU64 = AtomicU64::new(0);
+
+fn compute_bytes_fp(bytes: &[u8]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish() | 1
+}
+
+/// Persist high-frequency/large `history`, `trash`, and `cookies` to dedicated sidecar files
+/// (`history.jsonl`, `trash.json`, `cookies.json`) so `data.json` remains small and fast.
+pub fn save_sidecars_to_dir(dir: &Path, data: &AppData) -> Result<(), String> {
+    // 1. history.jsonl (one JSON object per line)
+    let h_path = history_sidecar_path(dir);
+    let mut h_buf = String::new();
+    for entry in &data.history {
+        if let Ok(line) = serde_json::to_string(entry) {
+            h_buf.push_str(&line);
+            h_buf.push('\n');
+        }
+    }
+    let h_fp = compute_bytes_fp(h_buf.as_bytes());
+    if !h_path.exists() || LAST_HISTORY_FP.load(Ordering::Relaxed) != h_fp {
+        write_file_atomic_secure(&h_path, h_buf.as_bytes())?;
+        LAST_HISTORY_FP.store(h_fp, Ordering::Relaxed);
+    }
+
+    // 2. trash.json
+    let t_path = trash_sidecar_path(dir);
+    let t_bytes = serde_json::to_vec(&data.trash)
+        .map_err(|e| format!("Failed to serialize trash sidecar: {e}"))?;
+    let t_fp = compute_bytes_fp(&t_bytes);
+    if !t_path.exists() || LAST_TRASH_FP.load(Ordering::Relaxed) != t_fp {
+        write_file_atomic_secure(&t_path, &t_bytes)?;
+        LAST_TRASH_FP.store(t_fp, Ordering::Relaxed);
+    }
+
+    // 3. cookies.json
+    let c_path = cookies_sidecar_path(dir);
+    let c_bytes = serde_json::to_vec(&data.cookies)
+        .map_err(|e| format!("Failed to serialize cookies sidecar: {e}"))?;
+    let c_fp = compute_bytes_fp(&c_bytes);
+    if !c_path.exists() || LAST_COOKIES_FP.load(Ordering::Relaxed) != c_fp {
+        write_file_atomic_secure(&c_path, &c_bytes)?;
+        LAST_COOKIES_FP.store(c_fp, Ordering::Relaxed);
+    }
+
+    Ok(())
+}
+
 fn load_app_data_from_dir(dir: &Path) -> (AppData, bool) {
     let path = dir.join("data.json");
     if path.exists() {
-        if let Some(parsed) = try_parse_app_data_file(&path) {
+        if let Some(mut parsed) = try_parse_app_data_file(&path) {
             if parsed.schema_version > CURRENT_SCHEMA_VERSION {
                 push_storage_warning(format!(
                     "检测到更新版本的数据格式 (schema v{} > v{})，请升级 WePost 以避免字段丢失",
                     parsed.schema_version, CURRENT_SCHEMA_VERSION
                 ));
             }
+            load_sidecars_into(dir, &mut parsed);
             return (parsed, false);
         }
         // Data file exists but failed to read/parse: quarantine it and recover from newest valid backup.
         quarantine_corrupt_data_file(&path);
         let backup_dir = dir.join("backups");
         for (bname, bpath) in list_backups_in_dir(&backup_dir) {
-            if let Some(recovered) = try_parse_app_data_file(&bpath) {
+            if let Some(mut recovered) = try_parse_app_data_file(&bpath) {
+                load_sidecars_into(dir, &mut recovered);
                 eprintln!(
                     "[WePost storage] Recovered AppData from backup {}",
                     bpath.display()
@@ -426,9 +534,16 @@ pub fn save_app_data(data: &AppData) -> Result<(), String> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app_data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
-    let _proc_lock = CrossProcessFileLock::acquire(&dir);
+    let _proc_lock = CrossProcessFileLock::acquire(&dir)?;
 
-    let secured = crate::vault::encrypt_app_data_for_disk(data);
+    // Write high-frequency large collections to dedicated sidecars (`history.jsonl`, `trash.json`, `cookies.json`)
+    save_sidecars_to_dir(&dir, data)?;
+
+    let mut secured = crate::vault::encrypt_app_data_for_disk(data);
+    // Keep `data.json` lean by omitting sidecar-backed collections
+    secured.history.clear();
+    secured.trash.clear();
+    secured.cookies.clear();
     let json = serde_json::to_string_pretty(&secured)
         .map_err(|e| format!("Failed to serialize data: {e}"))?;
     let target = data_file_path();
@@ -493,6 +608,7 @@ pub fn save_ui_state_async(snapshot: UiStateSnapshot) {
 struct AsyncSaveState {
     pending: Mutex<Option<(u64, AppData)>>,
     pending_ui: Mutex<Option<UiStateSnapshot>>,
+    in_flight: Mutex<bool>,
     flushing: AtomicBool,
     condvar: Condvar,
     done_condvar: Condvar,
@@ -506,6 +622,7 @@ fn async_saver() -> &'static Arc<AsyncSaveState> {
         let state = Arc::new(AsyncSaveState {
             pending: Mutex::new(None),
             pending_ui: Mutex::new(None),
+            in_flight: Mutex::new(false),
             flushing: AtomicBool::new(false),
             condvar: Condvar::new(),
             done_condvar: Condvar::new(),
@@ -546,6 +663,14 @@ fn async_saver() -> &'static Arc<AsyncSaveState> {
                         }
                     }
 
+                    {
+                        let mut busy = worker_state
+                            .in_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *busy = true;
+                    }
+
                     let item = worker_state
                         .pending
                         .lock()
@@ -569,7 +694,14 @@ fn async_saver() -> &'static Arc<AsyncSaveState> {
                         let _ = write_file_atomic_secure(&ui_state_file_path(), &bytes);
                     }
 
-                    worker_state.done_condvar.notify_all();
+                    {
+                        let mut busy = worker_state
+                            .in_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *busy = false;
+                        worker_state.done_condvar.notify_all();
+                    }
                 }
             });
         state
@@ -599,6 +731,22 @@ pub fn flush_storage() {
     };
     saver.flushing.store(true, Ordering::SeqCst);
     saver.condvar.notify_one();
+    // Wait for any in-flight background write to finish so we never interleave old/new snapshots
+    {
+        let mut busy = saver.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while *busy {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (g, _) = saver
+                .done_condvar
+                .wait_timeout(busy, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            busy = g;
+        }
+    }
     let pending_data = saver
         .pending
         .lock()
@@ -640,33 +788,74 @@ pub fn redact_value_for_export(v: &str) -> String {
     }
 }
 
-/// Redacts common inline hardcoded secrets (JWTs, sk-/ghp_/AKIA tokens, PEM blocks) in bodies/scripts.
+/// Redacts common inline hardcoded secrets (JWTs, sk-/ghp_/AKIA/glpat-/LTAI/AKID/AIza/xoxb- tokens,
+/// URL credentials, query secrets, PEM blocks) in bodies/scripts/URLs.
 pub fn redact_text_secrets_for_export(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    if raw.contains("-----BEGIN") && raw.contains("PRIVATE KEY-----") {
+    if raw.contains("-----BEGIN ") && raw.contains("KEY-----") {
         return "{{REDACTED_PRIVATE_KEY}}".to_string();
     }
     let mut out = String::with_capacity(raw.len());
+    let mut prev_sensitive_key = false;
     for token in raw.split_inclusive(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '=' | ')' | '}' | ']')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '&' | '=' | ')' | '}' | ']' | '?'
+            )
     }) {
         let trimmed = token.trim_end_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '=' | ')' | '}' | ']')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ',' | ';' | '&' | '=' | ')' | '}' | ']' | '?'
+                )
         });
         let suffix = &token[trimmed.len()..];
+
+        // Redact embedded URL credentials: `https://user:pass@host` -> `https://{{REDACTED}}@host`
+        if let Some(scheme_pos) = trimmed.find("://") {
+            let after_scheme = &trimmed[scheme_pos + 3..];
+            if let Some(at_pos) = after_scheme.find('@') {
+                let auth_part = &after_scheme[..at_pos];
+                if auth_part.contains(':')
+                    && !auth_part.contains('/')
+                    && !is_template_placeholder(auth_part)
+                {
+                    out.push_str(&trimmed[..scheme_pos + 3]);
+                    out.push_str("{{REDACTED}}@");
+                    out.push_str(&after_scheme[at_pos + 1..]);
+                    out.push_str(suffix);
+                    prev_sensitive_key = false;
+                    continue;
+                }
+            }
+        }
+
         let is_secret_tok = trimmed.starts_with("eyJhbGciOi")
             || trimmed.starts_with("sk-proj-")
             || trimmed.starts_with("sk-ant-")
-            || (trimmed.starts_with("sk-") && trimmed.len() >= 24)
-            || (trimmed.starts_with("ghp_") && trimmed.len() >= 24)
+            || (trimmed.starts_with("sk-") && trimmed.len() >= 16)
+            || (trimmed.starts_with("ghp_") && trimmed.len() >= 16)
+            || (trimmed.starts_with("glpat-") && trimmed.len() >= 16)
+            || (trimmed.starts_with("xoxb-") && trimmed.len() >= 20)
+            || (trimmed.starts_with("AIza") && trimmed.len() >= 24)
+            || (trimmed.starts_with("LTAI") && trimmed.len() >= 16)
+            || (trimmed.starts_with("AKID") && trimmed.len() >= 16)
             || (trimmed.starts_with("AKIA") && trimmed.len() == 20);
-        if is_secret_tok {
+
+        if is_secret_tok
+            || (prev_sensitive_key && !trimmed.is_empty() && !is_template_placeholder(trimmed))
+        {
             out.push_str("{{REDACTED}}");
             out.push_str(suffix);
+            prev_sensitive_key = false;
         } else {
             out.push_str(token);
+            prev_sensitive_key =
+                suffix.starts_with('=') && crate::vault::is_sensitive_env_key(trimmed);
         }
     }
     out
@@ -799,6 +988,7 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
             .map_err(|e| format!("写入 shared_field_notes.json 失败: {e}"))?;
     }
 
+    let mut written_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut count = 0usize;
     for node in &ws.nodes {
         if node.is_draft == Some(true) {
@@ -893,9 +1083,52 @@ pub fn export_workspace_git_dir(ws: &WorkspaceRecord, out_dir: &Path) -> Result<
         let safe_node = redact_node_for_export(node);
         let content =
             to_deterministic_pretty_json(&safe_node).map_err(|e| format!("序列化请求失败: {e}"))?;
-        fs::write(folder.join(fname), content).map_err(|e| format!("写入文件失败: {e}"))?;
+        let out_file = folder.join(fname);
+        fs::write(&out_file, content).map_err(|e| format!("写入文件失败: {e}"))?;
+        if let Ok(canon_f) = out_file.canonicalize() {
+            written_files.insert(canon_f);
+        }
         count += 1;
     }
+
+    // Remove stale `.wepost.json` ghost files from previous exports (never touches `.git` or non-wepost files)
+    fn cleanup_stale_wepost_files(
+        dir: &Path,
+        written: &std::collections::HashSet<PathBuf>,
+        depth: usize,
+    ) {
+        if depth > MAX_GIT_IMPORT_DEPTH {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                    continue;
+                }
+                cleanup_stale_wepost_files(&p, written, depth + 1);
+            } else if ft.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.ends_with(".wepost.json"))
+                && let Ok(canon) = p.canonicalize()
+                && !written.contains(&canon)
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    cleanup_stale_wepost_files(out_dir, &written_files, 0);
+
     Ok(count)
 }
 
@@ -905,11 +1138,23 @@ pub fn list_backups() -> Vec<(String, PathBuf)> {
     list_backups_in_dir(&backup_dir)
 }
 
-/// Restore `AppData` from a rolling backup file.
+/// Restore `AppData` from a rolling backup file (auto-backing up current `data.json` first).
 pub fn restore_backup(path: &Path) -> Result<AppData, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("读取备份失败: {e}"))?;
     let mut parsed: AppData =
         serde_json::from_str(&raw).map_err(|e| format!("解析备份 JSON 失败: {e}"))?;
+    let current_data = data_file_path();
+    if current_data.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pre_restore = app_data_dir()
+            .join("backups")
+            .join(format!("data.pre-restore.{ts}.json"));
+        let _ = fs::create_dir_all(app_data_dir().join("backups"));
+        let _ = fs::copy(&current_data, &pre_restore);
+    }
     crate::vault::decrypt_app_data_in_place(&mut parsed);
     save_app_data(&parsed)?;
     Ok(parsed)
@@ -1011,24 +1256,38 @@ pub fn import_workspace_git_dir_with_envs(
                     existing.clone()
                 } else {
                     let new_fid = crate::model::new_id();
+                    // Restore folder metadata (`docs`, `auth`, `pre_script`, `post_script`) from `_folder.json` if present
+                    let folder_meta_path = root_dir.join(&accum).join("_folder.json");
+                    let meta_node = fs::symlink_metadata(&folder_meta_path)
+                        .ok()
+                        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                        .and_then(|_| fs::read_to_string(&folder_meta_path).ok())
+                        .and_then(|s| serde_json::from_str::<TreeNode>(&s).ok());
                     nodes.push(TreeNode {
                         id: new_fid.clone(),
-                        name: seg.to_string_lossy().to_string(),
+                        name: meta_node
+                            .as_ref()
+                            .map(|m| m.name.clone())
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or_else(|| seg.to_string_lossy().to_string()),
                         node_type: "folder".to_string(),
                         parent_id: Some(parent_id.clone()),
                         method: None,
                         url: None,
-                        headers: vec![],
+                        headers: meta_node
+                            .as_ref()
+                            .map(|m| m.headers.clone())
+                            .unwrap_or_default(),
                         params: vec![],
                         body: None,
                         body_type: None,
                         form_params: vec![],
-                        auth: None,
+                        auth: meta_node.as_ref().and_then(|m| m.auth.clone()),
                         plugin_protocol: None,
                         plugin_payload: None,
-                        pre_script: None,
-                        post_script: None,
-                        docs: None,
+                        pre_script: meta_node.as_ref().and_then(|m| m.pre_script.clone()),
+                        post_script: meta_node.as_ref().and_then(|m| m.post_script.clone()),
+                        docs: meta_node.as_ref().and_then(|m| m.docs.clone()),
                         saved_example: None,
                         response_notes: HashMap::new(),
                         is_draft: None,
@@ -1307,6 +1566,182 @@ pub fn import_from_legacy_webview() -> Result<(Vec<WorkspaceRecord>, String, &'s
     Err("未在本机检测到 WePost v0.1 或原 Vela 的本地数据".to_string())
 }
 
+/// Enforce storage quotas on `history` and `trash` before persisting (#368).
+pub fn enforce_storage_quotas(data: &mut AppData, max_history: usize, max_trash: usize) {
+    if data.history.len() > max_history {
+        data.history.truncate(max_history);
+    }
+    if data.trash.len() > max_trash {
+        data.trash.truncate(max_trash);
+    }
+}
+
+/// Clamp exported filenames for cross-platform safety including Windows `MAX_PATH` (#369).
+pub fn clamp_cross_platform_filename(name: &str, max_chars: usize) -> String {
+    let cap = max_chars.clamp(16, 120);
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(cap)
+        .collect();
+    let trimmed = cleaned.trim_matches([' ', '.']).to_string();
+    if trimmed.is_empty() {
+        "untitled".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Per-workspace sharded persistence (`workspaces/<ws_id>.json`) (#356).
+pub fn save_workspace_shard(dir: &Path, ws: &WorkspaceRecord) -> Result<PathBuf, String> {
+    let ws_dir = dir.join("workspaces");
+    fs::create_dir_all(&ws_dir).map_err(|e| format!("创建工作区分片目录失败: {e}"))?;
+    let safe_id: String = ws
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = ws_dir.join(format!("{safe_id}.json"));
+    let bytes = serde_json::to_vec_pretty(ws).map_err(|e| format!("序列化工作区分片失败: {e}"))?;
+    write_file_atomic_secure(&path, &bytes)?;
+    Ok(path)
+}
+
+pub fn load_workspace_shard(dir: &Path, ws_id: &str) -> Result<WorkspaceRecord, String> {
+    let safe_id: String = ws_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join("workspaces").join(format!("{safe_id}.json"));
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取工作区分片失败: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("解析工作区分片失败: {e}"))
+}
+
+/// Git-ignored `.wepost.local.env` secret override loader/writer (#359).
+pub fn save_local_env_overrides(
+    repo_dir: &Path,
+    overrides: &HashMap<String, String>,
+) -> Result<PathBuf, String> {
+    let path = repo_dir.join(".wepost.local.env");
+    let mut lines: Vec<String> = overrides.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    lines.sort();
+    write_file_atomic_secure(&path, (lines.join("\n") + "\n").as_bytes())?;
+    Ok(path)
+}
+
+pub fn load_local_env_overrides(repo_dir: &Path) -> HashMap<String, String> {
+    let path = repo_dir.join(".wepost.local.env");
+    let mut out = HashMap::new();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return out;
+    };
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            out.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+/// GFS tiered backup retention selector (#362):
+/// keeps 5-min snapshots from last hour, hourly snapshots from last 24h, and daily snapshots from last 14 days.
+pub fn select_gfs_backups_to_delete(snapshots: &[(PathBuf, u64)], now_secs: u64) -> Vec<PathBuf> {
+    let mut sorted = snapshots.to_vec();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1)); // newest first
+    let mut kept_hours = std::collections::HashSet::new();
+    let mut kept_days = std::collections::HashSet::new();
+    let mut to_delete = Vec::new();
+    for (path, ts) in sorted {
+        let age = now_secs.saturating_sub(ts);
+        if age <= 3600 {
+            continue; // keep all within last 1 hour
+        } else if age <= 86400 {
+            let h_bucket = ts / 3600;
+            if !kept_hours.insert(h_bucket) {
+                to_delete.push(path);
+            }
+        } else if age <= 14 * 86400 {
+            let d_bucket = ts / 86400;
+            if !kept_days.insert(d_bucket) {
+                to_delete.push(path);
+            }
+        } else {
+            to_delete.push(path);
+        }
+    }
+    to_delete
+}
+
+/// Salvage valid workspaces and nodes from a partially corrupted `data.json` (#364).
+pub fn salvage_corrupt_app_data_json(raw: &str) -> Option<AppData> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let ws_arr = val.get("workspaces")?.as_array()?;
+    let mut salvaged_ws = Vec::new();
+    for item in ws_arr {
+        if let Ok(ws) = serde_json::from_value::<WorkspaceRecord>(item.clone()) {
+            salvaged_ws.push(ws);
+        } else if let Some(obj) = item.as_object() {
+            // Node-level salvage inside a partially corrupt workspace
+            let mut nodes = Vec::new();
+            if let Some(narr) = obj.get("nodes").and_then(|v| v.as_array()) {
+                for n in narr {
+                    if let Ok(tn) = serde_json::from_value::<TreeNode>(n.clone()) {
+                        nodes.push(tn);
+                    }
+                }
+            }
+            if !nodes.is_empty() {
+                salvaged_ws.push(WorkspaceRecord {
+                    id: obj
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("salvaged_ws")
+                        .to_string(),
+                    name: obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Recovered Workspace")
+                        .to_string(),
+                    disk_path: None,
+                    nodes,
+                    envs: Vec::new(),
+                    active_env_id: String::new(),
+                    shared_field_notes: HashMap::new(),
+                });
+            }
+        }
+    }
+    if salvaged_ws.is_empty() {
+        return None;
+    }
+    let mut app = AppData::default();
+    app.active_workspace_id = salvaged_ws[0].id.clone();
+    app.workspaces = salvaged_ws;
+    Some(app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,6 +1933,79 @@ mod tests {
             loaded.extra_fields.get("futureField"),
             Some(&serde_json::json!({"ok": true}))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_proxy_overrides_and_live_preset_persist_across_restarts() {
+        let dir =
+            std::env::temp_dir().join(format!("wepost_req_proxy_persist_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut data = AppData::default();
+        let req_id = "req-jump-1".to_string();
+        data.saved_proxy_presets
+            .push(crate::model::SavedProxyPreset {
+                id: "ssh-jump-1".into(),
+                name: "Test Jumpbox".into(),
+                kind: "ssh".into(),
+                scheme: "ssh".into(),
+                host: "198.51.100.10".into(),
+                port: "22".into(),
+                username: "ops".into(),
+                password: "test-password".into(),
+            });
+        data.request_proxy_overrides.insert(
+            req_id.clone(),
+            crate::model::RequestProxyOverride {
+                mode: "ssh".into(),
+                profile_id: Some("ssh-jump-1".into()),
+                ssh_host: "198.51.100.10".into(),
+                ssh_port: "22".into(),
+                ssh_username: "ops".into(),
+                ssh_password: "test-password".into(),
+                ..Default::default()
+            },
+        );
+
+        let secured = crate::vault::encrypt_app_data_for_disk(&data);
+        let json = serde_json::to_string_pretty(&secured).unwrap();
+        fs::write(dir.join("data.json"), json).unwrap();
+
+        let (mut loaded, recovered) = load_app_data_from_dir(&dir);
+        assert!(!recovered);
+        let ov = loaded
+            .request_proxy_overrides
+            .get(&req_id)
+            .expect("request_proxy_overrides entry should persist across restarts");
+        assert_eq!(ov.mode, "ssh");
+        assert_eq!(ov.profile_id.as_deref(), Some("ssh-jump-1"));
+        assert_eq!(ov.ssh_host, "198.51.100.10");
+        assert_eq!(ov.ssh_port, "22");
+        assert_eq!(ov.ssh_username, "ops");
+        assert_eq!(ov.ssh_password, "test-password");
+
+        // Editing the preset dynamically updates live resolution without breaking selection
+        loaded.saved_proxy_presets[0].host = "198.51.100.20".into();
+        loaded.saved_proxy_presets[0].port = "2222".into();
+        let resolved = crate::ssh_tunnel::resolve_live_proxy_override(
+            loaded.request_proxy_overrides.get(&req_id).unwrap(),
+            &loaded.saved_proxy_presets,
+        );
+        assert_eq!(resolved.mode, "ssh");
+        assert_eq!(resolved.ssh_host, "198.51.100.20");
+        assert_eq!(resolved.ssh_port, "2222");
+
+        // Direct/inherit mode must never be overridden back to SSH even if stale profile_id exists
+        let direct_ov = crate::model::RequestProxyOverride {
+            mode: "direct".into(),
+            profile_id: Some("ssh-jump-1".into()),
+            ..Default::default()
+        };
+        let resolved_direct =
+            crate::ssh_tunnel::resolve_live_proxy_override(&direct_ov, &loaded.saved_proxy_presets);
+        assert_eq!(resolved_direct.mode, "direct");
 
         let _ = fs::remove_dir_all(&dir);
     }

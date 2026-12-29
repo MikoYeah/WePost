@@ -39,7 +39,6 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - name: Run cargo clippy
-        if: runner.os == 'Linux'
         run: cargo clippy --all-targets --locked -- -D clippy::correctness
       - name: Run cargo test
         run: cargo test --locked

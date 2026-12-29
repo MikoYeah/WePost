@@ -197,8 +197,18 @@ fn eval_jsonpath_checked(root: &Value, expr: &str) -> Result<Vec<Value>, String>
 
 fn eval_filter_operand<'a>(raw: &str, item: &'a Value, root: &'a Value) -> Option<Value> {
     let t = raw.trim();
-    if t.starts_with('@') {
-        let sub = format!("${}", &t[1..]);
+    if let Some(inner) = t.strip_prefix("length(").and_then(|s| s.strip_suffix(')')) {
+        let val = eval_filter_operand(inner, item, root)?;
+        let len = match val {
+            Value::String(s) => s.chars().count(),
+            Value::Array(a) => a.len(),
+            Value::Object(o) => o.len(),
+            _ => return None,
+        };
+        return Some(Value::Number((len as u64).into()));
+    }
+    if let Some(stripped) = t.strip_prefix('@') {
+        let sub = format!("${stripped}");
         return eval_jsonpath_refs(item, &sub)
             .ok()?
             .into_iter()
@@ -236,12 +246,28 @@ fn eval_filter_operand<'a>(raw: &str, item: &'a Value, root: &'a Value) -> Optio
 }
 
 fn eval_filter_atom(atom: &str, item: &Value, root: &Value) -> bool {
-    let mut t = atom.trim();
-    while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
-        t = t[1..t.len() - 1].trim();
-    }
+    let t = strip_balanced_outer_parens(atom);
     if let Some(rest) = t.strip_prefix('!') {
         return !eval_filter_atom(rest, item, root);
+    }
+    for kw in [" contains ", " startsWith "] {
+        if let Some(pos) = find_op_outside_quotes(t, kw) {
+            let lhs = eval_filter_operand(&t[..pos], item, root);
+            let rhs = eval_filter_operand(&t[pos + kw.len()..], item, root);
+            return match (lhs, rhs) {
+                (Some(Value::String(a)), Some(Value::String(b))) => {
+                    if kw.contains("contains") {
+                        a.contains(&b)
+                    } else {
+                        a.starts_with(&b)
+                    }
+                }
+                (Some(Value::Array(arr)), Some(val)) if kw.contains("contains") => {
+                    arr.contains(&val)
+                }
+                _ => false,
+            };
+        }
     }
     for op in ["==", "!=", ">=", "<=", ">", "<"] {
         if let Some(pos) = find_op_outside_quotes(t, op) {
@@ -314,12 +340,53 @@ fn find_op_outside_quotes(s: &str, op: &str) -> Option<usize> {
     None
 }
 
+fn strip_balanced_outer_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if !s.starts_with('(') || !s.ends_with(')') || s.len() < 2 {
+            return s;
+        }
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut in_q: Option<u8> = None;
+        let mut esc = false;
+        let mut wraps_whole = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if let Some(q) = in_q {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == q {
+                    in_q = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_q = Some(b);
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && i + 1 < bytes.len() {
+                    wraps_whole = false;
+                    break;
+                }
+            }
+        }
+        if wraps_whole && depth == 0 {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
 fn split_filter_outside_quotes<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let sb = sep.as_bytes();
     let mut in_q: Option<u8> = None;
     let mut esc = false;
+    let mut paren_depth = 0i32;
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
@@ -334,7 +401,11 @@ fn split_filter_outside_quotes<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
             }
         } else if b == b'"' || b == b'\'' {
             in_q = Some(b);
-        } else if i + sb.len() <= bytes.len() && &bytes[i..i + sb.len()] == sb {
+        } else if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            paren_depth = (paren_depth - 1).max(0);
+        } else if paren_depth == 0 && i + sb.len() <= bytes.len() && &bytes[i..i + sb.len()] == sb {
             out.push(&s[start..i]);
             i += sb.len();
             start = i;
@@ -351,18 +422,20 @@ fn eval_filter_expr(expr: &str, item: &Value, root: &Value) -> bool {
     if let Some(rest) = t.strip_prefix('?') {
         t = rest.trim();
     }
-    while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
-        t = t[1..t.len() - 1].trim();
-    }
-    for or_part in split_filter_outside_quotes(t, "||") {
-        if split_filter_outside_quotes(or_part, "&&")
+    t = strip_balanced_outer_parens(t);
+    let or_parts = split_filter_outside_quotes(t, "||");
+    if or_parts.len() > 1 {
+        return or_parts
             .into_iter()
-            .all(|and_part| eval_filter_atom(and_part, item, root))
-        {
-            return true;
-        }
+            .any(|or_part| eval_filter_expr(or_part, item, root));
     }
-    false
+    let and_parts = split_filter_outside_quotes(t, "&&");
+    if and_parts.len() > 1 {
+        return and_parts
+            .into_iter()
+            .all(|and_part| eval_filter_expr(and_part, item, root));
+    }
+    eval_filter_atom(t, item, root)
 }
 
 fn resolve_array_index(arr: &[Value], idx: isize) -> Option<&Value> {
@@ -745,6 +818,24 @@ fn parse_path_tokens_checked(s: &str) -> Result<Vec<PathTok>, String> {
         }
     }
     Ok(out)
+}
+
+/// Evaluate a JSONPath query and return `(normalized_path, matched_value)` pairs for one-click extraction (#280).
+pub fn eval_jsonpath_with_paths(root: &Value, query: &str) -> Result<Vec<(String, Value)>, String> {
+    let vals = eval_jsonpath(root, query);
+    let base = query.trim();
+    Ok(vals
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let p = if base.contains("[*]") || base.contains("..") {
+                format!("{base}#{i}")
+            } else {
+                base.to_string()
+            };
+            (p, v)
+        })
+        .collect())
 }
 
 #[cfg(test)]

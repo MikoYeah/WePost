@@ -1114,6 +1114,125 @@ pub fn export_wepost_json_with_redaction(ws: &WorkspaceRecord, redact: bool) -> 
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Export an OpenAPI 3.0 specification in clean YAML format (#257).
+pub fn export_openapi_3_yaml(ws: &WorkspaceRecord) -> String {
+    let json_str = export_openapi_3(ws);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+        return json_str;
+    };
+    let mut out = String::new();
+    write_json_as_yaml(&val, 0, &mut out);
+    out
+}
+
+fn write_json_as_yaml(val: &serde_json::Value, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match val {
+        serde_json::Value::Null => out.push_str("null\n"),
+        serde_json::Value::Bool(b) => out.push_str(&format!("{b}\n")),
+        serde_json::Value::Number(n) => out.push_str(&format!("{n}\n")),
+        serde_json::Value::String(s) => {
+            if s.contains('\n') || s.contains(':') || s.contains('#') || s.is_empty() {
+                out.push_str(&format!(
+                    "{}\n",
+                    serde_json::to_string(s).unwrap_or_default()
+                ));
+            } else {
+                out.push_str(&format!("{s}\n"));
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]\n");
+                return;
+            }
+            for item in arr {
+                out.push_str(&format!("{pad}- "));
+                if item.is_object() || item.is_array() {
+                    out.push('\n');
+                    write_json_as_yaml(item, indent + 2, out);
+                } else {
+                    write_json_as_yaml(item, indent + 2, out);
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}\n");
+                return;
+            }
+            for (k, v) in map {
+                let key_str = if k.contains(':') || k.contains('/') || k.contains(' ') {
+                    serde_json::to_string(k).unwrap_or_else(|_| k.clone())
+                } else {
+                    k.clone()
+                };
+                if v.is_object() || v.is_array() {
+                    out.push_str(&format!("{pad}{key_str}:\n"));
+                    write_json_as_yaml(v, indent + 2, out);
+                } else {
+                    out.push_str(&format!("{pad}{key_str}: "));
+                    write_json_as_yaml(v, indent + 2, out);
+                }
+            }
+        }
+    }
+}
+
+/// Export a single request + response pair as a Chrome DevTools / Charles compatible HAR 1.2 JSON file (#022).
+pub fn export_response_as_har_12(node: &TreeNode, resp: &crate::model::HttpResponseData) -> String {
+    let req_headers: Vec<serde_json::Value> = node
+        .headers
+        .iter()
+        .filter(|h| h.enabled && !h.key.trim().is_empty())
+        .map(|h| serde_json::json!({"name": h.key, "value": h.value}))
+        .collect();
+    let resp_headers: Vec<serde_json::Value> = resp
+        .headers
+        .iter()
+        .map(|(k, v)| serde_json::json!({"name": k, "value": v}))
+        .collect();
+    let har = serde_json::json!({
+        "log": {
+            "version": "1.2",
+            "creator": { "name": "WePost", "version": env!("CARGO_PKG_VERSION") },
+            "entries": [{
+                "startedDateTime": "2026-01-01T00:00:00.000Z",
+                "time": resp.duration_ms,
+                "request": {
+                    "method": node.method_str().to_uppercase(),
+                    "url": resp.final_url,
+                    "httpVersion": "HTTP/1.1",
+                    "headers": req_headers,
+                    "queryString": [],
+                    "headersSize": -1,
+                    "bodySize": node.body.as_ref().map(|b| b.len() as i64).unwrap_or(0)
+                },
+                "response": {
+                    "status": resp.status,
+                    "statusText": resp.status_text,
+                    "httpVersion": "HTTP/1.1",
+                    "headers": resp_headers,
+                    "content": {
+                        "size": resp.size_bytes,
+                        "mimeType": resp.content_type,
+                        "text": resp.body
+                    },
+                    "headersSize": -1,
+                    "bodySize": resp.size_bytes
+                },
+                "cache": {},
+                "timings": {
+                    "send": 0,
+                    "wait": resp.timeline.as_ref().map(|t| t.ttfb_ms).unwrap_or(resp.duration_ms),
+                    "receive": resp.timeline.as_ref().map(|t| t.download_ms).unwrap_or(0)
+                }
+            }]
+        }
+    });
+    serde_json::to_string_pretty(&har).unwrap_or_else(|_| "{}".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

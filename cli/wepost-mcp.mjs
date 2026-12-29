@@ -685,15 +685,58 @@ async function processMessage(req) {
   if (liveUrl) {
     try {
       const headers = { 'Content-Type': 'application/json' };
-      if (process.env.WEPOST_MCP_TOKEN) {
-        headers['X-WePost-Token'] = process.env.WEPOST_MCP_TOKEN;
+      let token = (process.env.WEPOST_MCP_TOKEN || '').trim();
+      if (!token) {
+        const candidates = [];
+        if (process.env.WEPOST_DATA_DIR) {
+          candidates.push(path.join(process.env.WEPOST_DATA_DIR, 'mcp.token'));
+        }
+        const home = process.env.HOME || process.env.USERPROFILE || '';
+        if (home) {
+          if (process.platform === 'darwin') {
+            candidates.push(path.join(home, 'Library', 'Application Support', 'WePost', 'mcp.token'));
+          } else if (process.platform === 'win32' && process.env.APPDATA) {
+            candidates.push(path.join(process.env.APPDATA, 'WePost', 'mcp.token'));
+          } else {
+            candidates.push(path.join(home, '.local', 'share', 'wepost', 'mcp.token'));
+            candidates.push(path.join(home, '.config', 'WePost', 'mcp.token'));
+          }
+        }
+        for (const p of candidates) {
+          try {
+            if (fs.existsSync(p)) {
+              const t = fs.readFileSync(p, 'utf8').trim();
+              if (t) {
+                token = t;
+                break;
+              }
+            }
+          } catch {}
+        }
+      }
+      if (token) {
+        headers['X-WePost-Token'] = token;
+        headers['Authorization'] = `Bearer ${token}`;
       }
       const res = await fetch(liveUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify(req),
+        signal: AbortSignal.timeout(30000),
       });
       if (res.status === 202 || id === undefined) return;
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        sendJson({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32001,
+            message: `Live WePost MCP HTTP ${res.status}: ${errBody.slice(0, 240) || res.statusText}`,
+          },
+        });
+        return;
+      }
       const text = await res.text();
       if (text.trim()) {
         process.stdout.write(`${text.trim()}\n`);

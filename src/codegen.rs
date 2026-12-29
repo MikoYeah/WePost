@@ -45,6 +45,48 @@ impl CodeLang {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodegenOptions {
+    /// Replace sensitive header/auth values with placeholder or env-var lookups instead of plaintext secrets.
+    pub redact_secrets: bool,
+    /// Emit language-idiomatic env-var lookups (e.g. `$API_TOKEN`) when redacting secrets.
+    pub use_env_vars: bool,
+}
+
+/// Generate code with optional secret redaction / environment variable placeholders.
+pub fn generate_code_with_options(
+    lang: CodeLang,
+    node: &TreeNode,
+    env: Option<&EnvConfig>,
+    opts: CodegenOptions,
+) -> String {
+    if !opts.redact_secrets {
+        return generate_code(node, env, lang);
+    }
+    let mut safe_node = crate::storage::redact_node_for_export(node);
+    if opts.use_env_vars {
+        let placeholder = match lang {
+            CodeLang::PythonRequests | CodeLang::PythonHttpx => "os.environ['WEPOST_TOKEN']",
+            CodeLang::JsFetch | CodeLang::TsFetch => "process.env.WEPOST_TOKEN",
+            _ => "$WEPOST_TOKEN",
+        };
+        for h in &mut safe_node.headers {
+            if h.value == "{{REDACTED}}" {
+                h.value = placeholder.to_string();
+            }
+        }
+        if let Some(auth) = safe_node.auth.as_mut() {
+            if auth.token.as_deref() == Some("{{REDACTED}}") {
+                auth.token = Some(placeholder.to_string());
+            }
+            if auth.api_key_value.as_deref() == Some("{{REDACTED}}") {
+                auth.api_key_value = Some(placeholder.to_string());
+            }
+        }
+    }
+    generate_code(&safe_node, env, lang)
+}
+
 struct ResolvedRequest {
     raw_method: String,
     method: String,
@@ -848,6 +890,21 @@ pub fn generate_code(node: &TreeNode, env: Option<&EnvConfig>, lang: CodeLang) -
         }
     };
     format!("{prefix_note}{body_code}")
+}
+
+/// Generate streaming SSE client code for JS (`ReadableStream`), Python (`iter_lines`), or Go (`bufio.Scanner`) (#263).
+pub fn generate_sse_stream_code(url: &str, lang: &str) -> String {
+    match lang.to_ascii_lowercase().as_str() {
+        "python" => format!(
+            "import requests\nwith requests.get(\"{url}\", headers={{\"Accept\": \"text/event-stream\"}}, stream=True) as r:\n    for line in r.iter_lines(decode_unicode=True):\n        if line:\n            print(line)\n"
+        ),
+        "go" => format!(
+            "req, _ := http.NewRequest(\"GET\", \"{url}\", nil)\nreq.Header.Set(\"Accept\", \"text/event-stream\")\nresp, _ := http.DefaultClient.Do(req)\nscanner := bufio.NewScanner(resp.Body)\nfor scanner.Scan() {{ fmt.Println(scanner.Text()) }}\n"
+        ),
+        _ => format!(
+            "const res = await fetch(\"{url}\", {{ headers: {{ Accept: \"text/event-stream\" }} }});\nconst reader = res.body.getReader();\nconst decoder = new TextDecoder();\nwhile (true) {{\n  const {{ done, value }} = await reader.read();\n  if (done) break;\n  console.log(decoder.decode(value, {{ stream: true }}));\n}}\n"
+        ),
+    }
 }
 
 #[cfg(test)]

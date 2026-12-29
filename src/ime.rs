@@ -72,8 +72,11 @@ impl<V: EntityInputHandler> Element for ImeBridge<V> {
     }
 }
 
-/// Convert UTF-16 code unit offset (used by OS IME APIs) to UTF-8 byte offset in `s`.
+/// Fast ASCII fast-path + UTF-16 code unit offset conversion (#185): O(1) for ASCII strings!
 pub fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
+    if s.is_ascii() {
+        return utf16_offset.min(s.len());
+    }
     let mut u16_count = 0usize;
     for (byte_idx, ch) in s.char_indices() {
         if u16_count >= utf16_offset {
@@ -84,8 +87,11 @@ pub fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
     s.len()
 }
 
-/// Convert char index (used by our cursor) to UTF-16 code unit offset.
+/// Convert char index (used by our cursor) to UTF-16 code unit offset with O(1) ASCII fast-path (#185).
 pub fn char_idx_to_utf16(s: &str, char_idx: usize) -> usize {
+    if s.is_ascii() {
+        return char_idx.min(s.len());
+    }
     s.chars().take(char_idx).map(char::len_utf16).sum()
 }
 

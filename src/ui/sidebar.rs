@@ -559,7 +559,7 @@ impl WePostApp {
                                 .child("暂无历史记录，发送请求后会自动保存。"),
                         )
                     })
-                    .children(self.data.history.iter().map(|h| {
+                    .children(self.data.history.iter().take(200).map(|h| {
                         let m_col = method_color(theme, &h.method);
                         let m_bg = method_tint_bg(theme, &h.method);
                         let st_col = if (200..300).contains(&h.status) {
@@ -776,461 +776,304 @@ impl WePostApp {
                                         }),
                                 )
                             })
-                            .children(rows.into_iter().map(|(node, depth)| {
-                                let is_req = node.is_request();
-                                let is_active = if is_req {
-                                    self.active_folder_id.is_none()
-                                        && self.active_req_id.as_deref() == Some(&node.id)
-                                } else {
-                                    self.active_folder_id.as_deref() == Some(&node.id)
-                                };
-                                let is_expanded = self.expanded.contains(&node.id);
-                                let node_id = node.id.clone();
-                                let chev_id = node.id.clone();
-                                let ctx_id = node.id.clone();
-                                let del_id = node.id.clone();
-                                let capped_depth = depth.min(5);
-                                let base_indent = 6.0 + (capped_depth as f32) * 12.0;
-                                let indent = px(if is_req && capped_depth > 0 {
-                                    base_indent + 6.0
-                                } else {
-                                    base_indent
-                                });
-
-                                let is_renaming_here = self.active_field == ActiveField::ReqName
-                                    && self.renaming_node.as_ref().is_some_and(
-                                        |(nid, _, in_tab)| nid == &node.id && !*in_tab,
-                                    );
-                                let is_col_row = !is_req && node.node_type == "collection";
-                                let drag_node_id = node.id.clone();
-                                let drag_node_label = node.name.clone();
-                                let drop_target_id = node.id.clone();
-                                let accent_drop = theme.accent;
-                                let row = div()
-                                    .id(SharedString::from(format!("tree-{}", node.id)))
-                                    .group("tree-row")
-                                    .h(if is_col_row || is_renaming_here {
-                                        px(30.0)
+                            .when(rows.len() > 80, |d| {
+                                let scroll_y: f32 = (-self.sidebar_scroll.offset().y).into();
+                                let row_h = 28.0_f32;
+                                let start_idx =
+                                    ((scroll_y / row_h).floor() as isize - 12).max(0) as usize;
+                                let top_h = (start_idx as f32) * row_h;
+                                d.when(top_h > 0.5, |dd| {
+                                    dd.child(div().h(px(top_h)).flex_shrink_0())
+                                })
+                            })
+                            .children(
+                                {
+                                    let total_rows = rows.len();
+                                    let (win_start, win_end) = if total_rows > 80 {
+                                        let scroll_y: f32 =
+                                            (-self.sidebar_scroll.offset().y).into();
+                                        let row_h = 28.0_f32;
+                                        let s = ((scroll_y / row_h).floor() as isize - 12).max(0)
+                                            as usize;
+                                        let e = (s + 72).min(total_rows);
+                                        (s.min(total_rows), e)
                                     } else {
-                                        px(27.0)
-                                    })
-                                    .when(is_col_row && depth == 0, |d| d.mt(px(3.0)))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .pl(indent)
-                                    .pr(px(6.0))
-                                    .rounded(r_sm)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .cursor_pointer()
-                                    .when(!is_renaming_here, |d| {
-                                        d.on_drag(
-                                            DragTreeNode {
-                                                id: drag_node_id,
-                                                label: drag_node_label,
-                                            },
-                                            |drag, _, _, cx| {
-                                                cx.new(|_| DragPreview {
-                                                    label: drag.label.clone().into(),
-                                                })
-                                            },
-                                        )
-                                    })
-                                    .drag_over::<DragTreeNode>(move |s, _, _, _| {
-                                        s.border_t_2().border_color(accent_drop)
-                                    })
-                                    .on_drop(cx.listener(
-                                        move |this, dragged: &DragTreeNode, _, cx| {
-                                            this.move_tree_node(&dragged.id, &drop_target_id, cx);
-                                        },
-                                    ))
-                                    .bg(if is_active {
-                                        if theme.is_soft_style {
-                                            theme.bg_active
+                                        (0, total_rows)
+                                    };
+                                    rows.into_iter()
+                                        .skip(win_start)
+                                        .take(win_end.saturating_sub(win_start))
+                                }
+                                .map(|(node, depth)| {
+                                    let is_req = node.is_request();
+                                    let is_active = if is_req {
+                                        self.active_folder_id.is_none()
+                                            && self.active_req_id.as_deref() == Some(&node.id)
+                                    } else {
+                                        self.active_folder_id.as_deref() == Some(&node.id)
+                                    };
+                                    let is_expanded = self.expanded.contains(&node.id);
+                                    let node_id = node.id.clone();
+                                    let chev_id = node.id.clone();
+                                    let ctx_id = node.id.clone();
+                                    let del_id = node.id.clone();
+                                    let capped_depth = depth.min(5);
+                                    let base_indent = 6.0 + (capped_depth as f32) * 12.0;
+                                    let indent = px(if is_req && capped_depth > 0 {
+                                        base_indent + 6.0
+                                    } else {
+                                        base_indent
+                                    });
+
+                                    let is_renaming_here = self.active_field
+                                        == ActiveField::ReqName
+                                        && self.renaming_node.as_ref().is_some_and(
+                                            |(nid, _, in_tab)| nid == &node.id && !*in_tab,
+                                        );
+                                    let is_col_row = !is_req && node.node_type == "collection";
+                                    let drag_node_id = node.id.clone();
+                                    let drag_node_label = node.name.clone();
+                                    let drop_target_id = node.id.clone();
+                                    let accent_drop = theme.accent;
+                                    let row = div()
+                                        .id(SharedString::from(format!("tree-{}", node.id)))
+                                        .group("tree-row")
+                                        .h(if is_col_row || is_renaming_here {
+                                            px(30.0)
                                         } else {
-                                            theme.accent_soft
-                                        }
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .relative()
-                                    .children((0..capped_depth).map(|lvl| {
-                                        let gx = 6.0 + (lvl as f32) * 12.0 + 5.0;
-                                        let mut guide_col = theme.border_hairline;
-                                        guide_col.a *= 0.38;
-                                        div()
-                                            .absolute()
-                                            .left(px(gx))
-                                            .top(px(0.0))
-                                            .bottom(px(0.0))
-                                            .w(px(1.0))
-                                            .bg(guide_col)
-                                    }))
-                                    .hover(|s| s.bg(theme.bg_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(
-                                            move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.popup_menu = PopupMenu::None;
-                                                this.ctx_menu = Some((
-                                                    ctx_id.clone(),
-                                                    ev.position.x,
-                                                    ev.position.y,
-                                                ));
-                                                cx.notify();
-                                            },
-                                        ),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.ctx_menu = None;
-                                            if is_renaming_here {
-                                                return;
-                                            }
-                                            if is_req {
-                                                this.select_request(node_id.clone(), cx);
-                                            } else {
-                                                this.active_folder_id = Some(node_id.clone());
-                                                this.active_field = ActiveField::None;
-                                                cx.notify();
-                                            }
-                                        }),
-                                    );
-
-                                if is_req {
-                                    let raw_m = node.method_str();
-                                    let short_m = method_short_label(raw_m);
-                                    let m_col = method_color(theme, raw_m);
-                                    if is_renaming_here {
-                                        row.child(
-                                            div()
-                                                .w(px(32.0))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_start()
-                                                .text_size(px(10.0))
-                                                .font_family(FONT_MONO)
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(m_col)
-                                                .whitespace_nowrap()
-                                                .child(short_m),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sb-inline-rename-input")
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h(px(24.0))
-                                                .px(px(6.0))
-                                                .rounded(px(5.0))
-                                                .bg(theme.bg_input)
-                                                .border_1()
-                                                .border_color(theme.border_focus)
-                                                .flex()
-                                                .items_center()
-                                                .overflow_x_scroll()
-                                                .cursor_text()
-                                                .text_size(px(12.5))
-                                                .text_color(theme.text_primary)
-                                                .whitespace_nowrap()
-                                                .child(
-                                                    self.render_with_caret_el(&node.name, true, cx),
-                                                )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        window.focus(&this.focus_handle, cx);
-                                                        this.set_active_field(ActiveField::ReqName);
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sb-inline-rename-ok")
-                                                .w(px(24.0))
-                                                .h(px(24.0))
-                                                .rounded(px(5.0))
-                                                .flex_shrink_0()
-                                                .hover(|s| s.bg(theme.bg_subtle))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    "确认重命名",
-                                                    Some(ENTER_KEY.into()),
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/check.svg",
-                                                    px(14.5),
-                                                    theme.status_ok,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.commit_inline_rename(cx);
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sb-inline-rename-cancel")
-                                                .w(px(24.0))
-                                                .h(px(24.0))
-                                                .rounded(px(5.0))
-                                                .flex_shrink_0()
-                                                .hover(|s| s.bg(theme.bg_subtle))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    "取消",
-                                                    Some("Esc".into()),
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/x.svg",
-                                                    px(14.0),
-                                                    theme.text_secondary,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.cancel_inline_rename(cx);
-                                                    }),
-                                                ),
-                                        )
-                                    } else {
-                                        row.child(
-                                            div()
-                                                .w(px(32.0))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_start()
-                                                .text_size(px(10.0))
-                                                .font_family(FONT_MONO)
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(m_col)
-                                                .whitespace_nowrap()
-                                                .child(short_m),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(13.0))
-                                                .font_weight(if is_active {
-                                                    FontWeight::MEDIUM
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_active {
-                                                    theme.text_primary
-                                                } else {
-                                                    theme.text_secondary
-                                                })
-                                                .whitespace_nowrap()
-                                                .truncate()
-                                                .child(node.name),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("del-{}", del_id)))
-                                                .w(px(18.0))
-                                                .h(px(18.0))
-                                                .rounded(px(4.0))
-                                                .flex_shrink_0()
-                                                .opacity(0.0)
-                                                .group_hover("tree-row", |s| s.opacity(1.0))
-                                                .hover(|s| s.bg(theme.bg_subtle))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icon_svg(
-                                                    "icons/trash.svg",
-                                                    px(11.0),
-                                                    theme.text_muted,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.request_delete_node(
-                                                            del_id.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ),
-                                        )
-                                    }
-                                } else {
-                                    let is_collection = node.node_type == "collection";
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("chev-{}", chev_id)))
-                                            .w(px(18.0))
-                                            .h(px(20.0))
-                                            .rounded(px(4.0))
-                                            .flex_shrink_0()
-                                            .hover(|s| s.bg(theme.bg_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .child(icon_svg(
-                                                if is_expanded {
-                                                    "icons/chevron-down.svg"
-                                                } else {
-                                                    "icons/chevron-right.svg"
+                                            px(27.0)
+                                        })
+                                        .when(is_col_row && depth == 0, |d| d.mt(px(3.0)))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .pl(indent)
+                                        .pr(px(6.0))
+                                        .rounded(r_sm)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .when(!is_renaming_here, |d| {
+                                            d.on_drag(
+                                                DragTreeNode {
+                                                    id: drag_node_id,
+                                                    label: drag_node_label,
                                                 },
-                                                px(13.0),
-                                                theme.text_muted,
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.ctx_menu = None;
-                                                    if this.expanded.contains(&chev_id) {
-                                                        this.expanded.remove(&chev_id);
-                                                    } else {
-                                                        this.expanded.insert(chev_id.clone());
-                                                    }
-                                                    this.persist_ui_state();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                    .when(!is_collection, |r| {
-                                        r.child(icon_svg(
-                                            if is_expanded {
-                                                "icons/folder-open.svg"
-                                            } else {
-                                                "icons/folder.svg"
+                                                |drag, _, _, cx| {
+                                                    cx.new(|_| DragPreview {
+                                                        label: drag.label.clone().into(),
+                                                    })
+                                                },
+                                            )
+                                        })
+                                        .drag_over::<DragTreeNode>(move |s, _, _, _| {
+                                            s.border_t_2().border_color(accent_drop)
+                                        })
+                                        .on_drop(cx.listener(
+                                            move |this, dragged: &DragTreeNode, _, cx| {
+                                                this.move_tree_node(
+                                                    &dragged.id,
+                                                    &drop_target_id,
+                                                    cx,
+                                                );
                                             },
-                                            px(13.5),
-                                            theme.text_muted,
                                         ))
-                                    })
-                                    .when(is_renaming_here, |r| {
-                                        r.child(
+                                        .bg(if is_active {
+                                            if theme.is_soft_style {
+                                                theme.bg_active
+                                            } else {
+                                                theme.accent_soft
+                                            }
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .relative()
+                                        .children((0..capped_depth).map(|lvl| {
+                                            let gx = 6.0 + (lvl as f32) * 12.0 + 5.0;
+                                            let mut guide_col = theme.border_hairline;
+                                            guide_col.a *= 0.38;
                                             div()
-                                                .id("sb-dir-inline-rename-input")
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h(px(24.0))
-                                                .px(px(6.0))
-                                                .rounded(px(5.0))
-                                                .bg(theme.bg_input)
-                                                .border_1()
-                                                .border_color(theme.border_focus)
-                                                .flex()
-                                                .items_center()
-                                                .overflow_x_scroll()
-                                                .cursor_text()
-                                                .text_size(px(12.5))
-                                                .text_color(theme.text_primary)
-                                                .whitespace_nowrap()
-                                                .child(
-                                                    self.render_with_caret_el(&node.name, true, cx),
-                                                )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        window.focus(&this.focus_handle, cx);
-                                                        this.set_active_field(ActiveField::ReqName);
-                                                        cx.notify();
-                                                    }),
-                                                ),
+                                                .absolute()
+                                                .left(px(gx))
+                                                .top(px(0.0))
+                                                .bottom(px(0.0))
+                                                .w(px(1.0))
+                                                .bg(guide_col)
+                                        }))
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.popup_menu = PopupMenu::None;
+                                                    this.ctx_menu = Some((
+                                                        ctx_id.clone(),
+                                                        ev.position.x,
+                                                        ev.position.y,
+                                                    ));
+                                                    cx.notify();
+                                                },
+                                            ),
                                         )
-                                        .child(
-                                            div()
-                                                .id("sb-dir-inline-rename-ok")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded(px(5.0))
-                                                .flex_shrink_0()
-                                                .hover(|s| s.bg(theme.bg_subtle))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    "确认重命名",
-                                                    Some(ENTER_KEY.into()),
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/check.svg",
-                                                    px(13.5),
-                                                    theme.status_ok,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.commit_inline_rename(cx);
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sb-dir-inline-rename-cancel")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded(px(5.0))
-                                                .flex_shrink_0()
-                                                .hover(|s| s.bg(theme.bg_subtle))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .tooltip(tip_fn(
-                                                    "取消",
-                                                    Some("Esc".into()),
-                                                    theme.is_dark,
-                                                ))
-                                                .child(icon_svg(
-                                                    "icons/x.svg",
-                                                    px(13.0),
-                                                    theme.text_secondary,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.cancel_inline_rename(cx);
-                                                    }),
-                                                ),
-                                        )
-                                    })
-                                    .when(
-                                        !is_renaming_here,
-                                        |r| {
-                                            r.child(
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.ctx_menu = None;
+                                                if is_renaming_here {
+                                                    return;
+                                                }
+                                                if is_req {
+                                                    this.select_request(node_id.clone(), cx);
+                                                } else {
+                                                    this.active_folder_id = Some(node_id.clone());
+                                                    this.active_field = ActiveField::None;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        );
+
+                                    if is_req {
+                                        let raw_m = node.method_str();
+                                        let short_m = method_short_label(raw_m);
+                                        let m_col = method_color(theme, raw_m);
+                                        if is_renaming_here {
+                                            row.child(
+                                                div()
+                                                    .w(px(32.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_start()
+                                                    .text_size(px(10.0))
+                                                    .font_family(FONT_MONO)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(m_col)
+                                                    .whitespace_nowrap()
+                                                    .child(short_m),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-inline-rename-input")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(24.0))
+                                                    .px(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.bg_input)
+                                                    .border_1()
+                                                    .border_color(theme.border_focus)
+                                                    .flex()
+                                                    .items_center()
+                                                    .overflow_x_scroll()
+                                                    .cursor_text()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_nowrap()
+                                                    .child(
+                                                        self.render_with_caret_el(
+                                                            &node.name, true, cx,
+                                                        ),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            window.focus(&this.focus_handle, cx);
+                                                            this.set_active_field(
+                                                                ActiveField::ReqName,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-inline-rename-ok")
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .flex_shrink_0()
+                                                    .hover(|s| s.bg(theme.bg_subtle))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(tip_fn(
+                                                        "确认重命名",
+                                                        Some(ENTER_KEY.into()),
+                                                        theme.is_dark,
+                                                    ))
+                                                    .child(icon_svg(
+                                                        "icons/check.svg",
+                                                        px(14.5),
+                                                        theme.status_ok,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.commit_inline_rename(cx);
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-inline-rename-cancel")
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .flex_shrink_0()
+                                                    .hover(|s| s.bg(theme.bg_subtle))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(tip_fn(
+                                                        "取消",
+                                                        Some("Esc".into()),
+                                                        theme.is_dark,
+                                                    ))
+                                                    .child(icon_svg(
+                                                        "icons/x.svg",
+                                                        px(14.0),
+                                                        theme.text_secondary,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.cancel_inline_rename(cx);
+                                                        }),
+                                                    ),
+                                            )
+                                        } else {
+                                            row.child(
+                                                div()
+                                                    .w(px(32.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_start()
+                                                    .text_size(px(10.0))
+                                                    .font_family(FONT_MONO)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(m_col)
+                                                    .whitespace_nowrap()
+                                                    .child(short_m),
+                                            )
+                                            .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_size(px(13.0))
-                                                    .font_weight(if is_collection || is_active {
-                                                        FontWeight::SEMIBOLD
+                                                    .font_weight(if is_active {
+                                                        FontWeight::MEDIUM
                                                     } else {
                                                         FontWeight::NORMAL
                                                     })
-                                                    .text_color(if is_collection || is_active {
+                                                    .text_color(if is_active {
                                                         theme.text_primary
                                                     } else {
                                                         theme.text_secondary
@@ -1239,10 +1082,214 @@ impl WePostApp {
                                                     .truncate()
                                                     .child(node.name),
                                             )
-                                        },
-                                    )
-                                }
-                            })),
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "del-{}",
+                                                        del_id
+                                                    )))
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .flex_shrink_0()
+                                                    .opacity(0.0)
+                                                    .group_hover("tree-row", |s| s.opacity(1.0))
+                                                    .hover(|s| s.bg(theme.bg_subtle))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon_svg(
+                                                        "icons/trash.svg",
+                                                        px(11.0),
+                                                        theme.text_muted,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.request_delete_node(
+                                                                del_id.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            )
+                                        }
+                                    } else {
+                                        let is_collection = node.node_type == "collection";
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!("chev-{}", chev_id)))
+                                                .w(px(18.0))
+                                                .h(px(20.0))
+                                                .rounded(px(4.0))
+                                                .flex_shrink_0()
+                                                .hover(|s| s.bg(theme.bg_subtle))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .child(icon_svg(
+                                                    if is_expanded {
+                                                        "icons/chevron-down.svg"
+                                                    } else {
+                                                        "icons/chevron-right.svg"
+                                                    },
+                                                    px(13.0),
+                                                    theme.text_muted,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.ctx_menu = None;
+                                                        if this.expanded.contains(&chev_id) {
+                                                            this.expanded.remove(&chev_id);
+                                                        } else {
+                                                            this.expanded.insert(chev_id.clone());
+                                                        }
+                                                        this.persist_ui_state();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                        .when(!is_collection, |r| {
+                                            r.child(icon_svg(
+                                                if is_expanded {
+                                                    "icons/folder-open.svg"
+                                                } else {
+                                                    "icons/folder.svg"
+                                                },
+                                                px(13.5),
+                                                theme.text_muted,
+                                            ))
+                                        })
+                                        .when(is_renaming_here, |r| {
+                                            r.child(
+                                                div()
+                                                    .id("sb-dir-inline-rename-input")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(24.0))
+                                                    .px(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.bg_input)
+                                                    .border_1()
+                                                    .border_color(theme.border_focus)
+                                                    .flex()
+                                                    .items_center()
+                                                    .overflow_x_scroll()
+                                                    .cursor_text()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_nowrap()
+                                                    .child(
+                                                        self.render_with_caret_el(
+                                                            &node.name, true, cx,
+                                                        ),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            window.focus(&this.focus_handle, cx);
+                                                            this.set_active_field(
+                                                                ActiveField::ReqName,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-dir-inline-rename-ok")
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(5.0))
+                                                    .flex_shrink_0()
+                                                    .hover(|s| s.bg(theme.bg_subtle))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(tip_fn(
+                                                        "确认重命名",
+                                                        Some(ENTER_KEY.into()),
+                                                        theme.is_dark,
+                                                    ))
+                                                    .child(icon_svg(
+                                                        "icons/check.svg",
+                                                        px(13.5),
+                                                        theme.status_ok,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.commit_inline_rename(cx);
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-dir-inline-rename-cancel")
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(5.0))
+                                                    .flex_shrink_0()
+                                                    .hover(|s| s.bg(theme.bg_subtle))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(tip_fn(
+                                                        "取消",
+                                                        Some("Esc".into()),
+                                                        theme.is_dark,
+                                                    ))
+                                                    .child(icon_svg(
+                                                        "icons/x.svg",
+                                                        px(13.0),
+                                                        theme.text_secondary,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.cancel_inline_rename(cx);
+                                                        }),
+                                                    ),
+                                            )
+                                        })
+                                        .when(
+                                            !is_renaming_here,
+                                            |r| {
+                                                r.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(
+                                                            if is_collection || is_active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            },
+                                                        )
+                                                        .text_color(if is_collection || is_active {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .child(node.name),
+                                                )
+                                            },
+                                        )
+                                    }
+                                }),
+                            ),
                     )
                     .child(self.render_v_scrollbar("sidebar", &self.sidebar_scroll, theme, cx))
                     .into_any_element()

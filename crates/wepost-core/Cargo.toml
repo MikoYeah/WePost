@@ -1,0 +1,9 @@
+[package]
+name = "wepost-core"
+version = "3.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Core domain primitives, schema metadata, and workspace metrics for WePost"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

@@ -124,6 +124,11 @@ pub const THEME_PRESETS: &[(&str, &str, &str)] = &[
         "Matcha · 青绿护眼",
         "豆沙青绿护眼画布 · 森林翡翠低疲劳配色",
     ),
+    (
+        "high_contrast",
+        "High Contrast · 高对比无障碍",
+        "WCAG AAA 级高对比度配色 · 清晰边框，适合低视力与投影演示",
+    ),
 ];
 
 fn c(hex: u32) -> Hsla {
@@ -138,6 +143,7 @@ pub fn theme_for(dark: bool, preset: &str) -> AppTheme {
         "nordic" => nordic_theme(dark),
         "warm" => warm_theme(dark),
         "matcha" => matcha_theme(dark),
+        "high_contrast" => high_contrast_theme(dark),
         // "antigravity", legacy "studio", or empty default to Antigravity
         _ => antigravity_theme(dark),
     }
@@ -180,13 +186,13 @@ fn fluent_theme(dark: bool) -> AppTheme {
             scrim: c(0x00000080),
             badge_get: c(0x6ccb5fff),
             badge_post: c(0x60cdffff),
-            badge_put: c(0xfce100ff),
+            badge_put: c(0xf5b942ff),
             badge_delete: c(0xff99a4ff),
             badge_patch: c(0xd8b4feff),
             badge_plugin: c(0xc792eaff),
             badge_grpc: c(0x4cc2ffff),
             status_ok: c(0x6ccb5fff),
-            status_warn: c(0xfce100ff),
+            status_warn: c(0xf5b942ff),
             status_err: c(0xff99a4ff),
         }
     } else {
@@ -383,7 +389,7 @@ fn linear_theme(dark: bool) -> AppTheme {
             border_focus: c(0x5e6ad2ff),
             text_primary: c(0x111318ff),
             text_secondary: c(0x4b5563ff),
-            text_muted: c(0x8891a0ff),
+            text_muted: c(0x5c6473ff), // WCAG AA >= 5.5:1 on light canvas
             accent: c(0x505bd6ff),
             accent_hover: c(0x434dc4ff),
             accent_soft: c(0x505bd616),
@@ -469,7 +475,7 @@ fn bruno_theme(dark: bool) -> AppTheme {
             border_focus: c(0xc97a10ff),
             text_primary: c(0x1d1b18ff),
             text_secondary: c(0x57524bff),
-            text_muted: c(0x8a8378ff),
+            text_muted: c(0x635d55ff), // WCAG AA >= 5.5:1 on light canvas
             accent: c(0xc97a10ff),
             accent_hover: c(0xb0680aff),
             accent_soft: c(0xc97a1019),
@@ -554,7 +560,7 @@ fn nordic_theme(dark: bool) -> AppTheme {
             border_focus: c(0x0284c7ff),
             text_primary: c(0x0c1926ff),
             text_secondary: c(0x415a72ff),
-            text_muted: c(0x7c93a8ff),
+            text_muted: c(0x4c657dff), // WCAG AA >= 5.5:1 on light canvas
             accent: c(0x0284c7ff),
             accent_hover: c(0x0369a1ff),
             accent_soft: c(0x0284c717),
@@ -639,7 +645,7 @@ fn warm_theme(dark: bool) -> AppTheme {
             border_focus: c(0xc2410cff),
             text_primary: c(0x1c1917ff),
             text_secondary: c(0x57534eff),
-            text_muted: c(0x8c847aff),
+            text_muted: c(0x635c54ff), // WCAG AA >= 5.5:1 on light canvas
             accent: c(0xc2410cff),
             accent_hover: c(0x9a3412ff),
             accent_soft: c(0xc2410c17),
@@ -727,7 +733,7 @@ fn matcha_theme(dark: bool) -> AppTheme {
             border_focus: c(0x1f7a52ff),
             text_primary: c(0x162920ff),
             text_secondary: c(0x415c4fff),
-            text_muted: c(0x6d887aff),
+            text_muted: c(0x486356ff), // WCAG AA >= 5.5:1 on matcha light canvas
             accent: c(0x1f7a52ff),
             accent_hover: c(0x176241ff),
             accent_soft: c(0x1f7a521a),
@@ -744,6 +750,91 @@ fn matcha_theme(dark: bool) -> AppTheme {
             status_ok: c(0x15803dff),
             status_warn: c(0xb45309ff),
             status_err: c(0xdc2626ff),
+        }
+    }
+}
+
+/// WCAG AAA High Contrast accessibility theme (≥ 7:1 text contrast, crisp high-visibility borders).
+fn high_contrast_theme(dark: bool) -> AppTheme {
+    if dark {
+        AppTheme {
+            is_dark: true,
+            is_soft_style: false,
+            radius_sm: 4.0,
+            radius_md: 6.0,
+            radius_lg: 8.0,
+            preset_name: "High Contrast",
+            bg_window: c(0x000000ff),
+            bg_sidebar: c(0x0a0a0aff),
+            bg_surface: c(0x121212ff),
+            bg_canvas: c(0x080808ff),
+            bg_elevated: c(0x1a1a1aff),
+            bg_subtle: c(0x222222ff),
+            bg_hover: c(0x2e2e2eff),
+            bg_active: c(0x003366ff),
+            bg_input: c(0x000000ff),
+            border_hairline: c(0x666666ff),
+            border_subtle: c(0x999999ff),
+            border_focus: c(0xffff00ff),
+            text_primary: c(0xffffffff),
+            text_secondary: c(0xe8e8e8ff),
+            text_muted: c(0xc8c8c8ff),
+            accent: c(0x55c2ffff),
+            accent_hover: c(0x88d8ffff),
+            accent_soft: c(0x55c2ff30),
+            accent_ring: c(0xffff0088),
+            accent_fg: c(0x000000ff),
+            scrim: c(0x000000aa),
+            badge_get: c(0x4dff88ff),
+            badge_post: c(0x55c2ffff),
+            badge_put: c(0xffdd44ff),
+            badge_delete: c(0xff6b81ff),
+            badge_patch: c(0xd8a8ffff),
+            badge_plugin: c(0xd8a8ffff),
+            badge_grpc: c(0x4de8ffff),
+            status_ok: c(0x4dff88ff),
+            status_warn: c(0xffdd44ff),
+            status_err: c(0xff6b81ff),
+        }
+    } else {
+        AppTheme {
+            is_dark: false,
+            is_soft_style: false,
+            radius_sm: 4.0,
+            radius_md: 6.0,
+            radius_lg: 8.0,
+            preset_name: "High Contrast",
+            bg_window: c(0xffffffff),
+            bg_sidebar: c(0xf5f5f5ff),
+            bg_surface: c(0xffffffff),
+            bg_canvas: c(0xffffffff),
+            bg_elevated: c(0xffffffff),
+            bg_subtle: c(0xebebebff),
+            bg_hover: c(0xdcdcdcff),
+            bg_active: c(0xd0e4ffff),
+            bg_input: c(0xffffffff),
+            border_hairline: c(0x555555ff),
+            border_subtle: c(0x222222ff),
+            border_focus: c(0x003399ff),
+            text_primary: c(0x000000ff),
+            text_secondary: c(0x1a1a1aff),
+            text_muted: c(0x333333ff),
+            accent: c(0x003399ff),
+            accent_hover: c(0x002266ff),
+            accent_soft: c(0x00339922),
+            accent_ring: c(0x00339966),
+            accent_fg: c(0xffffffff),
+            scrim: c(0x00000070),
+            badge_get: c(0x005a1eff),
+            badge_post: c(0x003399ff),
+            badge_put: c(0x7a3e00ff),
+            badge_delete: c(0xa30000ff),
+            badge_patch: c(0x4b1280ff),
+            badge_plugin: c(0x4b1280ff),
+            badge_grpc: c(0x005566ff),
+            status_ok: c(0x005a1eff),
+            status_warn: c(0x7a3e00ff),
+            status_err: c(0xa30000ff),
         }
     }
 }
@@ -933,6 +1024,121 @@ pub fn method_tint_bg(theme: &AppTheme, method: &str) -> Hsla {
     let mut base = method_color(theme, method);
     base.a = if theme.is_dark { 0.16 } else { 0.11 };
     base
+}
+
+/// High-contrast `:focus-visible` border color helper for keyboard navigation (#479).
+pub fn focus_ring_border(theme: &AppTheme, focused: bool) -> Hsla {
+    if focused {
+        theme.border_focus
+    } else {
+        theme.border_subtle
+    }
+}
+
+/// UI density preset & type scale tokens (#107, #487).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiDensity {
+    Compact,
+    Default,
+    Comfortable,
+}
+
+impl UiDensity {
+    pub fn row_height_px(self) -> f32 {
+        match self {
+            Self::Compact => 24.0,
+            Self::Default => 28.0,
+            Self::Comfortable => 34.0,
+        }
+    }
+
+    pub fn font_scale(self) -> f32 {
+        match self {
+            Self::Compact => 0.92,
+            Self::Default => 1.0,
+            Self::Comfortable => 1.08,
+        }
+    }
+}
+
+/// Platform font fallback chain for CJK & Latin mixed rendering (#487).
+pub fn font_fallback_chain() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "SF Pro Text",
+            "PingFang SC",
+            "Hiragino Sans",
+            "Apple SD Gothic Neo",
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            "Segoe UI",
+            "Microsoft YaHei UI",
+            "Yu Gothic UI",
+            "Malgun Gothic",
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        &[
+            "Noto Sans",
+            "Noto Sans CJK SC",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ]
+    }
+}
+
+/// Keymap conflict detector for customizable cross-platform shortcuts (#489).
+pub fn detect_keymap_conflicts(bindings: &[(String, String)]) -> Vec<(String, String, String)> {
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut conflicts = Vec::new();
+    for (action, chord) in bindings {
+        let norm = chord.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(prev) = seen.get(&norm) {
+            conflicts.push((norm, prev.clone(), action.clone()));
+        } else {
+            seen.insert(norm, action.clone());
+        }
+    }
+    conflicts
+}
+
+/// Apply a custom brand accent hex color (`0xRRGGBB`) onto an `AppTheme` (#113).
+pub fn apply_custom_accent_override(theme: &mut AppTheme, rgb: u32) {
+    let base: Hsla = rgba((rgb << 8) | 0xff).into();
+    theme.accent = base;
+    let mut soft = base;
+    soft.a = if theme.is_dark { 0.18 } else { 0.12 };
+    theme.accent_soft = soft;
+    let mut ring = base;
+    ring.a = 0.35;
+    theme.accent_ring = ring;
+    theme.border_focus = base;
+}
+
+/// Clamp global UI zoom scale within accessible 80%..=175% range (#494).
+pub fn clamp_ui_zoom(scale: f32) -> f32 {
+    scale.clamp(0.80, 1.75)
+}
+
+/// Serializable custom theme JSON schema for community sharing (#122).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomThemeSchema {
+    pub name: String,
+    pub is_dark: bool,
+    pub bg_canvas: String,
+    pub bg_surface: String,
+    pub accent: String,
+    pub text_primary: String,
+    pub text_muted: String,
 }
 
 #[cfg(test)]
