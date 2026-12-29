@@ -56,10 +56,10 @@ use importers::{import_bruno_dir, import_from_path, import_postman_or_openapi};
 use json_tree::{JsonNodeKind, flatten_json_tree};
 use jsonpath::eval_jsonpath_pretty;
 use markdown::{
-    LiveBlockKind, MarkdownBlock, build_inline_styled_parts, build_styled_text,
-    build_typora_inline_line, clamp_char_boundary, fenced_code_block_char_range,
-    highlight_code_block, parse_live_block_line, parse_markdown_blocks,
-    render_markdown_source_line, word_byte_bounds_at,
+    CodeLineRole, LiveBlockKind, MarkdownBlock, build_inline_styled_parts, build_styled_text,
+    build_typora_inline_line, clamp_char_boundary, classify_fenced_code_lines,
+    fenced_code_block_char_range, highlight_code_block, parse_live_block_line,
+    parse_markdown_blocks, render_markdown_source_line, word_byte_bounds_at,
 };
 use mcp_server::{CachedResponseSnapshot, McpBridge, McpUiMutation, run_mcp_http_server};
 use mock_server::{MockHitLog, MockRoute, build_mock_routes, run_mock_http_server};
@@ -13686,9 +13686,21 @@ impl WePostApp {
 
                             let mut line_rows: Vec<gpui::AnyElement> =
                                 Vec::with_capacity(src_lines.len());
+                            // Pre-compute caret line index so typing ``` never flips/corrupts code blocks below
+                            let editing_line_idx = caret_pos.and_then(|cp| {
+                                let mut acc = 0usize;
+                                for (idx, l) in src_lines.iter().enumerate() {
+                                    let end = acc + l.chars().count();
+                                    if cp >= acc && cp <= end {
+                                        return Some(idx);
+                                    }
+                                    acc = end + 1;
+                                }
+                                None
+                            });
+                            let code_roles =
+                                classify_fenced_code_lines(&src_lines, editing_line_idx);
                             let mut offset = 0usize;
-                            let mut in_code_block = false;
-                            let mut code_lang = String::new();
                             let all_lines_for_copy: Arc<Vec<String>> = Arc::new(src_lines.clone());
 
                             for (li, line) in src_lines.into_iter().enumerate() {
@@ -13697,19 +13709,7 @@ impl WePostApp {
                                 let line_end = line_start + line_len;
                                 offset = line_end + 1;
 
-                                let trimmed = line.trim();
-                                let is_fence = trimmed.starts_with("```");
-                                let was_in_code = in_code_block;
-                                if is_fence {
-                                    if !in_code_block {
-                                        code_lang =
-                                            trimmed.trim_start_matches('`').trim().to_string();
-                                        in_code_block = true;
-                                    } else {
-                                        in_code_block = false;
-                                    }
-                                }
-
+                                let role = code_roles[li].clone();
                                 let line_caret = caret_pos.and_then(|p| {
                                     if p >= line_start && p <= line_end {
                                         Some(p - line_start)
@@ -13728,7 +13728,7 @@ impl WePostApp {
                                 });
 
                                 // 1. Visual Fenced Code Block Opening Header — NEVER shows raw ``` in Typora Edit mode
-                                if is_fence && !was_in_code {
+                                if let CodeLineRole::Open(ref code_lang) = role {
                                     let lang_display = if code_lang.is_empty() {
                                         "TEXT".to_string()
                                     } else {
@@ -13743,6 +13743,24 @@ impl WePostApp {
                                         .cloned()
                                         .collect::<Vec<_>>()
                                         .join("\n");
+                                    // Compute full character range of this fenced block (for header click & drag continuity)
+                                    let block_body_end = ((line_end + 1).min(total_chars)
+                                        + block_code_copy.chars().count())
+                                    .min(total_chars);
+                                    let block_full_end = all_lines_for_copy
+                                        .iter()
+                                        .enumerate()
+                                        .skip(li + 1)
+                                        .find(|(idx, _)| code_roles[*idx] == CodeLineRole::Close)
+                                        .map(|(close_i, _)| {
+                                            let mut acc = 0usize;
+                                            for l in all_lines_for_copy.iter().take(close_i) {
+                                                acc += l.chars().count() + 1;
+                                            }
+                                            acc + all_lines_for_copy[close_i].chars().count()
+                                        })
+                                        .unwrap_or(block_body_end);
+
                                     line_rows.push(
                                         div()
                                             .id(SharedString::from(format!("md-code-hdr-{li}")))
@@ -13757,6 +13775,32 @@ impl WePostApp {
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.focus_handle, cx);
+                                                    this.set_active_field(ActiveField::Docs);
+                                                    // Clicking code block header selects the entire fenced block cleanly
+                                                    this.body_sel_anchor = Some(line_start);
+                                                    this.body_sel_end = Some(block_full_end);
+                                                    this.cursor_pos = block_full_end;
+                                                    this.body_selecting = false;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if this.body_selecting
+                                                        && this.active_field == ActiveField::Docs
+                                                    {
+                                                        this.body_sel_end = Some(line_start);
+                                                        this.cursor_pos = line_start;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -13844,7 +13888,7 @@ impl WePostApp {
                                 }
 
                                 // 2. Visual Fenced Code Block Closing Cap — NEVER shows raw ``` in Typora Edit mode
-                                if is_fence && was_in_code {
+                                if role == CodeLineRole::Close {
                                     let jump_target = (line_end + 1).min(total_chars);
                                     line_rows.push(
                                         div()
@@ -13869,13 +13913,24 @@ impl WePostApp {
                                                     cx.notify();
                                                 }),
                                             )
+                                            .on_mouse_move(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if this.body_selecting
+                                                        && this.active_field == ActiveField::Docs
+                                                    {
+                                                        this.body_sel_end = Some(line_end);
+                                                        this.cursor_pos = line_end;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
                                             .into_any_element(),
                                     );
                                     continue;
                                 }
 
                                 // 3. Code Line Inside Fenced Block (zero vertical gap + Typora full-width seamless multi-line selection)
-                                if was_in_code {
+                                if let CodeLineRole::Body(ref code_lang) = role {
                                     let display_text = format!("{line} ");
                                     let hl = highlight_code_block(&display_text, &code_lang, theme);
                                     let full_row_selected = sel_range
@@ -13917,13 +13972,11 @@ impl WePostApp {
 
                                     let tail_sel_overlay = tail_extends_right.then(|| {
                                         div().absolute().inset_0().child(gpui::canvas(
-                                            move |bounds, _, _| {
+                                            move |bounds, _, _| bounds,
+                                            move |_bounds, text_bounds, window, _| {
                                                 let pt = layout_tail
                                                     .position_for_index(line_byte_len)
-                                                    .unwrap_or(bounds.origin);
-                                                (pt, bounds)
-                                            },
-                                            move |_bounds, (pt, text_bounds), window, _| {
+                                                    .unwrap_or(text_bounds.origin);
                                                 let rx = pt.x.max(text_bounds.origin.x);
                                                 let w = (text_bounds.right() - rx).max(px(0.0));
                                                 if w > px(0.5) {
@@ -13946,23 +13999,23 @@ impl WePostApp {
                                             .map(|(i, _)| i)
                                             .unwrap_or(line.len());
                                         div().absolute().inset_0().child(gpui::canvas(
-                                            move |bounds, _, _| {
+                                            move |bounds, _, _| bounds,
+                                            move |_bounds, text_bounds, window, _| {
                                                 let pt = layout_caret
                                                     .position_for_index(caret_byte_idx)
-                                                    .unwrap_or(bounds.origin);
-                                                (pt, bounds)
-                                            },
-                                            move |_bounds, (pt, text_bounds), window, _| {
+                                                    .unwrap_or(text_bounds.origin);
                                                 let cx = pt
                                                     .x
                                                     .max(text_bounds.origin.x)
                                                     .min(text_bounds.right() - px(2.0));
                                                 let cy = pt.y + px(2.5);
+                                                let caret_bounds = gpui::Bounds::new(
+                                                    gpui::point(cx, cy),
+                                                    gpui::size(px(1.8), px(16.0)),
+                                                );
+                                                set_last_caret_bounds(caret_bounds);
                                                 window.paint_quad(gpui::fill(
-                                                    gpui::Bounds::new(
-                                                        gpui::point(cx, cy),
-                                                        gpui::size(px(1.8), px(16.0)),
-                                                    ),
+                                                    caret_bounds,
                                                     caret_col_color,
                                                 ));
                                             },
@@ -14163,24 +14216,24 @@ impl WePostApp {
                                 let caret_overlay = caret_in_body.map(|cb| {
                                     let vis_byte = inline_layout.caret_vis_byte(cb);
                                     div().absolute().inset_0().child(gpui::canvas(
-                                        move |bounds, _, _| {
+                                        move |bounds, _, _| bounds,
+                                        move |_bounds, text_bounds, window, _| {
                                             let pt = layout_caret
                                                 .position_for_index(vis_byte)
-                                                .unwrap_or(bounds.origin);
-                                            (pt, bounds)
-                                        },
-                                        move |_bounds, (pt, text_bounds), window, _| {
+                                                .unwrap_or(text_bounds.origin);
                                             let caret_h = px((lh_px - 3.0).max(14.0));
                                             let cx = pt
                                                 .x
                                                 .max(text_bounds.origin.x)
                                                 .min(text_bounds.right() - px(2.0));
                                             let cy = pt.y + px(1.5);
+                                            let caret_bounds = gpui::Bounds::new(
+                                                gpui::point(cx, cy),
+                                                gpui::size(px(1.8), caret_h),
+                                            );
+                                            set_last_caret_bounds(caret_bounds);
                                             window.paint_quad(gpui::fill(
-                                                gpui::Bounds::new(
-                                                    gpui::point(cx, cy),
-                                                    gpui::size(px(1.8), caret_h),
-                                                ),
+                                                caret_bounds,
                                                 caret_col_color,
                                             ));
                                         },
@@ -14613,10 +14666,21 @@ impl WePostApp {
                                             .child(pre)
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .w(px(1.5))
                                                     .h(px(15.0))
                                                     .rounded(px(1.0))
-                                                    .bg(caret_col_color),
+                                                    .bg(caret_col_color)
+                                                    .child(
+                                                        gpui::canvas(
+                                                            |bounds, _, _| {
+                                                                set_last_caret_bounds(bounds);
+                                                            },
+                                                            |_, _, _, _| {},
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    ),
                                             )
                                             .child(post)
                                             .into_any_element()

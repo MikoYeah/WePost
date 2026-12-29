@@ -2122,9 +2122,77 @@ pub fn fenced_code_block_char_range(doc: &str, cursor_char: usize) -> Option<(us
     None
 }
 
+/// Per-line fenced code block classification for Typora live editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeLineRole {
+    Normal,
+    Open(String),
+    Body(String),
+    Close,
+}
+
+/// Classifies fenced code blocks safely so typing an unclosed ``` on `editing_line`
+/// NEVER flips or corrupts existing code blocks below it!
+pub fn classify_fenced_code_lines(
+    lines: &[String],
+    editing_line: Option<usize>,
+) -> Vec<CodeLineRole> {
+    let mut roles = vec![CodeLineRole::Normal; lines.len()];
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("```") && editing_line != Some(i) {
+            if let Some(close_idx) = ((i + 1)..lines.len()).find(|&j| {
+                if editing_line == Some(j) {
+                    return false;
+                }
+                let jt = lines[j].trim();
+                jt.starts_with("```") && jt.trim_start_matches('`').trim().is_empty()
+            }) {
+                let has_inner_lang_open = ((i + 1)..close_idx).any(|k| {
+                    let kt = lines[k].trim();
+                    kt.starts_with("```") && !kt.trim_start_matches('`').trim().is_empty()
+                });
+                if !has_inner_lang_open {
+                    let lang = t.trim_start_matches('`').trim().to_string();
+                    roles[i] = CodeLineRole::Open(lang.clone());
+                    for r in roles.iter_mut().take(close_idx).skip(i + 1) {
+                        *r = CodeLineRole::Body(lang.clone());
+                    }
+                    roles[close_idx] = CodeLineRole::Close;
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    roles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_unclosed_backticks_never_corrupts_code_block_below() {
+        let lines: Vec<String> = vec![
+            "如果code为空".into(),
+            "```".into(),
+            "".into(),
+            "查询用户".into(),
+            "```sql".into(),
+            "SELECT * FROM demo;".into(),
+            "```".into(),
+        ];
+        for editing in [Some(1), None] {
+            let roles = classify_fenced_code_lines(&lines, editing);
+            assert_eq!(roles[1], CodeLineRole::Normal);
+            assert_eq!(roles[4], CodeLineRole::Open("sql".into()));
+            assert_eq!(roles[5], CodeLineRole::Body("sql".into()));
+            assert_eq!(roles[6], CodeLineRole::Close);
+        }
+    }
 
     #[test]
     fn typora_inline_reveals_only_token_under_caret() {
