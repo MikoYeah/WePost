@@ -21,6 +21,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mermaid_flow_speed() -> f32 {
+    1.0
+}
+
 pub fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
@@ -747,6 +751,12 @@ pub struct AppData {
     pub compact_mode: bool,
     #[serde(default)]
     pub reduce_motion: bool,
+    /// Show flowing direction pulses along Mermaid flowchart edges in Docs Reading mode.
+    #[serde(default = "default_true")]
+    pub mermaid_flow_anim: bool,
+    /// Speed multiplier for Mermaid flowchart flow animation (e.g. 0.5x / 1.0x / 1.6x / 2.4x).
+    #[serde(default = "default_mermaid_flow_speed")]
+    pub mermaid_flow_speed: f32,
     #[serde(default)]
     pub show_kv_description: bool,
     #[serde(default)]
@@ -1049,6 +1059,8 @@ impl Default for AppData {
             code_word_wrap: false,
             compact_mode: false,
             reduce_motion: false,
+            mermaid_flow_anim: true,
+            mermaid_flow_speed: default_mermaid_flow_speed(),
             show_kv_description: false,
             auto_trace_header: false,
             pinned_req_tabs: default_pinned_req_tabs(),

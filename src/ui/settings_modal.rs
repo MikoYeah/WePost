@@ -2284,6 +2284,141 @@ impl WePostApp {
                                         cx.notify();
                                     }),
                                 ),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(theme.border_hairline))
+                        .child(
+                            div()
+                                .id("settings-mermaid-flow-anim-row")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(tr(
+                                                    lang,
+                                                    "流程图流水动效",
+                                                    "Flowchart Flow Animation",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(tr(
+                                                    lang,
+                                                    "在文档阅读模式下沿连线显示流光脉冲，直观呈现接口流转方向",
+                                                    "Animate directional flow pulses along flowchart edges in Reading mode",
+                                                )),
+                                        ),
+                                )
+                                .child(render_spring_switch(
+                                    "sw-mermaid-flow-anim",
+                                    self.data.mermaid_flow_anim && !self.data.reduce_motion,
+                                    theme.accent,
+                                    theme.border_subtle,
+                                    theme.accent_fg,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.data.mermaid_flow_anim = !this.data.mermaid_flow_anim;
+                                        this.persist();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .when(
+                            self.data.mermaid_flow_anim && !self.data.reduce_motion,
+                            |card| {
+                                let cur_spd = self.data.mermaid_flow_speed;
+                                const SPEEDS: &[(f32, &str, &str)] = &[
+                                    (0.5, "慢速 0.5x", "Slow 0.5x"),
+                                    (1.0, "标准 1.0x", "Normal 1.0x"),
+                                    (1.6, "快速 1.6x", "Fast 1.6x"),
+                                    (2.4, "极速 2.4x", "Turbo 2.4x"),
+                                ];
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(tr(lang, "流水速度", "Flow Speed")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(theme.bg_subtle)
+                                                .border_1()
+                                                .border_color(theme.border_hairline)
+                                                .children(SPEEDS.iter().enumerate().map(
+                                                    |(idx, &(spd, zh, en))| {
+                                                        let active = (cur_spd - spd).abs() < 0.05;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "settings-flow-spd-{idx}"
+                                                            )))
+                                                            .h(px(22.0))
+                                                            .px(px(8.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(if active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .when(active, |d| {
+                                                                d.bg(theme.accent_soft)
+                                                                    .text_color(theme.accent)
+                                                            })
+                                                            .when(!active, |d| {
+                                                                d.text_color(theme.text_secondary)
+                                                                    .hover(|s| {
+                                                                        s.bg(theme.bg_hover)
+                                                                            .text_color(
+                                                                                theme.text_primary,
+                                                                            )
+                                                                    })
+                                                            })
+                                                            .whitespace_nowrap()
+                                                            .child(tr(lang, zh, en))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.data.mermaid_flow_speed =
+                                                                        spd;
+                                                                    this.persist();
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            },
                         ),
                 )
                 // Card 2: Theme Presets

@@ -1067,4 +1067,368 @@ impl WePostApp {
             ))
             .into_any_element()
     }
+
+    pub(crate) fn render_docs_table_context_menu(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((start_li, end_li, row_li, col_idx, raw_x, raw_y)) = self.docs_table_ctx_menu
+        else {
+            return div().into_any_element();
+        };
+        let lines = self.docs_lines();
+        let col_count = crate::markdown::detect_live_table_block(&lines, start_li)
+            .map(|(_, h, _)| h.len().max(1))
+            .unwrap_or(1);
+        let can_delete_row = row_li >= start_li + 2 && row_li <= end_li;
+        let can_delete_col = col_count > 1 && col_idx < col_count;
+
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 210.0_f32;
+        let menu_h = 250.0_f32;
+        let rx: f32 = raw_x.into();
+        let ry: f32 = raw_y.into();
+        let clamped_x = rx.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = if ry + menu_h + 12.0 > vp_h {
+            (ry - menu_h).max(44.0)
+        } else {
+            ry.max(44.0)
+        };
+        let row_h = px(27.0);
+        let r_row = px(theme.radius_sm);
+        let hover_bg = menu_item_hover(theme);
+        let danger_bg = menu_danger_hover(theme);
+
+        let make_item =
+            |id: &'static str, label: &'static str, shortcut: &'static str, danger: bool| {
+                let hbg = if danger { danger_bg } else { hover_bg };
+                div()
+                    .id(id)
+                    .h(row_h)
+                    .px(px(9.0))
+                    .rounded(r_row)
+                    .hover(move |s| s.bg(hbg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(if danger {
+                        theme.status_err
+                    } else {
+                        theme.text_primary
+                    })
+                    .child(label)
+                    .when(!shortcut.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(shortcut),
+                        )
+                    })
+            };
+
+        div()
+            .id("docs-table-ctx-menu-wrap")
+            .occlude()
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(animate_popover(
+                "anim-docs-table-ctx-menu",
+                div()
+                    .w(px(206.0))
+                    .p(px(5.0))
+                    .rounded(px(theme.radius_md))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_popover(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        make_item("dtbl-row-above", "在上方插入行", "⌘⇧↑", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.docs_table_ctx_menu = None;
+                                let mut ls = this.docs_lines();
+                                let insert_at = if row_li <= start_li {
+                                    start_li + 2
+                                } else {
+                                    row_li
+                                };
+                                let empty_row = format!("| {} |", vec![" "; col_count].join(" | "));
+                                ls.insert(insert_at.min(ls.len()), empty_row);
+                                this.set_docs_lines(ls);
+                                this.set_active_field(ActiveField::DocsTableCell(
+                                    insert_at, col_idx,
+                                ));
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        make_item("dtbl-row-below", "在下方插入行", "⌘↩", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.docs_table_ctx_menu = None;
+                                let mut ls = this.docs_lines();
+                                let insert_at = if row_li <= start_li {
+                                    start_li + 2
+                                } else {
+                                    row_li + 1
+                                };
+                                let empty_row = format!("| {} |", vec![" "; col_count].join(" | "));
+                                ls.insert(insert_at.min(ls.len()), empty_row);
+                                this.set_docs_lines(ls);
+                                this.set_active_field(ActiveField::DocsTableCell(
+                                    insert_at, col_idx,
+                                ));
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        make_item("dtbl-col-left", "在左侧插入列", "⌘⇧←", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.docs_table_ctx_menu = None;
+                                let mut ls = this.docs_lines();
+                                crate::markdown::insert_table_column(
+                                    &mut ls, start_li, end_li, col_idx,
+                                );
+                                this.set_docs_lines(ls);
+                                this.set_active_field(ActiveField::DocsTableCell(row_li, col_idx));
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        make_item("dtbl-col-right", "在右侧插入列", "⌘⇧→", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.docs_table_ctx_menu = None;
+                                let mut ls = this.docs_lines();
+                                crate::markdown::insert_table_column(
+                                    &mut ls,
+                                    start_li,
+                                    end_li,
+                                    col_idx + 1,
+                                );
+                                this.set_docs_lines(ls);
+                                this.set_active_field(ActiveField::DocsTableCell(
+                                    row_li,
+                                    col_idx + 1,
+                                ));
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(can_delete_row || can_delete_col, |d| {
+                        d.child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    })
+                    .when(can_delete_row, |d| {
+                        d.child(
+                            make_item("dtbl-del-row", "删除当前行", "⌘⇧⌫", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.docs_table_ctx_menu = None;
+                                    let mut ls = this.docs_lines();
+                                    if crate::markdown::delete_table_row(
+                                        &mut ls, start_li, end_li, row_li,
+                                    ) {
+                                        this.set_docs_lines(ls);
+                                        let next_r = if row_li > start_li + 2 {
+                                            row_li - 1
+                                        } else {
+                                            start_li
+                                        };
+                                        this.set_active_field(ActiveField::DocsTableCell(
+                                            next_r, col_idx,
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                    })
+                    .when(can_delete_col, |d| {
+                        d.child(
+                            make_item("dtbl-del-col", "删除当前列", "", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.docs_table_ctx_menu = None;
+                                    let mut ls = this.docs_lines();
+                                    if crate::markdown::delete_table_column(
+                                        &mut ls, start_li, end_li, col_idx,
+                                    ) {
+                                        this.set_docs_lines(ls);
+                                        let next_c = col_idx.min(col_count.saturating_sub(2));
+                                        this.set_active_field(ActiveField::DocsTableCell(
+                                            row_li, next_c,
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                    })
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(theme.border_hairline))
+                    .child(
+                        make_item("dtbl-del-table", "删除表格", "", true).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.docs_table_ctx_menu = None;
+                                let mut ls = this.docs_lines();
+                                if end_li < ls.len() {
+                                    ls.drain(start_li..=end_li);
+                                    if ls.is_empty() {
+                                        ls.push(String::new());
+                                    }
+                                    this.set_docs_lines(ls);
+                                    this.set_active_field(ActiveField::Docs);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            ))
+            .into_any_element()
+    }
+
+    /// Typora-style visual grid dimension picker (`6 cols × 8 rows`) for resizing a Docs table.
+    pub(crate) fn render_docs_table_grid_picker(
+        &self,
+        theme: &AppTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((start_li, end_li, raw_x, raw_y)) = self.docs_table_grid_picker else {
+            return div().into_any_element();
+        };
+        let lines = self.docs_lines();
+        let (cur_cols, cur_rows) = crate::markdown::detect_live_table_block(&lines, start_li)
+            .map(|(_, h, rows)| (h.len().max(1), rows.len() + 1))
+            .unwrap_or((3, 2));
+        let (disp_cols, disp_rows) = self
+            .docs_table_grid_hover
+            .unwrap_or((cur_cols.clamp(1, 6), cur_rows.clamp(2, 8)));
+
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let pop_w = 134.0_f32;
+        let pop_h = 204.0_f32;
+        let rx: f32 = raw_x.into();
+        let ry: f32 = raw_y.into();
+        let clamped_x = rx.min((vp_w - pop_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = if ry + pop_h + 12.0 > vp_h {
+            (ry - pop_h - 18.0).max(44.0)
+        } else {
+            ry.max(44.0)
+        };
+
+        let mut head_fill = theme.accent;
+        head_fill.a = if theme.is_dark { 0.85 } else { 0.88 };
+        let mut body_fill = theme.accent;
+        body_fill.a = if theme.is_dark { 0.34 } else { 0.24 };
+        let cell_border = theme.border_subtle;
+
+        let mut grid_rows = Vec::with_capacity(8);
+        for r in 1usize..=8 {
+            let mut row_cells = Vec::with_capacity(6);
+            for c in 1usize..=6 {
+                let in_sel = c <= disp_cols && r <= disp_rows;
+                let bg = if in_sel {
+                    if r == 1 { head_fill } else { body_fill }
+                } else {
+                    gpui::transparent_black()
+                };
+                row_cells.push(
+                    div()
+                        .id(SharedString::from(format!("dtbl-grid-{r}-{c}")))
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .rounded(px(2.5))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(if in_sel { head_fill } else { cell_border })
+                        .cursor_pointer()
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            let next = (c, r.max(2));
+                            if this.docs_table_grid_hover != Some(next) {
+                                this.docs_table_grid_hover = Some(next);
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let target_r = r.max(2);
+                                let mut ls = this.docs_lines();
+                                crate::markdown::resize_table_dimensions(
+                                    &mut ls, start_li, end_li, c, target_r,
+                                );
+                                this.set_docs_lines(ls);
+                                this.docs_table_grid_picker = None;
+                                this.docs_table_grid_hover = None;
+                                this.set_active_field(ActiveField::DocsTableCell(start_li, 0));
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            grid_rows.push(div().flex().items_center().gap(px(3.0)).children(row_cells));
+        }
+
+        div()
+            .id("docs-table-grid-picker-wrap")
+            .occlude()
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(animate_popover(
+                "anim-docs-table-grid-picker",
+                div()
+                    .w(px(pop_w))
+                    .p(px(10.0))
+                    .rounded(px(theme.radius_md))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow(shadow_popover(theme))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex().flex_col().gap(px(3.0)).children(grid_rows))
+                    .child(div().w_full().h(px(1.0)).bg(theme.border_hairline))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(format!("{disp_cols} × {disp_rows}")),
+                    ),
+            ))
+            .into_any_element()
+    }
 }

@@ -151,7 +151,11 @@ impl WePostApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(theme.bg_sidebar)
+            .bg(if theme.is_soft_style {
+                theme.bg_window
+            } else {
+                theme.bg_sidebar
+            })
             .when(!theme.is_soft_style, |d| {
                 d.border_r_1().border_color(theme.border_hairline)
             })

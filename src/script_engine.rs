@@ -1046,4 +1046,57 @@ mod tests {
             Some(&Value::String("ok".into()))
         );
     }
+
+    #[test]
+    fn pre_script_reads_req_body_and_applies_set_body_mutation() {
+        let mut node = crate::model::TreeNode::new_request("req-1".into(), "Login", None);
+        node.method = Some("POST".into());
+        node.url = Some("https://example.test/api/login".into());
+        node.body = Some(r#"{"username":"demo","password":"secret123","loginType":"3"}"#.into());
+        let pre = r#"
+let key = "\"password\"";
+let k_idx = req_body.index_of(key);
+if k_idx >= 0 {
+    let p1 = k_idx + key.len();
+    let after_key = req_body.sub_string(p1, req_body.len() - p1);
+    let colon = after_key.index_of(":");
+    if colon >= 0 {
+        let p2 = colon + 1;
+        let after_colon = after_key.sub_string(p2, after_key.len() - p2);
+        let q1 = after_colon.index_of("\"");
+        if q1 >= 0 {
+            let p3 = q1 + 1;
+            let val_rest = after_colon.sub_string(p3, after_colon.len() - p3);
+            let q2 = val_rest.index_of("\"");
+            if q2 > 0 {
+                let raw_pwd = val_rest.sub_string(0, q2);
+                if raw_pwd.len() != 64 {
+                    let hashed = sha256(raw_pwd);
+                    let prefix_len = p1 + p2 + p3;
+                    let new_body = req_body.sub_string(0, prefix_len)
+                        + hashed
+                        + val_rest.sub_string(q2, val_rest.len() - q2);
+                    setBody(new_body);
+                }
+            }
+        }
+    }
+}
+"#;
+        let res = run_pre_script_with_request(pre, &HashMap::new(), &node);
+        assert!(
+            res.logs.iter().all(|l| !l.contains("[Error]")),
+            "unexpected script error: {:?}",
+            res.logs
+        );
+        apply_pre_script_mutations(&mut node, &res);
+        let expected_hash = compute_sha256("secret123");
+        assert_eq!(
+            node.body.as_deref(),
+            Some(
+                format!(r#"{{"username":"demo","password":"{expected_hash}","loginType":"3"}}"#)
+                    .as_str()
+            )
+        );
+    }
 }

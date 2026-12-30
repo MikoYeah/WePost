@@ -93,6 +93,32 @@ fn parse_inline(line: &str) -> Vec<InlineSpan> {
             start = i;
             continue;
         }
+        // WikiLink: [[target]] or [[target|alias]]
+        if i + 3 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(close_rel) = line[i + 2..].find("]]")
+            && close_rel > 0
+        {
+            let inner = line[i + 2..i + 2 + close_rel].trim();
+            if !inner.is_empty() {
+                let display = inner
+                    .split_once('|')
+                    .map(|(_, alias)| alias.trim())
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or(inner);
+                if i > start {
+                    spans.push(InlineSpan::Text(line[start..i].to_string()));
+                }
+                spans.push(InlineSpan::Link {
+                    label: display.to_string(),
+                    url: String::new(),
+                });
+                i = i + 2 + close_rel + 2;
+                start = i;
+                continue;
+            }
+        }
         // Inline [label](url)
         if bytes[i] == b'['
             && let Some(close_bracket_rel) = line[i + 1..].find("](")
@@ -214,8 +240,13 @@ pub fn build_inline_styled_parts(
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
 
-    let mut code_bg = theme.bg_subtle;
-    code_bg.a = if theme.is_dark { 0.9 } else { 0.85 };
+    let mut code_bg = if theme.is_dark {
+        theme.bg_elevated
+    } else {
+        theme.bg_subtle
+    };
+    code_bg.a = if theme.is_dark { 0.50 } else { 0.40 };
+    let code_fg = theme.text_primary;
 
     for span in spans {
         let start = text.len();
@@ -274,7 +305,7 @@ pub fn build_inline_styled_parts(
                     highlights.push((
                         start..end,
                         HighlightStyle {
-                            color: Some(theme.accent),
+                            color: Some(code_fg),
                             background_color: Some(code_bg),
                             font_weight: Some(FontWeight::MEDIUM),
                             ..Default::default()
@@ -411,7 +442,7 @@ pub fn build_styled_text(
     st
 }
 
-fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement {
+pub fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement {
     render_inline_row_with_style(
         line,
         theme,
@@ -421,7 +452,7 @@ fn render_inline_row(line: &str, theme: &AppTheme, font_size: f32) -> AnyElement
     )
 }
 
-fn render_inline_row_with_style(
+pub fn render_inline_row_with_style(
     line: &str,
     theme: &AppTheme,
     font_size: f32,
@@ -695,6 +726,280 @@ fn normalize_table_row(line: &str, col_count: usize) -> Vec<String> {
     row
 }
 
+/// Reads a single cell value (0-indexed) from a Markdown table row line.
+pub fn get_table_cell(line: &str, col_idx: usize) -> String {
+    split_table_cells(line)
+        .get(col_idx)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Updates a single cell value (0-indexed) inside a Markdown table row line and re-serializes it cleanly.
+pub fn set_table_cell(line: &str, col_idx: usize, new_val: &str, min_cols: usize) -> String {
+    let mut cells = split_table_cells(line);
+    let target_len = cells.len().max(col_idx + 1).max(min_cols).max(1);
+    cells.resize(target_len, String::new());
+    let sanitized = new_val.replace(['\r', '\n'], " ");
+    cells[col_idx] = sanitized;
+    let escaped: Vec<String> = cells.into_iter().map(|c| c.replace('|', "\\|")).collect();
+    format!("| {} |", escaped.join(" | "))
+}
+
+/// Sets the alignment marker (`left` / `center` / `right`) for `col_idx` in a Markdown table separator line.
+pub fn set_table_col_align(sep_line: &str, col_idx: usize, align: &str, min_cols: usize) -> String {
+    let mut cells = split_table_cells(sep_line);
+    let target_len = cells.len().max(col_idx + 1).max(min_cols).max(1);
+    cells.resize(target_len, "---".to_string());
+    cells[col_idx] = match align {
+        "center" => ":---:".to_string(),
+        "right" => "---:".to_string(),
+        _ => ":---".to_string(),
+    };
+    format!("| {} |", cells.join(" | "))
+}
+
+/// Inserts a new column at `insert_at_col` (0-indexed) across every row of `[start_li..=end_li]`.
+pub fn insert_table_column(
+    lines: &mut [String],
+    start_li: usize,
+    end_li: usize,
+    insert_at_col: usize,
+) {
+    if end_li >= lines.len() || start_li + 1 > end_li {
+        return;
+    }
+    let col_count = split_table_cells(&lines[start_li]).len().max(1);
+    let idx = insert_at_col.min(col_count);
+    for (offset, line) in lines[start_li..=end_li].iter_mut().enumerate() {
+        if offset == 1 {
+            let mut cells = split_table_cells(line);
+            cells.resize(col_count, "---".to_string());
+            cells.insert(idx, ":---".to_string());
+            *line = format!("| {} |", cells.join(" | "));
+        } else {
+            let mut cells = split_table_cells(line);
+            cells.resize(col_count, String::new());
+            cells.insert(
+                idx,
+                if offset == 0 {
+                    format!("列{}", col_count + 1)
+                } else {
+                    String::new()
+                },
+            );
+            let escaped: Vec<String> = cells.into_iter().map(|c| c.replace('|', "\\|")).collect();
+            *line = format!("| {} |", escaped.join(" | "));
+        }
+    }
+}
+
+/// Deletes column `target_col` across `[start_li..=end_li]`. Keeps at least 1 column.
+pub fn delete_table_column(
+    lines: &mut [String],
+    start_li: usize,
+    end_li: usize,
+    target_col: usize,
+) -> bool {
+    if end_li >= lines.len() || start_li + 1 > end_li {
+        return false;
+    }
+    let col_count = split_table_cells(&lines[start_li]).len();
+    if col_count <= 1 || target_col >= col_count {
+        return false;
+    }
+    for (offset, line) in lines[start_li..=end_li].iter_mut().enumerate() {
+        let mut cells = split_table_cells(line);
+        cells.resize(
+            col_count,
+            if offset == 1 {
+                "---".to_string()
+            } else {
+                String::new()
+            },
+        );
+        cells.remove(target_col);
+        if offset == 1 {
+            *line = format!("| {} |", cells.join(" | "));
+        } else {
+            let escaped: Vec<String> = cells.into_iter().map(|c| c.replace('|', "\\|")).collect();
+            *line = format!("| {} |", escaped.join(" | "));
+        }
+    }
+    true
+}
+
+/// Deletes a body row `target_li` inside `[start_li..=end_li]` (protects header & separator).
+pub fn delete_table_row(
+    lines: &mut Vec<String>,
+    start_li: usize,
+    end_li: usize,
+    target_li: usize,
+) -> bool {
+    if end_li >= lines.len() || target_li < start_li + 2 || target_li > end_li {
+        return false;
+    }
+    lines.remove(target_li);
+    true
+}
+
+/// Reads the alignment (`"left"` / `"center"` / `"right"`) for `col_idx` in a Markdown table separator line.
+pub fn get_table_col_align(sep_line: &str, col_idx: usize) -> &'static str {
+    let cells = split_table_cells(sep_line);
+    let cell = cells.get(col_idx).map(String::as_str).unwrap_or("").trim();
+    let l = cell.starts_with(':');
+    let r = cell.ends_with(':');
+    if l && r {
+        "center"
+    } else if r {
+        "right"
+    } else {
+        "left"
+    }
+}
+
+/// Resizes a Markdown table `[start_li..=end_li]` to `target_cols` columns × `target_rows` total rows
+/// (including header; minimum 1 col × 2 rows), preserving existing cell contents.
+pub fn resize_table_dimensions(
+    lines: &mut Vec<String>,
+    start_li: usize,
+    end_li: usize,
+    target_cols: usize,
+    target_rows: usize,
+) {
+    if end_li >= lines.len() || start_li + 1 > end_li {
+        return;
+    }
+    let cols = target_cols.max(1);
+    let total_rows = target_rows.max(2); // header + at least 1 body row
+    let target_body_rows = total_rows - 1;
+    let cur_body_rows = end_li.saturating_sub(start_li + 1);
+
+    // 1. Adjust row count first
+    if target_body_rows > cur_body_rows {
+        let cur_cols = split_table_cells(&lines[start_li]).len().max(1);
+        let empty = format!("| {} |", vec![" "; cur_cols].join(" | "));
+        for k in 0..(target_body_rows - cur_body_rows) {
+            lines.insert((end_li + 1 + k).min(lines.len()), empty.clone());
+        }
+    } else if target_body_rows < cur_body_rows {
+        let keep_end = start_li + 1 + target_body_rows;
+        lines.drain((keep_end + 1)..=end_li);
+    }
+    let new_end = start_li + 1 + target_body_rows;
+
+    // 2. Adjust column count across every row of the resized table
+    for (offset, line) in lines[start_li..=new_end].iter_mut().enumerate() {
+        let mut cells = split_table_cells(line);
+        if offset == 1 {
+            cells.resize(cols, ":---".to_string());
+            *line = format!("| {} |", cells.join(" | "));
+        } else {
+            let old_len = cells.len();
+            if cols > old_len {
+                for c in old_len..cols {
+                    cells.push(if offset == 0 {
+                        format!("列{}", c + 1)
+                    } else {
+                        String::new()
+                    });
+                }
+            } else {
+                cells.truncate(cols);
+            }
+            let escaped: Vec<String> = cells.into_iter().map(|c| c.replace('|', "\\|")).collect();
+            *line = format!("| {} |", escaped.join(" | "));
+        }
+    }
+}
+
+/// Extracts all `[[target]]` (or `[[target|alias]]` -> `target`) document cross-references
+/// from a Markdown text fragment, ignoring inline code spans.
+pub fn extract_doc_wikilinks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < n {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code
+            && i + 3 < n
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(close_rel) = text[i + 2..].find("]]")
+            && close_rel > 0
+        {
+            let inner = text[i + 2..i + 2 + close_rel].trim();
+            let target = inner
+                .split_once('|')
+                .map(|(t, _)| t.trim())
+                .unwrap_or(inner);
+            if !target.is_empty() && !out.iter().any(|x| x == target) {
+                out.push(target.to_string());
+            }
+            i = i + 2 + close_rel + 2;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extracts Markdown headings `(level 1..=3, title, start_char_offset)` outside fenced code blocks.
+pub fn extract_markdown_headings(md: &str) -> Vec<(u8, String, usize)> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    let mut offset = 0usize;
+    for line in md.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+        } else if !in_code {
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=3).contains(&level) && trimmed.as_bytes().get(level) == Some(&b' ') {
+                let title = trimmed[level + 1..].trim().to_string();
+                if !title.is_empty() {
+                    out.push((level as u8, title, offset));
+                }
+            }
+        }
+        offset += line.chars().count() + 1;
+    }
+    out
+}
+
+/// Detects a Markdown table starting at `start_idx` (header row + separator row + 0..N body rows).
+/// Returns `(end_line_idx_inclusive, headers, normalized_body_rows)`.
+pub fn detect_live_table_block(
+    lines: &[String],
+    start_idx: usize,
+) -> Option<(usize, Vec<String>, Vec<Vec<String>>)> {
+    let header_line = lines.get(start_idx)?.trim();
+    if !header_line.contains('|') {
+        return None;
+    }
+    let sep_line = lines.get(start_idx + 1)?;
+    if !is_table_separator(sep_line) {
+        return None;
+    }
+    let headers = split_table_cells(header_line);
+    let col_count = headers.len().max(1);
+    let mut end_idx = start_idx + 1;
+    let mut rows = Vec::new();
+    let mut i = start_idx + 2;
+    while i < lines.len() && lines[i].trim().contains('|') {
+        rows.push(normalize_table_row(&lines[i], col_count));
+        end_idx = i;
+        i += 1;
+    }
+    Some((end_idx, headers, rows))
+}
+
 fn render_heading_block(level: u8, text: &str, theme: &AppTheme, compact: bool) -> AnyElement {
     let (font_size, weight, color, with_border, mt, mb, pb) = match level {
         1 => (
@@ -929,59 +1234,73 @@ pub fn render_markdown(source: &str, theme: &AppTheme) -> AnyElement {
                 rows_data.push(normalize_table_row(lines[i], col_count));
                 i += 1;
             }
+            let total_body_rows = rows_data.len();
+            let tbl_border = theme.border_subtle;
+            let mut zebra_bg = theme.bg_subtle;
+            zebra_bg.a = if theme.is_dark { 0.25 } else { 0.30 };
             blocks.push(
                 div()
                     .w_full()
                     .min_w_0()
-                    .my(px(4.0))
-                    .rounded(px(7.0))
+                    .my(px(6.0))
+                    .rounded(px(4.0))
                     .border_1()
-                    .border_color(theme.border_hairline)
+                    .border_color(tbl_border)
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(6.0))
                             .bg(theme.bg_subtle)
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
+                            .when(total_body_rows > 0, |d| {
+                                d.border_b_1().border_color(tbl_border)
+                            })
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .children(headers.into_iter().map(|h| {
-                                div().flex_1().min_w_0().child(render_inline_row_with_style(
-                                    &h,
-                                    theme,
-                                    11.0,
-                                    theme.text_secondary,
-                                    FontWeight::SEMIBOLD,
-                                ))
+                            .items_stretch()
+                            .children(headers.into_iter().enumerate().map(|(ci, h)| {
+                                let is_last_col = ci + 1 == col_count;
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .when(!is_last_col, |d| d.border_r_1().border_color(tbl_border))
+                                    .flex()
+                                    .items_center()
+                                    .child(render_inline_row_with_style(
+                                        &h,
+                                        theme,
+                                        11.5,
+                                        theme.text_primary,
+                                        FontWeight::SEMIBOLD,
+                                    ))
                             })),
                     )
                     .children(rows_data.into_iter().enumerate().map(|(ri, row)| {
+                        let is_last_row = ri + 1 == total_body_rows;
                         let bg = if ri % 2 == 1 {
-                            theme.bg_window
+                            zebra_bg
                         } else {
                             gpui::transparent_black()
                         };
                         div()
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(5.0))
                             .bg(bg)
-                            .border_b_1()
-                            .border_color(theme.border_hairline)
+                            .when(!is_last_row, |d| d.border_b_1().border_color(tbl_border))
                             .flex()
-                            .items_start()
-                            .gap(px(8.0))
-                            .children(row.into_iter().map(|c| {
+                            .items_stretch()
+                            .children(row.into_iter().enumerate().map(|(ci, c)| {
+                                let is_last_col = ci + 1 == col_count;
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(render_inline_row(&c, theme, 11.5))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .when(!is_last_col, |d| d.border_r_1().border_color(tbl_border))
+                                    .flex()
+                                    .items_center()
+                                    .child(render_inline_row(&c, theme, 12.0))
                             }))
                     }))
                     .into_any_element(),
@@ -1506,6 +1825,21 @@ pub fn highlight_code_block(
             };
             if is_kw {
                 out.push((start..i, kw_style));
+            } else if !is_sql && !is_json {
+                let is_call = bytes.get(i) == Some(&b'(');
+                let is_builtin = matches!(
+                    word,
+                    "pm" | "console"
+                        | "req_body"
+                        | "req_url"
+                        | "req_method"
+                        | "resp_status"
+                        | "resp_body"
+                        | "resp_time"
+                );
+                if is_call || is_builtin {
+                    out.push((start..i, key_style));
+                }
             }
             continue;
         }
@@ -1698,8 +2032,13 @@ pub fn build_typora_inline_line(
     let mut raw_char_to_vis_byte: Vec<usize> = vec![0; total_chars + 1];
     let mut vis_byte_to_raw_char: Vec<(usize, usize)> = Vec::with_capacity(total_chars + 2);
 
-    let mut code_bg = theme.bg_subtle;
-    code_bg.a = if theme.is_dark { 0.92 } else { 0.95 };
+    let mut code_bg = if theme.is_dark {
+        theme.bg_elevated
+    } else {
+        theme.bg_subtle
+    };
+    code_bg.a = if theme.is_dark { 0.50 } else { 0.40 };
+    let code_fg = theme.text_primary;
     let marker_style = HighlightStyle {
         color: Some(theme.text_muted),
         ..Default::default()
@@ -1748,8 +2087,9 @@ pub fn build_typora_inline_line(
             let tok_end = i + 1 + rel_end + 1;
             let revealed = token_is_revealed(i, tok_end);
             let code_style = HighlightStyle {
-                color: Some(theme.accent),
+                color: Some(code_fg),
                 background_color: Some(code_bg),
+                font_weight: Some(FontWeight::MEDIUM),
                 ..Default::default()
             };
             if revealed {
@@ -1989,6 +2329,73 @@ pub fn build_typora_inline_line(
             continue;
         }
 
+        // 4.5. Document WikiLink: [[target]]
+        if i + 3 < total_chars
+            && chars[i] == '['
+            && chars[i + 1] == '['
+            && let Some(rel_close) = (i + 2..total_chars.saturating_sub(1))
+                .find(|&k| chars[k] == ']' && chars[k + 1] == ']')
+            && rel_close > i + 2
+        {
+            let tok_end = rel_close + 2;
+            let revealed = token_is_revealed(i, tok_end);
+            let link_style = HighlightStyle {
+                color: Some(theme.accent),
+                font_weight: Some(FontWeight::MEDIUM),
+                underline: Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.accent),
+                    wavy: false,
+                }),
+                ..Default::default()
+            };
+            if revealed {
+                let open_r = push_slice_visible(
+                    i,
+                    i + 2,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let inner_r = push_slice_visible(
+                    i + 2,
+                    rel_close,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                let close_r = push_slice_visible(
+                    rel_close,
+                    tok_end,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                highlights.push((open_r, marker_style));
+                highlights.push((inner_r, link_style));
+                highlights.push((close_r, marker_style));
+            } else {
+                raw_char_to_vis_byte[i] = vis_text.len();
+                raw_char_to_vis_byte[i + 1] = vis_text.len();
+                let inner_r = push_slice_visible(
+                    i + 2,
+                    rel_close,
+                    &chars,
+                    &mut vis_text,
+                    &mut raw_char_to_vis_byte,
+                    &mut vis_byte_to_raw_char,
+                );
+                raw_char_to_vis_byte[rel_close] = vis_text.len();
+                raw_char_to_vis_byte[rel_close + 1] = vis_text.len();
+                highlights.push((inner_r, link_style));
+            }
+            i = tok_end;
+            continue;
+        }
+
         // 5. Markdown Link: [label](url)
         if chars[i] == '['
             && let Some(rb) = (i + 1..total_chars).find(|&k| chars[k] == ']')
@@ -2143,9 +2550,6 @@ pub fn classify_fenced_code_lines(
         let t = lines[i].trim();
         if t.starts_with("```") && editing_line != Some(i) {
             if let Some(close_idx) = ((i + 1)..lines.len()).find(|&j| {
-                if editing_line == Some(j) {
-                    return false;
-                }
                 let jt = lines[j].trim();
                 jt.starts_with("```") && jt.trim_start_matches('`').trim().is_empty()
             }) {
@@ -2192,6 +2596,15 @@ mod tests {
             assert_eq!(roles[5], CodeLineRole::Body("sql".into()));
             assert_eq!(roles[6], CodeLineRole::Close);
         }
+    }
+
+    #[test]
+    fn caret_on_closing_fence_never_breaks_code_block() {
+        let lines: Vec<String> = vec!["```sql".into(), "SELECT * FROM demo;".into(), "```".into()];
+        let roles = classify_fenced_code_lines(&lines, Some(2));
+        assert_eq!(roles[0], CodeLineRole::Open("sql".into()));
+        assert_eq!(roles[1], CodeLineRole::Body("sql".into()));
+        assert_eq!(roles[2], CodeLineRole::Close);
     }
 
     #[test]
@@ -2310,6 +2723,74 @@ mod tests {
             normalize_table_row("| a | b | c | extra |", 2),
             vec!["a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn detects_live_markdown_table_block_bounds() {
+        let lines: Vec<String> = vec![
+            "## 参数".into(),
+            "| Header | 示例值 | 说明 |".into(),
+            "| :--- | :--- | :--- |".into(),
+            "| `Content-Type` | `application/json` | JSON |".into(),
+            "| `source` | `H5` | 来源 |".into(),
+            "".into(),
+            "后续正文".into(),
+        ];
+        assert!(detect_live_table_block(&lines, 0).is_none());
+        let (end_li, headers, rows) =
+            detect_live_table_block(&lines, 1).expect("should detect table at line 1");
+        assert_eq!(end_li, 4);
+        assert_eq!(headers, vec!["Header", "示例值", "说明"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], "`source`");
+
+        // In-place cell read/write round-trip
+        assert_eq!(get_table_cell(&lines[3], 1), "`application/json`");
+        let updated = set_table_cell(&lines[3], 2, "JSON | Body", 3);
+        assert_eq!(
+            updated,
+            r"| `Content-Type` | `application/json` | JSON \| Body |"
+        );
+        assert_eq!(get_table_cell(&updated, 2), "JSON | Body");
+
+        // Column insert/delete & row delete
+        let mut tbl = lines.clone();
+        insert_table_column(&mut tbl, 1, 4, 1);
+        assert_eq!(split_table_cells(&tbl[1]).len(), 4);
+        assert!(delete_table_column(&mut tbl, 1, 4, 1));
+        assert_eq!(split_table_cells(&tbl[1]).len(), 3);
+        assert!(!delete_table_row(&mut tbl, 1, 4, 1)); // header protected
+        assert!(delete_table_row(&mut tbl, 1, 4, 3));
+        assert_eq!(tbl.len(), lines.len() - 1);
+
+        // Typora-style grid resize (grow & shrink)
+        let mut rtbl = lines.clone();
+        resize_table_dimensions(&mut rtbl, 1, 4, 5, 4);
+        let (re, rh, rr) = detect_live_table_block(&rtbl, 1).unwrap();
+        assert_eq!(rh.len(), 5);
+        assert_eq!(rr.len(), 3);
+        resize_table_dimensions(&mut rtbl, 1, re, 2, 2);
+        let (_, rh2, rr2) = detect_live_table_block(&rtbl, 1).unwrap();
+        assert_eq!(rh2.len(), 2);
+        assert_eq!(rr2.len(), 1);
+    }
+
+    #[test]
+    fn extracts_markdown_headings_ignoring_fenced_code() {
+        let md = "# 总览\n正文\n```bash\n# 注释不是标题\n```\n## 请求头说明\n### 子项";
+        let hs = extract_markdown_headings(md);
+        assert_eq!(hs.len(), 3);
+        assert_eq!((hs[0].0, hs[0].1.as_str()), (1, "总览"));
+        assert_eq!((hs[1].0, hs[1].1.as_str()), (2, "请求头说明"));
+        assert_eq!((hs[2].0, hs[2].1.as_str()), (3, "子项"));
+    }
+
+    #[test]
+    fn extracts_doc_wikilinks_ignoring_code_spans() {
+        let s =
+            "先调 [[获取token]] 再参考 `[[忽略代码里的]]` 和 [[授权认证/航信H5账号登录|H5登录]]。";
+        let links = extract_doc_wikilinks(s);
+        assert_eq!(links, vec!["获取token", "授权认证/航信H5账号登录"]);
     }
 
     #[test]
