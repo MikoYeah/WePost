@@ -5,12 +5,19 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Also build macOS installers on GitHub Actions (default: false, built locally)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   build-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true
     strategy:
       fail-fast: false
       matrix:
@@ -342,7 +349,13 @@ jobs:
 
   publish-release:
     needs: [build-macos, build-windows, build-linux, build-java-rpc-plugin]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.build-windows.result == 'success'
+      && needs.build-linux.result == 'success'
+      && needs.build-java-rpc-plugin.result == 'success'
+      && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
