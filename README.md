@@ -16,9 +16,30 @@ Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~12 MB** · **10
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg?style=flat-square)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-6366f1.svg?style=flat-square)](https://github.com/MikoYeah/WePost/releases)
 
-[下载安装](#-下载与安装) · [核心对比](#-为什么选择-wepost) · [Typora 级文档与流程图](#-v321-核心特性) · [AI 与 MCP](#-ai-native-与双向-mcp-生态) · [政企内网](#-国企--金融--封闭内网优势) · [CLI 自动化](#-原生-rust-wepost-cli)
+[设计哲学](#-设计哲学为什么不是又一个-postman) · [下载安装](#-下载与安装) · [客观对比与选型](#-为什么选择-wepost客观对比与选型) · [AI 源码到联调闭环](#-ai-native-与双向-mcp-真实工作流) · [政企内网与跳板机](#-国企--金融--封闭内网优势) · [CLI 与 Git 协作](#-原生-rust-wepost-cli-与-git-协作)
 
 </div>
+
+---
+
+## 🎯 设计哲学：为什么不是“又一个 Postman”？
+
+许多开发者第一次看到 WePost 同时具备 **全协议调试 + Typora 级文档/原生 Mermaid + 脚本 `callApi` 编排 + 双向 MCP + AI 评测矩阵** 时，都会问同一个问题：*“把这么多能力装进一个客户端，会不会变得臃肿难维护？”*
+
+WePost 的答案建立在三条严格的工程纪律之上：
+
+1. **界面做薄（Yaak 级的日常克制），能力按需下沉**：
+   日常高频发请求永远只有清爽的「**集合树 · 请求/文档 · 响应**」三栏主干，无账号弹窗、无云端广告、无多余视觉噪音；并发压测、Mock 服务、WSDL 导入、MCP 调试器、AI 多模型横评等重武器全部收敛在二级面板与 `⌘K` 命令面板中，不用时零干扰。
+2. **颠覆“人伺候工具”的工作流（AI 读源码 → 桌面 UI 实时落盘）**：
+   传统轻量工具再简洁，仍需要人手填几十个字段、手写加签脚本、事后再去别的软件补接口文档。WePost 将**接口调试、可视化流程图文档与双向 MCP Server** 放进同一个原生进程，是为了形成真正的 **AI 共创闭环**：
+   ```mermaid
+   flowchart LR
+       A["AI Agent 阅读后端源码"] -->|"双向 MCP 实时推送"| B["WePost 自动生成接口 + 前置加签/callApi 脚本"]
+       B -->|"同屏生成"| C["Typora 级文档 + 原生 Mermaid 业务流程图"]
+       C -->|"工程师只做一件事"| D(["审阅并点击「发送」联调"])
+   ```
+3. **内核做厚、UI 解耦（纯 Rust `libwepost` + ~200 项跨平台测试门禁）**：
+   放弃 Electron / WebView 并非炫技，而是为了在 **600+ 接口大集合、25,000 行大响应 JSON 折叠、长驻后台** 时依然保持 **~0.2s 冷启动与 45–95 MB 内存**。所有协议、脚本沙箱、加密 Vault、语义 Diff、MCP 引擎均沉淀在零 UI 依赖的 `libwepost` / `wepost-core` 核心库，由桌面端与单文件 `wepost-cli` 共用，并通过近 200 项单元与端到端集成测试在 Ubuntu / Windows / macOS 多平台验证。
 
 ---
 
@@ -47,18 +68,23 @@ Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~12 MB** · **10
 
 ---
 
-## ✨ 为什么选择 WePost？
+## ✨ 为什么选择 WePost？（客观对比与选型）
 
-| 维度 | **WePost v3.2.1** | **Yaak** | **Bruno** | **Postman** | **Apifox** |
+| 维度 | **WePost v3.2.1** | **Yaak** | **Bruno** | **Hoppscotch** | **Postman / Apifox** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **底层架构** | **Pure Rust + GPUI 0.3（GPU 原生）** | Tauri + WebView | Electron | Electron（重型） | Electron（重型） |
-| **冷启动 / 内存** | **~0.2s / 45–95 MB** | 优 / ~120–200 MB | 中 / ~200 MB+ | 慢 / 500 MB–1.8 GB | 慢 / 400 MB–1 GB+ |
-| **本地优先 & 隐私** | **零账号、100% 离线、默认脱敏** | 本地加密 + Git | 纯文件 `.bru` Git | 强绑定云端 | 偏云端协作 |
-| **接口文档与流程图** | **Typora 级实时编辑 + 原生 Mermaid 流程图 + `[[接口引用]]`** | 基础 Markdown | 基础 Markdown | 云端文档 | 云端文档 |
-| **协议覆盖** | **HTTP/GQL/WS/SSE/原生 gRPC/WSDL/Java RPC/MCP** | HTTP/GQL/WS/SSE/gRPC | HTTP/GQL/WS | HTTP/GQL/WS/gRPC/MQTT | HTTP/GQL/WS/gRPC/Dubbo |
-| **AI & Agent 生态** | **12 工具双向 MCP Server + MCP Client + Eval Matrix** | 基础/无 | 基础/无 | Postbot（云端付费） | 云端 AI 助手 |
-| **本地加密安全** | **`enc:v2` HKDF-SHA256 + AAD Vault** | 本地加密 | 依赖 `.env` / 商业版 | 云端托管争议 | 私有化部署 |
-| **离线自动化 CLI** | **单文件原生 Rust `wepost-cli` + Node CLI** | 插件为主 | Bru CLI（Node） | Newman（Node） | Apifox CLI（Node） |
+| **底层架构** | **Pure Rust + GPUI 0.3（GPU 直绘，零 WebView）** | Tauri + WebView | Electron | Web / PWA / Tauri | Electron（重型） |
+| **冷启动 / 内存** | **~0.2s / 45–95 MB** | 优 / ~120–200 MB | 中 / ~200 MB+ | 视浏览器而定 | 慢 / 400 MB–1.8 GB |
+| **本地优先 & 隐私** | **零账号、100% 离线、导出默认脱敏** | 本地加密 + Git | 纯文件 `.bru` Git | 云端或自建后端 | 强绑定云端账号 |
+| **内网跳板机穿透** | **单接口级 SSH 跳板机隧道（禁转发自动回退）** | 无内置 SSH 跳板机 | 无内置 SSH 跳板机 | 依赖代理 / Agent | 无内置 SSH 跳板机 |
+| **脚本联动编排** | **一行 `callApi("目录/接口")` 复用已有接口与代理** | 基础脚本 / 链式引用 | JS 脚本 | JS 脚本 | `pm.sendRequest`（需手写全套参数） |
+| **接口文档与流程图** | **Typora 级实时表格 + 原生 Mermaid + `[[接口引用]]`** | 基础 Markdown | 基础 Markdown | 基础文档 | 重度云端文档 |
+| **协议覆盖** | **HTTP/GQL/WS/SSE/原生 gRPC/WSDL/Java RPC/MCP** | HTTP/GQL/WS/SSE/gRPC | HTTP/GQL/WS/gRPC | HTTP/GQL/WS/SSE/MQTT | HTTP/GQL/WS/gRPC/Dubbo |
+| **AI & Agent 协同** | **12 工具双向 MCP Server（实时改 UI）+ Eval 矩阵** | 基础 / 插件 | 基础 / 无 | 云端 AI 辅助 | Postbot / 云端 AI |
+| **Git 协作 & CI** | **确定性排序 Git 目录双向同步 + 零 Node 单文件 CLI** | Git 目录同步 | `.bru` Git + Node CLI | 自托管团队共享 | 云端同步 + Node CLI |
+
+### 🧭 坦诚的选型建议
+- 如果你只调标准公网 REST 接口、偏好成熟 WebView 生态且完全不需要文档流程图、SSH 跳板机或 AI Agent 联动：**Yaak** 和 **Bruno** 都是非常优秀的轻量工具。
+- 如果你处于 **中大型后端研发、政企/金融内网、存量多协议混合、或重度 AI 辅助开发（Cursor / Claude / Antigravity）** 场景——需要**挂 SSH 跳板机直连内网测试服、调 Java RPC / WSDL / 原生 gRPC、前置自动加签与跨接口 `callApi` 取 Token、把复杂祖传业务逻辑沉淀为同屏 Mermaid 流程图文档、且数据绝不能上公有云**——**WePost 就是专门为你造的利器**。
 
 ---
 
@@ -66,6 +92,7 @@ Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~12 MB** · **10
 
 在断网、强保密、存量协议复杂的封闭内网环境中，WePost 相比强制登录上云的 Postman 具备显著合规与效率优势：
 
+- **单接口级 SSH 跳板机直连（免手工开终端隧道）**：可直接为指定接口或环境绑定内网白名单 SSH 跳板机（支持公私钥/密码与预设持久化），自动按需建立本地 SOCKS5 动态转发；若远端 `sshd` 配置了 `AllowTcpForwarding=no`，自动无感回退为受控远程调用，重启后保持绑定状态。
 - **数据 100% 不出内网**：零账号体系、零云端同步、零遥测外联；支持自定义内网根证书 CA（`WEPOST_CA_CERT_PEM`）与便携模式（`WEPOST_DATA_DIR`）。
 - **Vault `enc:v2` 本地加密与默认脱敏**：采用 RFC 5869 HKDF-SHA256 独立加密/MAC 子密钥 + AAD 上下文绑定 + `Zeroizing` 内存清零；导出 Markdown / OpenAPI / Postman / Git 目录默认将密钥替换为 `{{REDACTED}}`。
 - **全屏防泄密动态水印**：支持自定义 SVG 与动态工作区/环境/时间戳水印，满足投屏评审、外包驻场联调的防截屏泄密要求。
@@ -90,9 +117,9 @@ Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~12 MB** · **10
 - **GraphQL (`GQL`)**：Query / Mutation + Variables JSON 双区编辑器。
 - **WSDL / SOAP & Java RPC 插件**：一键解析 WSDL 生成请求集合；外部插件支持独立 Fat JAR 与 `pluginConfig` 透传。
 
-### 3. AI-Native 与双向 MCP 生态
-- **内置 MCP Server（12 个 AI 工具 · 双向实时同步 UI）**：
-  - 支持 Cursor / Claude / Antigravity / Cline 直接调用 `get_last_response`、`update_field_notes`、`set_request_scripts`、`upsert_request`、`execute_request`、`manage_env_vars` 等工具并实时同步到桌面界面，完整支持 `resources/list|read` 与 `prompts/list|get`。
+### 3. AI-Native 与双向 MCP 真实工作流
+- **内置双向 MCP Server（12 个 AI 工具 · 桌面 UI 实时热同步）**：
+  - 不只是“让 AI 查接口”，而是让 Cursor / Claude / Antigravity / Cline **在阅读后端 Controller / Proto / Service 源码的同时，直接操作你正在使用的 WePost 桌面界面**：自动创建/更新接口（`upsert_request`）、注入前置加密与依赖编排脚本（`set_request_scripts`）、撰写带 Mermaid 流程图的接口文档（`set_request_docs`）、发起真实联调并读取响应排障（`execute_request` / `get_last_response`）、回填响应字段中文注释字典（`update_field_notes`）。
   - 默认启用 **256-bit 持久化 Bearer 鉴权**、严格回环 `Host` 校验（防 DNS Rebinding）与默认拒绝跨源 CORS（可通过 `WEPOST_MCP_ALLOW_ORIGINS` 按需放行）。
   ```json
   {
@@ -109,8 +136,10 @@ Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~12 MB** · **10
 - **原生 MCP Client 调试器（`PowerTab::McpClient`）**：一键填入本机 WePost MCP 或连接任意外部 HTTP MCP Server，发现 Tools / Resources / Prompts 并发起参数化实时调用。
 - **AI 流式观测与多模型并发评测矩阵（`PowerTab::AiEval`）**：支持 OpenAI / Anthropic / Gemini / Ollama 协议的 TTFT、tok/s、Thinking 推理链、ToolCall 追踪与 USD 成本估算；同一 Prompt 并发横评多个模型，横向对比延迟、吞吐与费用。
 
-### 4. 研发提效、脚本引擎与企业级鉴权
-- **语法高亮脚本引擎（Pre / Post Scripts）**：内置行号、当前行高亮与实时 JS/Rhai 语法高亮编辑器；前置脚本支持读取 `req_body` 并通过 `setBody()` / `setUrl()` / `setParam()` 在发送前动态改写请求（如自动签名、SHA-256 摘要替换）。
+### 4. 研发提效、脚本联动编排与企业级鉴权
+- **脚本内一键调用工作区接口（`callApi` 轻量代码编排）**：
+  - 告别 Postman `pm.sendRequest` 手写整套 URL/Headers/Body 的繁琐——通过脚本栏 **`+ 引入接口`** 搜索选中工作区已有接口，一行 `let res = callApi("授权认证/登录接口");` 即可自动复用该接口的环境变量、Headers、代理/SSH 跳板机及前后置脚本（带循环调用拦截与 3 层嵌套保护），拿到 `res.json` 或 `jsonPathOf(res, "$.data.token")` 直接注入当前请求。
+- **语法高亮脚本引擎（Pre / Post Scripts）**：内置行号、当前行高亮与实时 JS/Rhai 语法高亮编辑器；前置脚本支持读取 `req_body` 并通过 `setBody()` / `setUrl()` / `setParam()` 在发送前动态改写请求（如明文密码自动转 SHA-256 摘要、动态 HMAC 加签）。
 - **工作区专注放大模式（Zen Mode `⌘⇧F`）**：一键最大化主工作区（独立隐藏侧边栏、顶栏与状态栏），专注长文档阅读或复杂响应排查。
 - **SSH 跳板机与多协议代理持久化**：支持 HTTP / HTTPS / SOCKS5 代理与 SSH 跳板机隧道，重启自动保留选中状态。
 - **大响应体虚拟滚动与 JSON 折叠**：最高支持 25,000 行虚拟滚动响应体与统一层级折叠箭头，兼具 64KB 超长行保护。
@@ -125,9 +154,9 @@ Cold start in **~0.2s** · Memory **45–95 MB** · Installer **~12 MB** · **10
 
 ---
 
-## ⚡ 原生 Rust `wepost-cli`
+## ⚡ 原生 Rust `wepost-cli` 与 Git 协作
 
-零 Node.js 依赖的单文件 CI/CD 命令行工具：
+集合支持导出为**确定性排序（Deterministic Git Directory）的纯文本目录结构**（自动剥离敏感凭据为 `{{REDACTED}}`），方便直接提交 Git 进行干净的 PR Diff 评审；配合**零 Node.js 运行时依赖**的单文件 `wepost-cli`，在任何断网 Linux / Windows CI Runner 上开箱即跑：
 
 ```bash
 # 运行集合并输出 JUnit XML 报告（支持环境变量注入）
