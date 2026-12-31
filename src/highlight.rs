@@ -922,6 +922,39 @@ pub fn estimate_code_line_px(line: &str, font_size: f32) -> f32 {
         .fold(0.0_f32, |acc, c| acc + char_advance_px(c) * scale)
 }
 
+/// Estimate visual wrapped row count for a single code line at `wrap_width_px`,
+/// mirroring `render_highlighted_line_with_wrap`'s fast-path and 64KB safety guard so
+/// windowed virtualization keeps exact vertical scroll offsets on large wrapped responses.
+pub fn wrapped_line_visual_rows(line: &str, wrap_width_px: Option<f32>, font_size: f32) -> usize {
+    let Some(avail_w) = wrap_width_px else {
+        return 1;
+    };
+    if avail_w <= 64.0 || line.is_empty() {
+        return 1;
+    }
+    let upper_px = (line.len() as f32) * (font_size * 0.66);
+    if upper_px <= avail_w - 8.0 {
+        return 1;
+    }
+    if estimate_code_line_px(line, font_size) <= avail_w - 8.0 {
+        return 1;
+    }
+    const MAX_WRAP_LINE_BYTES: usize = 64 * 1024;
+    let slice = if line.len() > MAX_WRAP_LINE_BYTES {
+        let mut cut = MAX_WRAP_LINE_BYTES;
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &line[..cut]
+    } else {
+        line
+    };
+    wrap_code_line_segments(slice, avail_w, font_size)
+        .0
+        .len()
+        .max(1)
+}
+
 /// Split a long code line into VS Code-style visual wrapped segments:
 /// fills the entire available width of each visual line (preferring clean punctuation
 /// breaks only in the trailing ~28% of the line) and aligns continuation lines to the
@@ -2625,5 +2658,24 @@ mod tests {
         // Rejoining all segments reproduces the exact original line losslessly
         let rejoined: String = segs.iter().map(|&(_, _, bs, be)| &line[bs..be]).collect();
         assert_eq!(rejoined, line);
+    }
+
+    #[test]
+    fn wrapped_line_visual_rows_handles_short_cjk_and_huge_lines() {
+        assert_eq!(wrapped_line_visual_rows("    \"id\": 1,", None, 12.0), 1);
+        assert_eq!(
+            wrapped_line_visual_rows("    \"id\": 1,", Some(320.0), 12.0),
+            1
+        );
+        let cjk_cities = r#"    "cities": "北京/上海/广州/深圳/三亚/厦门/杭州/成都/重庆/武汉/西安/南京/苏州/青岛/大连/天津","#;
+        let rows = wrapped_line_visual_rows(cjk_cities, Some(280.0), 12.0);
+        assert!(
+            rows >= 2,
+            "long CJK city list must wrap into multiple visual rows, got {rows}"
+        );
+        // Huge >64KB line must stay bounded and never panic on UTF-8 boundaries
+        let huge = "城市/".repeat(25_000);
+        let huge_rows = wrapped_line_visual_rows(&huge, Some(320.0), 12.0);
+        assert!(huge_rows > 10);
     }
 }

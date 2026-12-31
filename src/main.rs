@@ -40,7 +40,7 @@ use highlight::{
     detect_body_lang, estimate_code_line_px, extract_json_fields, extract_json_key,
     last_caret_bounds, render_highlighted_line, render_highlighted_line_with_cursor,
     render_highlighted_line_with_hit, render_highlighted_line_with_wrap, set_last_caret_bounds,
-    word_bounds_at, x_to_char_col_proportional, x_to_char_col_sized,
+    word_bounds_at, wrapped_line_visual_rows, x_to_char_col_proportional, x_to_char_col_sized,
 };
 use http_engine::{
     BenchReport, JsonFilterOptions, ReleaseInfo, build_curl_command, check_latest_release,
@@ -7395,7 +7395,9 @@ impl WePostApp {
         self.resp_sel_end = Some((m.line_idx, end_col));
 
         // Scroll both the wrapped scroll container and virtual list handle so the match is visible.
-        let code_lh = (self.data.code_font_size * 1.6).max(18.0);
+        let code_lh = (self.data.code_font_size.clamp(9.0, 28.0) * 1.58)
+            .round()
+            .max(16.0);
         let target_y = ((m.line_idx as f32) * code_lh - 100.0).max(0.0);
         let cur_x = self.resp_body_scroll.offset().x;
         self.resp_body_scroll
@@ -19100,6 +19102,14 @@ impl WePostApp {
                                                 cx.stop_propagation();
                                                 this.data.code_word_wrap =
                                                     !this.data.code_word_wrap;
+                                                if this.data.code_word_wrap {
+                                                    let ry = this.req_body_scroll.offset().y;
+                                                    this.req_body_scroll
+                                                        .set_offset(point(px(0.0), ry));
+                                                    let respy = this.resp_body_scroll.offset().y;
+                                                    this.resp_body_scroll
+                                                        .set_offset(point(px(0.0), respy));
+                                                }
                                                 this.persist();
                                                 cx.notify();
                                             }),
@@ -19656,6 +19666,19 @@ impl WePostApp {
                                                             cx.stop_propagation();
                                                             this.data.code_word_wrap =
                                                                 !this.data.code_word_wrap;
+                                                            if this.data.code_word_wrap {
+                                                                let ry =
+                                                                    this.req_body_scroll.offset().y;
+                                                                this.req_body_scroll
+                                                                    .set_offset(point(px(0.0), ry));
+                                                                let respy = this
+                                                                    .resp_body_scroll
+                                                                    .offset()
+                                                                    .y;
+                                                                this.resp_body_scroll.set_offset(
+                                                                    point(px(0.0), respy),
+                                                                );
+                                                            }
                                                             this.persist();
                                                             cx.notify();
                                                         }),
@@ -21074,12 +21097,9 @@ impl WePostApp {
                                             .absolute()
                                             .inset_0(),
                                         )
-                                        .child(if wrap_on
-                                            && line_count <= 2000
-                                            && lines_for_vlist.iter().all(|l| l.len() <= 65_536)
-                                        {
-                                            // Adaptive-height scrollable view when word-wrap is enabled + JSON code folding
-                                            let fold_ranges = if lang_copy == "json" {
+                                        .child(if wrap_on && line_count <= 100_000 {
+                                            // Windowed virtualized scrollable view supporting BOTH true word-wrap AND horizontal scrolling + JSON folding
+                                            let fold_ranges = if lang_copy == "json" && line_count <= 25_000 {
                                                 compute_json_fold_ranges(&lines_for_vlist)
                                             } else {
                                                 HashMap::new()
@@ -21116,12 +21136,35 @@ impl WePostApp {
                                                 Vec::new()
                                             };
                                             let word_wrap = self.data.code_word_wrap;
-                                            let max_resp_px = visible_rows
-                                                .iter()
-                                                .filter_map(|&idx| {
-                                                    let l = lines_for_vlist.get(idx)?;
-                                                    let mut w = estimate_code_line_px(l, code_fs);
-                                                    if lang_copy == "json"
+                                            let max_resp_px = if word_wrap {
+                                                0.0_f32
+                                            } else {
+                                                let mut best_px = 0.0_f32;
+                                                let byte_ub = (code_fs * 0.68).max(4.0);
+                                                for &idx in &visible_rows {
+                                                    let Some(l) = lines_for_vlist.get(idx) else {
+                                                        continue;
+                                                    };
+                                                    let has_note = lang_copy == "json"
+                                                        && !notes_for_vlist.is_empty()
+                                                        && extract_json_key(l).is_some_and(|k| {
+                                                            notes_for_vlist.contains_key(k)
+                                                        });
+                                                    // Fast-skip lines whose byte length cannot beat best_px
+                                                    if !has_note && (l.len() as f32) * byte_ub <= best_px {
+                                                        continue;
+                                                    }
+                                                    let capped = if l.len() > 65_536 {
+                                                        let mut cut = 65_536;
+                                                        while cut > 0 && !l.is_char_boundary(cut) {
+                                                            cut -= 1;
+                                                        }
+                                                        &l[..cut]
+                                                    } else {
+                                                        l.as_str()
+                                                    };
+                                                    let mut w = estimate_code_line_px(capped, code_fs);
+                                                    if has_note
                                                         && let Some(k) = extract_json_key(l)
                                                         && let Some(note) = notes_for_vlist.get(k)
                                                     {
@@ -21131,16 +21174,19 @@ impl WePostApp {
                                                                 code_fs,
                                                             );
                                                     }
-                                                    Some(w)
-                                                })
-                                                .fold(0.0_f32, f32::max);
+                                                    if w > best_px {
+                                                        best_px = w;
+                                                    }
+                                                }
+                                                best_px.min(48_000.0)
+                                            };
                                             let resp_content_w =
                                                 gutter_w + 18.0 + 10.0 + max_resp_px + 72.0;
                                             let resp_vw: f32 =
                                                 self.resp_body_scroll.bounds().size.width.into();
                                             let resp_wrap_w = if word_wrap {
                                                 Some(if resp_vw > 140.0 {
-                                                    (resp_vw - 16.0 - (gutter_w + 18.0) - 10.0)
+                                                    (resp_vw - 24.0 - (gutter_w + 18.0) - 10.0)
                                                         .max(120.0)
                                                 } else {
                                                     420.0
@@ -21192,21 +21238,51 @@ impl WePostApp {
                                                 .flex()
                                                 .flex_col()
                                                 .child({
-                                                    // Windowed virtualization for Word Wrap & Folding (#431):
-                                                    // even with 100k lines, only mount ~120 rows around the scroll viewport.
+                                                    // Exact-height windowed virtualization for Word Wrap & Horizontal Scroll (#431):
+                                                    // mounts ~120 rows around the scroll viewport with accurate prefix-sum offsets.
                                                     let total_vis = visible_rows.len();
-                                                    let est_row_h = (self.data.code_font_size.clamp(9.0, 28.0) * 1.58).max(18.0);
                                                     let (w_start, w_end, top_pad, bot_pad) = if total_vis > 160 {
                                                         let sy: f32 = (-self.resp_body_scroll.offset().y).into();
-                                                        let s = ((sy / est_row_h).floor() as isize - 24).max(0) as usize;
-                                                        let e = (s + 120).min(total_vis);
-                                                        let s = s.min(total_vis);
-                                                        (
-                                                            s,
-                                                            e,
-                                                            (s as f32) * est_row_h,
-                                                            ((total_vis.saturating_sub(e)) as f32) * est_row_h,
-                                                        )
+                                                        let sy = sy.max(0.0);
+                                                        if !word_wrap {
+                                                            let s = ((sy / code_lh).floor() as isize - 24).max(0) as usize;
+                                                            let s = s.min(total_vis);
+                                                            let e = (s + 120).min(total_vis);
+                                                            (
+                                                                s,
+                                                                e,
+                                                                (s as f32) * code_lh,
+                                                                ((total_vis.saturating_sub(e)) as f32) * code_lh,
+                                                            )
+                                                        } else {
+                                                            let mut offsets = Vec::with_capacity(total_vis + 1);
+                                                            let mut acc_y = 0.0_f32;
+                                                            offsets.push(0.0_f32);
+                                                            for &row_idx in &visible_rows {
+                                                                let l = lines_for_vlist
+                                                                    .get(row_idx)
+                                                                    .map(String::as_str)
+                                                                    .unwrap_or("");
+                                                                let vrows = wrapped_line_visual_rows(
+                                                                    l,
+                                                                    resp_wrap_w,
+                                                                    code_fs,
+                                                                );
+                                                                acc_y += (vrows as f32) * code_lh;
+                                                                offsets.push(acc_y);
+                                                            }
+                                                            let anchor = offsets
+                                                                .partition_point(|&y| y < sy)
+                                                                .saturating_sub(1);
+                                                            let s = anchor.saturating_sub(24).min(total_vis);
+                                                            let e = (s + 120).min(total_vis);
+                                                            (
+                                                                s,
+                                                                e,
+                                                                offsets[s],
+                                                                (offsets[total_vis] - offsets[e]).max(0.0),
+                                                            )
+                                                        }
                                                     } else {
                                                         (0, total_vis, 0.0, 0.0)
                                                     };
