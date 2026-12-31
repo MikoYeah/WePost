@@ -3,10 +3,204 @@
 //! Google Gemini (`streamGenerateContent`), DeepSeek / Qwen / Moonshot / OpenRouter
 //! (`reasoning_content` & `<think>`), and Ollama NDJSON.
 
-use crate::model::{AiSseEventItem, AiStreamMetrics};
+use crate::model::{AiGeneratedImage, AiSseEventItem, AiStreamMetrics};
 use serde_json::Value;
 
 const MAX_RECORDED_EVENTS: usize = 600;
+const MAX_EXTRACTED_IMAGES: usize = 8;
+
+/// Sniff image MIME type from decoded magic bytes.
+pub fn detect_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+        if head.contains("<svg") {
+            Some("image/svg+xml")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Decode a `data:image/...;base64,...` URI or raw Base64 image string into `(mime_type, raw_bytes)`.
+pub fn decode_image_b64_or_data_uri(
+    raw: &str,
+    hint_mime: Option<&str>,
+) -> Option<(String, Vec<u8>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 40 || trimmed.len() > 24 * 1024 * 1024 {
+        return None;
+    }
+    let (uri_mime, b64) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        if !meta.to_ascii_lowercase().contains("base64") {
+            return None;
+        }
+        let mime = meta.split(';').next().unwrap_or("").trim();
+        if !mime.to_ascii_lowercase().starts_with("image/") {
+            return None;
+        }
+        (Some(mime.to_string()), payload.trim())
+    } else {
+        // Fast prefix check when no hint_mime is provided, avoiding decoding arbitrary long text
+        if hint_mime.is_none() {
+            let starts_like_img = trimmed.starts_with("iVBOR")
+                || trimmed.starts_with("/9j/")
+                || trimmed.starts_with("R0lGOD")
+                || trimmed.starts_with("UklGR")
+                || trimmed.starts_with("Qk")
+                || trimmed.starts_with("PHN2Zy");
+            if !starts_like_img {
+                return None;
+            }
+        }
+        (None, trimmed)
+    };
+    let bytes = crate::toolbox::base64_decode(b64).ok()?;
+    if bytes.len() < 16 {
+        return None;
+    }
+    let detected = detect_image_mime_from_bytes(&bytes);
+    let mime = detected
+        .map(str::to_string)
+        .or(uri_mime)
+        .or_else(|| hint_mime.map(str::to_string))?;
+    if detected.is_none() && !mime.to_ascii_lowercase().starts_with("image/") {
+        return None;
+    }
+    Some((mime, bytes))
+}
+
+/// Walk a parsed JSON response (up to depth 8) and extract up to 8 embedded Base64 images
+/// as `(json_path, mime_type, raw_bytes)`.
+pub fn extract_embedded_json_images(val: &Value) -> Vec<(String, String, Vec<u8>)> {
+    fn walk(v: &Value, path: &str, depth: usize, out: &mut Vec<(String, String, Vec<u8>)>) {
+        if depth > 8 || out.len() >= MAX_EXTRACTED_IMAGES {
+            return;
+        }
+        match v {
+            Value::String(s) => {
+                if let Some((mime, bytes)) = decode_image_b64_or_data_uri(s, None) {
+                    out.push((path.to_string(), mime, bytes));
+                }
+            }
+            Value::Object(map) => {
+                let sibling_mime = map
+                    .get("mimeType")
+                    .or_else(|| map.get("mime_type"))
+                    .or_else(|| map.get("media_type"))
+                    .and_then(|m| m.as_str())
+                    .filter(|m| m.to_ascii_lowercase().starts_with("image/"));
+                for (k, child) in map {
+                    if out.len() >= MAX_EXTRACTED_IMAGES {
+                        break;
+                    }
+                    let next_path = format!("{path}.{k}");
+                    if let Value::String(s) = child
+                        && let Some(hm) = sibling_mime
+                        && matches!(
+                            k.as_str(),
+                            "data" | "b64_json" | "base64" | "image" | "imageBase64"
+                        )
+                    {
+                        if let Some((mime, bytes)) = decode_image_b64_or_data_uri(s, Some(hm)) {
+                            out.push((next_path, mime, bytes));
+                            continue;
+                        }
+                    }
+                    walk(child, &next_path, depth + 1, out);
+                }
+            }
+            Value::Array(arr) => {
+                for (i, child) in arr.iter().enumerate() {
+                    if out.len() >= MAX_EXTRACTED_IMAGES {
+                        break;
+                    }
+                    walk(child, &format!("{path}[{i}]"), depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(val, "$", 0, &mut out);
+    out
+}
+
+/// Extract inline `![alt](data:image/...;base64,...)` images from Markdown text.
+pub fn extract_markdown_data_uri_images(text: &str) -> Vec<(String, String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(bang) = rest.find("![") {
+        if out.len() >= MAX_EXTRACTED_IMAGES {
+            break;
+        }
+        let after_bang = &rest[bang + 2..];
+        let Some(close_br) = after_bang.find("](") else {
+            break;
+        };
+        let alt = after_bang[..close_br].trim();
+        let after_paren = &after_bang[close_br + 2..];
+        let Some(close_p) = after_paren.find(')') else {
+            break;
+        };
+        let uri = after_paren[..close_p].trim();
+        if uri.starts_with("data:image/")
+            && let Some((mime, bytes)) = decode_image_b64_or_data_uri(uri, None)
+        {
+            let label = if alt.is_empty() {
+                format!("图片 #{}", out.len() + 1)
+            } else {
+                alt.to_string()
+            };
+            out.push((label, mime, bytes));
+        }
+        rest = &after_paren[close_p + 1..];
+    }
+    out
+}
+
+/// Remove verbose `![alt](data:image/...;base64,...)` spans from Markdown once they are
+/// rendered natively in the AI image gallery so Base64 payloads do not flood the prose view.
+pub fn strip_markdown_data_uri_images(text: &str) -> String {
+    if !text.contains("data:image/") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(bang) = rest.find("![") {
+        let after_bang = &rest[bang + 2..];
+        let Some(close_br) = after_bang.find("](") else {
+            break;
+        };
+        let after_paren = &after_bang[close_br + 2..];
+        let Some(close_p) = after_paren.find(')') else {
+            break;
+        };
+        let uri = after_paren[..close_p].trim();
+        if uri.starts_with("data:image/") {
+            out.push_str(&rest[..bang]);
+            rest = &after_paren[close_p + 1..];
+        } else {
+            let keep_end = bang + 2 + close_br + 2 + close_p + 1;
+            out.push_str(&rest[..keep_end]);
+            rest = &rest[keep_end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Streaming accumulator fed incrementally as HTTP chunks arrive.
 pub struct AiStreamAccumulator {
@@ -369,16 +563,41 @@ impl AiStreamAccumulator {
                     self.record_event(elapsed_ms, "event", "message_start".to_string());
                 }
                 "content_block_start" => {
-                    if val.pointer("/content_block/type").and_then(|v| v.as_str())
-                        == Some("tool_use")
-                    {
-                        let name = val
-                            .pointer("/content_block/name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        self.tool_slots.push((name.clone(), String::new()));
-                        self.record_event(elapsed_ms, "tool", format!("tool_use: {name}"));
+                    let blk_type = val
+                        .pointer("/content_block/type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match blk_type {
+                        "tool_use" => {
+                            let name = val
+                                .pointer("/content_block/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            self.tool_slots.push((name.clone(), String::new()));
+                            self.record_event(elapsed_ms, "tool", format!("tool_use: {name}"));
+                        }
+                        "thinking" => {
+                            if let Some(t) = val
+                                .pointer("/content_block/thinking")
+                                .and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                self.metrics.reasoning_text.push_str(t);
+                                self.mark_first_token(elapsed_ms, false);
+                                self.record_event(elapsed_ms, "reasoning", t.to_string());
+                            }
+                        }
+                        "text" => {
+                            if let Some(t) =
+                                val.pointer("/content_block/text").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                self.push_content_with_inline_think(t, elapsed_ms);
+                                self.record_event(elapsed_ms, "content", t.to_string());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 "content_block_delta" => {
@@ -469,6 +688,33 @@ impl AiStreamAccumulator {
                             } else {
                                 self.push_content_with_inline_think(txt, elapsed_ms);
                                 self.record_event(elapsed_ms, "content", txt.to_string());
+                            }
+                        } else if let Some(inline) =
+                            part.get("inlineData").or_else(|| part.get("inline_data"))
+                        {
+                            let hint_mime = inline
+                                .get("mimeType")
+                                .or_else(|| inline.get("mime_type"))
+                                .and_then(|v| v.as_str());
+                            if let Some(b64) = inline.get("data").and_then(|v| v.as_str())
+                                && let Some((mime, bytes)) =
+                                    decode_image_b64_or_data_uri(b64, hint_mime)
+                            {
+                                let idx = self.metrics.generated_images.len() + 1;
+                                let byte_len = bytes.len();
+                                self.metrics.generated_images.push(AiGeneratedImage {
+                                    label: format!("生成图片 #{idx}"),
+                                    mime_type: mime.clone(),
+                                    bytes: Some(std::sync::Arc::new(bytes)),
+                                    url: None,
+                                    revised_prompt: None,
+                                });
+                                self.mark_first_token(elapsed_ms, true);
+                                self.record_event(
+                                    elapsed_ms,
+                                    "image",
+                                    format!("{mime} ({byte_len} bytes)"),
+                                );
                             }
                         } else if let Some(fc) = part.get("functionCall") {
                             let fname = fc
@@ -972,13 +1218,64 @@ pub fn parse_non_streaming_ai_json(
     requested_model: Option<String>,
 ) -> Option<AiStreamMetrics> {
     let trimmed = body.trim();
-    if !trimmed.starts_with('{') || trimmed.len() > 4 * 1024 * 1024 {
+    if !trimmed.starts_with('{') || trimmed.len() > 24 * 1024 * 1024 {
         return None;
     }
     let val: Value = serde_json::from_str(trimmed).ok()?;
 
     let mut acc = AiStreamAccumulator::with_requested_model(ttfb_ms, requested_model);
     acc.metrics.is_streaming = false;
+
+    // 0. OpenAI Images Generation / Edits API (`{ "created": ..., "data": [ { "b64_json" | "url", "revised_prompt"? } ] }`)
+    if let Some(arr) = val.get("data").and_then(|v| v.as_array())
+        && !arr.is_empty()
+        && arr.iter().any(|item| {
+            item.get("b64_json").and_then(|v| v.as_str()).is_some()
+                || (item.get("url").and_then(|v| v.as_str()).is_some()
+                    && (val.get("created").is_some() || item.get("revised_prompt").is_some()))
+        })
+    {
+        acc.recognized_ai = true;
+        acc.metrics.provider = "OpenAI Images".to_string();
+        acc.metrics.model = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| acc.metrics.requested_model.clone());
+        if let Some(u) = val.get("usage") {
+            acc.extract_usage(u);
+        }
+        for (i, item) in arr.iter().take(MAX_EXTRACTED_IMAGES).enumerate() {
+            let revised = item
+                .get("revised_prompt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if let Some(b64) = item.get("b64_json").and_then(|v| v.as_str())
+                && let Some((mime, bytes)) = decode_image_b64_or_data_uri(b64, Some("image/png"))
+            {
+                acc.metrics.generated_images.push(AiGeneratedImage {
+                    label: format!("生成图片 #{}", i + 1),
+                    mime_type: mime,
+                    bytes: Some(std::sync::Arc::new(bytes)),
+                    url: None,
+                    revised_prompt: revised,
+                });
+            } else if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                acc.metrics.generated_images.push(AiGeneratedImage {
+                    label: format!("生成图片 #{}", i + 1),
+                    mime_type: "image/png".to_string(),
+                    bytes: None,
+                    url: Some(u.to_string()),
+                    revised_prompt: revised,
+                });
+            }
+        }
+        if !acc.metrics.generated_images.is_empty() {
+            acc.metrics.generation_ms = duration_ms;
+            acc.metrics.finish_reason = Some("image_generated".to_string());
+            return Some(acc.metrics);
+        }
+    }
 
     // OpenAI Chat Completions non-streaming
     if let Some(choices) = val.get("choices").and_then(|v| v.as_array())
@@ -1006,6 +1303,77 @@ pub fn parse_non_streaming_ai_json(
         if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
             acc.push_content_with_inline_think(c, duration_ms);
             acc.flush_inline_tag_buf();
+            for (lbl, mime, bytes) in extract_markdown_data_uri_images(c) {
+                acc.metrics.generated_images.push(AiGeneratedImage {
+                    label: lbl,
+                    mime_type: mime,
+                    bytes: Some(std::sync::Arc::new(bytes)),
+                    url: None,
+                    revised_prompt: None,
+                });
+            }
+        } else if let Some(parts) = msg.get("content").and_then(|v| v.as_array()) {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                    acc.push_content_with_inline_think(t, duration_ms);
+                } else if let Some(url) = p
+                    .pointer("/image_url/url")
+                    .or_else(|| p.get("image_url"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Some((mime, bytes)) = decode_image_b64_or_data_uri(url, None) {
+                        let idx = acc.metrics.generated_images.len() + 1;
+                        acc.metrics.generated_images.push(AiGeneratedImage {
+                            label: format!("生成图片 #{idx}"),
+                            mime_type: mime,
+                            bytes: Some(std::sync::Arc::new(bytes)),
+                            url: None,
+                            revised_prompt: None,
+                        });
+                    } else if url.starts_with("http://") || url.starts_with("https://") {
+                        let idx = acc.metrics.generated_images.len() + 1;
+                        acc.metrics.generated_images.push(AiGeneratedImage {
+                            label: format!("生成图片 #{idx}"),
+                            mime_type: "image/png".to_string(),
+                            bytes: None,
+                            url: Some(url.to_string()),
+                            revised_prompt: None,
+                        });
+                    }
+                }
+            }
+            acc.flush_inline_tag_buf();
+        }
+        if let Some(imgs) = msg.get("images").and_then(|v| v.as_array()) {
+            for img_item in imgs.iter().take(MAX_EXTRACTED_IMAGES) {
+                let raw_url = img_item
+                    .pointer("/image_url/url")
+                    .or_else(|| img_item.get("url"))
+                    .or_else(|| img_item.get("b64_json"))
+                    .and_then(|v| v.as_str());
+                if let Some(u) = raw_url {
+                    if let Some((mime, bytes)) = decode_image_b64_or_data_uri(u, Some("image/png"))
+                    {
+                        let idx = acc.metrics.generated_images.len() + 1;
+                        acc.metrics.generated_images.push(AiGeneratedImage {
+                            label: format!("生成图片 #{idx}"),
+                            mime_type: mime,
+                            bytes: Some(std::sync::Arc::new(bytes)),
+                            url: None,
+                            revised_prompt: None,
+                        });
+                    } else if u.starts_with("http://") || u.starts_with("https://") {
+                        let idx = acc.metrics.generated_images.len() + 1;
+                        acc.metrics.generated_images.push(AiGeneratedImage {
+                            label: format!("生成图片 #{idx}"),
+                            mime_type: "image/png".to_string(),
+                            bytes: None,
+                            url: Some(u.to_string()),
+                            revised_prompt: None,
+                        });
+                    }
+                }
+            }
         }
         if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in tcs {
@@ -1064,6 +1432,21 @@ pub fn parse_non_streaming_ai_json(
                         acc.metrics.content_text.push_str(t);
                     }
                 }
+                "image" => {
+                    let hint = blk.pointer("/source/media_type").and_then(|v| v.as_str());
+                    if let Some(b64) = blk.pointer("/source/data").and_then(|v| v.as_str())
+                        && let Some((mime, bytes)) = decode_image_b64_or_data_uri(b64, hint)
+                    {
+                        let idx = acc.metrics.generated_images.len() + 1;
+                        acc.metrics.generated_images.push(AiGeneratedImage {
+                            label: format!("生成图片 #{idx}"),
+                            mime_type: mime,
+                            bytes: Some(std::sync::Arc::new(bytes)),
+                            url: None,
+                            revised_prompt: None,
+                        });
+                    }
+                }
                 "tool_use" => {
                     let name = blk
                         .get("name")
@@ -1091,9 +1474,11 @@ pub fn parse_non_streaming_ai_json(
         return Some(snap);
     }
 
-    // Google Gemini non-streaming
-    if val.get("candidates").and_then(|v| v.as_array()).is_some()
-        && val.get("usageMetadata").is_some()
+    // Google Gemini non-streaming (works with or without usageMetadata, including image generation)
+    if val
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .is_some_and(|c| !c.is_empty())
     {
         acc.handle_payload(None, trimmed, duration_ms);
         acc.flush_inline_tag_buf();
@@ -1119,6 +1504,229 @@ pub fn format_ms_compact(ms: u64) -> String {
     } else {
         format!("{:.2}s", (ms as f64) / 1000.0)
     }
+}
+
+/// Semantic visual tone for a localized AI finish reason indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiFinishTone {
+    Ok,
+    Warn,
+    Accent,
+    Err,
+    Muted,
+}
+
+/// Map raw protocol finish reasons (`end_turn`, `stop`, `max_tokens`, `tool_use`, etc.)
+/// to calm, localized UI labels, rich tooltips preserving the raw wire token, and semantic tone.
+pub fn format_ai_finish_reason(raw: &str, lang: &str) -> (String, String, AiFinishTone) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_en = lang.eq_ignore_ascii_case("en");
+    let is_tw = lang.eq_ignore_ascii_case("zh-tw");
+
+    let pick = |zh: &str, tw: &str, en: &str| -> String {
+        if is_en {
+            en.to_string()
+        } else if is_tw {
+            tw.to_string()
+        } else {
+            zh.to_string()
+        }
+    };
+
+    match lower.as_str() {
+        "stop" | "end_turn" | "stop_sequence" => (
+            pick("已完成", "已完成", "Completed"),
+            if is_en {
+                format!("Normal completion (finish_reason: {trimmed})")
+            } else {
+                format!("正常生成结束 (finish_reason: {trimmed})")
+            },
+            AiFinishTone::Ok,
+        ),
+        "length" | "max_tokens" => (
+            pick("达上限截断", "達上限截斷", "Max Tokens"),
+            if is_en {
+                format!("Truncated at max_tokens limit (finish_reason: {trimmed})")
+            } else {
+                format!("达到最大输出限制被截断 (finish_reason: {trimmed})")
+            },
+            AiFinishTone::Warn,
+        ),
+        "tool_calls" | "tool_use" | "function_call" => (
+            pick("工具调用", "工具呼叫", "Tool Call"),
+            if is_en {
+                format!("Model requested tool execution (finish_reason: {trimmed})")
+            } else {
+                format!("模型请求调用工具 (finish_reason: {trimmed})")
+            },
+            AiFinishTone::Accent,
+        ),
+        "content_filter" | "safety" | "recitation" | "refusal" => (
+            pick("内容拦截", "內容攔截", "Filtered"),
+            if is_en {
+                format!("Stopped by content safety filter (finish_reason: {trimmed})")
+            } else {
+                format!("触发内容安全策略拦截 (finish_reason: {trimmed})")
+            },
+            AiFinishTone::Err,
+        ),
+        "cancelled" | "canceled" => (
+            pick("已取消", "已取消", "Cancelled"),
+            if is_en {
+                format!("Request cancelled by user (finish_reason: {trimmed})")
+            } else {
+                format!("请求已手动取消 (finish_reason: {trimmed})")
+            },
+            AiFinishTone::Muted,
+        ),
+        "image_generated" => (
+            pick("已出图", "已出圖", "Image Ready"),
+            if is_en {
+                format!("Image generated successfully (finish_reason: {trimmed})")
+            } else {
+                format!("图片生成完成 (finish_reason: {trimmed})")
+            },
+            AiFinishTone::Ok,
+        ),
+        _ => (
+            trimmed.to_string(),
+            if is_en {
+                format!("Finish reason: {trimmed}")
+            } else {
+                format!("结束原因: {trimmed}")
+            },
+            AiFinishTone::Muted,
+        ),
+    }
+}
+
+/// Adaptive 60 FPS smooth streaming text reveal controller (Antigravity / Codex style).
+/// Decouples coarse network SSE bursts (e.g. 300–600 char chunks every ~1s) from visual rendering
+/// using proportional catch-up velocity so text glides out continuously at 60 FPS without pausing
+/// or jumping in blocks, while keeping true network metrics untouched.
+#[derive(Debug, Clone)]
+pub struct AiSmoothReveal {
+    pub req_id: String,
+    pub shown_reasoning_chars: usize,
+    pub shown_content_chars: usize,
+    pub auto_follow_scroll: bool,
+    pub last_tick: std::time::Instant,
+}
+
+impl AiSmoothReveal {
+    pub fn new(req_id: String) -> Self {
+        Self {
+            req_id,
+            shown_reasoning_chars: 0,
+            shown_content_chars: 0,
+            auto_follow_scroll: true,
+            last_tick: std::time::Instant::now(),
+        }
+    }
+
+    pub fn is_caught_up(&self, reasoning: &str, content: &str) -> bool {
+        self.shown_reasoning_chars >= reasoning.chars().count()
+            && self.shown_content_chars >= content.chars().count()
+    }
+
+    /// Advance visual cursors based on wall-clock delta since the previous frame.
+    /// Returns `true` if any visible character count changed.
+    pub fn advance(
+        &mut self,
+        reasoning: &str,
+        content: &str,
+        is_streaming: bool,
+        thinking_collapsed: bool,
+    ) -> bool {
+        let now = std::time::Instant::now();
+        let dt = now
+            .duration_since(self.last_tick)
+            .as_secs_f64()
+            .clamp(0.004, 0.1);
+        self.last_tick = now;
+        self.advance_with_dt(reasoning, content, is_streaming, thinking_collapsed, dt)
+    }
+
+    /// Deterministic frame-advance step (also used by unit tests).
+    pub fn advance_with_dt(
+        &mut self,
+        reasoning: &str,
+        content: &str,
+        is_streaming: bool,
+        thinking_collapsed: bool,
+        dt_secs: f64,
+    ) -> bool {
+        let target_r = reasoning.chars().count();
+        let target_c = content.chars().count();
+        let prev_r = self.shown_reasoning_chars;
+        let prev_c = self.shown_content_chars;
+
+        if self.shown_reasoning_chars > target_r {
+            self.shown_reasoning_chars = target_r;
+        }
+        if self.shown_content_chars > target_c {
+            self.shown_content_chars = target_c;
+        }
+
+        if thinking_collapsed && self.shown_reasoning_chars < target_r {
+            self.shown_reasoning_chars = target_r;
+        }
+
+        if self.shown_reasoning_chars < target_r {
+            // Fast-drain reasoning tail once main answer begins or stream completes
+            let fast_drain = !is_streaming || target_c > 0;
+            self.shown_reasoning_chars = Self::step_channel(
+                self.shown_reasoning_chars,
+                target_r,
+                dt_secs,
+                is_streaming && !fast_drain,
+            );
+        } else if self.shown_content_chars < target_c {
+            self.shown_content_chars =
+                Self::step_channel(self.shown_content_chars, target_c, dt_secs, is_streaming);
+        }
+
+        self.shown_reasoning_chars != prev_r || self.shown_content_chars != prev_c
+    }
+
+    fn step_channel(shown: usize, target: usize, dt_secs: f64, steady_stream: bool) -> usize {
+        let backlog = target.saturating_sub(shown);
+        if backlog == 0 {
+            return target;
+        }
+        // Proportional catch-up horizon:
+        // - During live streaming (tau = 0.55s): smoothly bridges 0.8–1.5s gaps between coarse chunks.
+        // - On stream finish / drain (tau = 0.16s): glides the final tail to rest in ~0.25s without snapping.
+        let (tau, min_rate) = if steady_stream {
+            (0.55_f64, 55.0_f64)
+        } else {
+            (0.16_f64, 220.0_f64)
+        };
+        let rate = ((backlog as f64) / tau).max(min_rate);
+        let step = (rate * dt_secs).round().max(1.0) as usize;
+        (shown + step).min(target)
+    }
+}
+
+/// Slice a UTF-8 string up to `max_chars` Unicode scalar values without splitting
+/// double inline Markdown markers (`**`, `__`, `` `` ``) across adjacent frames.
+pub fn slice_chars_smooth(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 || text.is_empty() {
+        return "";
+    }
+    let mut iter = text.char_indices();
+    let Some((mut cut_byte, ch)) = iter.nth(max_chars) else {
+        return text;
+    };
+    // Avoid flashing a dangling half of `**` or `__` for a single 16ms frame
+    if matches!(ch, '*' | '_' | '`') && cut_byte > 0 {
+        let prev = text[..cut_byte].chars().next_back();
+        if prev == Some(ch) {
+            cut_byte += ch.len_utf8();
+        }
+    }
+    &text[..cut_byte]
 }
 
 /// Extended AI evaluation parameters (System Prompt + sampling hyperparameters) (#208, #209, #211).
@@ -1377,5 +1985,137 @@ mod tests {
         let snap = acc.snapshot(260).unwrap();
         assert_eq!(snap.requested_model.as_deref(), Some("claude-opus-5"));
         assert_eq!(snap.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn extracts_ai_and_json_embedded_images_across_providers() {
+        // Minimal valid 1x1 PNG (67 bytes)
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let data_uri = format!("data:image/png;base64,{PNG_1X1_B64}");
+
+        // 1. OpenAI Images Generation (`b64_json`)
+        let oai_img = format!(
+            r#"{{"created":1730000000,"data":[{{"b64_json":"{PNG_1X1_B64}","revised_prompt":"A sleek robot"}}]}}"#
+        );
+        let m1 = parse_non_streaming_ai_json(&oai_img, 100, 900, Some("gpt-image-1".into()))
+            .expect("OpenAI image response should parse");
+        assert_eq!(m1.provider, "OpenAI Images");
+        assert_eq!(m1.generated_images.len(), 1);
+        assert_eq!(m1.generated_images[0].mime_type, "image/png");
+        assert_eq!(
+            m1.generated_images[0].revised_prompt.as_deref(),
+            Some("A sleek robot")
+        );
+        assert!(m1.generated_images[0].bytes.is_some());
+
+        // 2. Gemini image generation (`inlineData`)
+        let gem_img = format!(
+            r#"{{"candidates":[{{"content":{{"parts":[{{"text":"Here is your image:"}},{{"inlineData":{{"mimeType":"image/png","data":"{PNG_1X1_B64}"}}}}]}},"finishReason":"STOP"}}],"modelVersion":"gemini-2.5-flash-image"}}"#
+        );
+        let m2 = parse_non_streaming_ai_json(&gem_img, 80, 700, None)
+            .expect("Gemini image response should parse");
+        assert_eq!(m2.provider, "Gemini");
+        assert_eq!(m2.content_text, "Here is your image:");
+        assert_eq!(m2.generated_images.len(), 1);
+        assert_eq!(m2.generated_images[0].mime_type, "image/png");
+
+        // 3. OpenAI Chat with inline Markdown data URI image + stripping
+        let chat_md = format!("生成结果如下：\n\n![海报]({data_uri})\n\n完成！");
+        let chat_json = serde_json::json!({
+            "model": "nano-banana",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": chat_md },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let m3 = parse_non_streaming_ai_json(&chat_json, 50, 400, None)
+            .expect("Chat markdown image should parse");
+        assert_eq!(m3.generated_images.len(), 1);
+        assert_eq!(m3.generated_images[0].label, "海报");
+        let cleaned = strip_markdown_data_uri_images(&m3.content_text);
+        assert!(!cleaned.contains("data:image/png"));
+        assert!(cleaned.contains("生成结果如下："));
+        assert!(cleaned.contains("完成！"));
+
+        // 4. Generic JSON embedded Base64 images (raw PNG base64 + data URI)
+        let generic_val = serde_json::json!({
+            "code": 0,
+            "imageBase64": PNG_1X1_B64,
+            "data": { "avatar": data_uri }
+        });
+        let embedded = extract_embedded_json_images(&generic_val);
+        assert_eq!(embedded.len(), 2);
+        assert!(
+            embedded
+                .iter()
+                .any(|(p, m, _)| p == "$.imageBase64" && m == "image/png")
+        );
+        assert!(
+            embedded
+                .iter()
+                .any(|(p, m, _)| p == "$.data.avatar" && m == "image/png")
+        );
+    }
+
+    #[test]
+    fn finish_reason_localizes_wire_tokens() {
+        let (lbl, tip, tone) = format_ai_finish_reason("end_turn", "zh-CN");
+        assert_eq!(lbl, "已完成");
+        assert!(tip.contains("end_turn"));
+        assert_eq!(tone, AiFinishTone::Ok);
+
+        let (lbl_en, _, tone_en) = format_ai_finish_reason("STOP", "en");
+        assert_eq!(lbl_en, "Completed");
+        assert_eq!(tone_en, AiFinishTone::Ok);
+
+        let (lbl_len, tip_len, tone_len) = format_ai_finish_reason("max_tokens", "zh-CN");
+        assert_eq!(lbl_len, "达上限截断");
+        assert!(tip_len.contains("max_tokens"));
+        assert_eq!(tone_len, AiFinishTone::Warn);
+
+        let (lbl_tool, _, tone_tool) = format_ai_finish_reason("tool_use", "zh-CN");
+        assert_eq!(lbl_tool, "工具调用");
+        assert_eq!(tone_tool, AiFinishTone::Accent);
+
+        let (lbl_safe, _, tone_safe) = format_ai_finish_reason("SAFETY", "zh-CN");
+        assert_eq!(lbl_safe, "内容拦截");
+        assert_eq!(tone_safe, AiFinishTone::Err);
+
+        let (lbl_custom, tip_custom, tone_custom) =
+            format_ai_finish_reason("custom_pause", "zh-CN");
+        assert_eq!(lbl_custom, "custom_pause");
+        assert!(tip_custom.contains("custom_pause"));
+        assert_eq!(tone_custom, AiFinishTone::Muted);
+    }
+
+    #[test]
+    fn smooth_reveal_glides_coarse_chunks_without_block_jumps() {
+        let mut r = AiSmoothReveal::new("req-1".to_string());
+        let thinking: String = "思考内容测试".repeat(60); // 360 CJK chars in a single coarse SSE chunk
+        let answer: String = "Hello **world**! ".repeat(25); // 425 ASCII chars
+
+        // Frame 1 (16ms): should reveal only a small smooth slice, NOT all 360 chars at once
+        assert!(r.advance_with_dt(&thinking, "", true, false, 0.016));
+        assert!(r.shown_reasoning_chars > 0 && r.shown_reasoning_chars < 30);
+        assert_eq!(r.shown_content_chars, 0);
+
+        // Simulate 40 frames (~640ms) during streaming -> steady smooth progression
+        for _ in 0..40 {
+            r.advance_with_dt(&thinking, "", true, false, 0.016);
+        }
+        assert!(r.shown_reasoning_chars > 150 && r.shown_reasoning_chars < 360);
+
+        // Once stream finishes with both thinking & answer, fast-drain reaches exact 100% smoothly
+        for _ in 0..120 {
+            r.advance_with_dt(&thinking, &answer, false, false, 0.016);
+        }
+        assert!(r.is_caught_up(&thinking, &answer));
+
+        // UTF-8 & Markdown marker safety on slice_chars_smooth
+        assert_eq!(slice_chars_smooth("你好世界", 2), "你好");
+        // Cutting between the two `*` of `**bold**` (index 3) nudges forward past the pair
+        assert_eq!(slice_chars_smooth("hi **bold**", 4), "hi **");
     }
 }

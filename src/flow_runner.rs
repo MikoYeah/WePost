@@ -3,12 +3,15 @@ use crate::http_engine::{
 };
 use crate::model::{CookieRecord, EnvConfig, ProxyConfig, TreeNode};
 use crate::plugins::{InstalledPlugin, execute_plugin_node};
+#[cfg(test)]
+use crate::script_engine::run_script;
 use crate::script_engine::{
-    AssertionResult, apply_pre_script_mutations, run_pre_script_with_request, run_script,
+    AssertionResult, ScriptApiContext, apply_pre_script_mutations, run_pre_script_with_context,
+    run_script_with_context,
 };
 use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -409,11 +412,32 @@ pub async fn execute_flow_cancellable(
             let mut step_logs: Vec<String> = Vec::new();
             let mut step_assertions: Vec<AssertionResult> = Vec::new();
 
-            // Pre-request script (with full request read/write access)
-            if let Some(pre) = node.pre_script.as_deref()
+            let shared_cookies = Arc::new(Mutex::new(live_cookies.clone()));
+            let build_api_ctx = |caller_id: &str| {
+                let mut ctx = ScriptApiContext::new(all_nodes.clone()).with_caller_id(caller_id);
+                ctx.default_proxy_mode = proxy_mode.clone();
+                ctx.default_proxy_config = proxy_config.clone();
+                ctx.cookies = Arc::clone(&shared_cookies);
+                ctx.timeout_secs = timeout_secs;
+                ctx.verify_ssl = verify_ssl;
+                Arc::new(ctx)
+            };
+
+            // Pre-request script (with full request read/write access & callApi support)
+            if let Some(pre) = node.pre_script.clone()
                 && !pre.trim().is_empty()
             {
-                let pre_res = run_pre_script_with_request(pre, &live_env.vars, &node);
+                let vars_snap = live_env.vars.clone();
+                let node_snap = node.clone();
+                let api_ctx = build_api_ctx(&node.id);
+                let pre_res = tokio::task::spawn_blocking(move || {
+                    run_pre_script_with_context(&pre, &vars_snap, &node_snap, Some(api_ctx))
+                })
+                .await
+                .unwrap_or_default();
+                if let Ok(c) = shared_cookies.lock() {
+                    live_cookies = c.clone();
+                }
                 pre_script_errors = collect_script_errors(&pre_res.logs);
                 step_logs.extend(pre_res.logs.clone());
                 step_assertions.extend(pre_res.assertions.clone());
@@ -499,14 +523,33 @@ pub async fn execute_flow_cancellable(
                     let captured = extract_set_cookies(&resp.final_url, &resp.headers);
                     merge_flow_cookies(&mut live_cookies, captured);
 
+                    if let Ok(mut c) = shared_cookies.lock() {
+                        *c = live_cookies.clone();
+                    }
+
                     let mut assertions_passed = 0usize;
                     let mut assertions_total = pre_script_errors.len();
                     let mut script_errors = pre_script_errors;
 
-                    if let Some(post) = node.post_script.as_deref()
+                    if let Some(post) = node.post_script.clone()
                         && !post.trim().is_empty()
                     {
-                        let post_res = run_script(post, &live_env.vars, Some(&resp));
+                        let vars_snap = live_env.vars.clone();
+                        let resp_snap = resp.clone();
+                        let api_ctx = build_api_ctx(&node.id);
+                        let post_res = tokio::task::spawn_blocking(move || {
+                            run_script_with_context(
+                                &post,
+                                &vars_snap,
+                                Some(&resp_snap),
+                                Some(api_ctx),
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if let Ok(c) = shared_cookies.lock() {
+                            live_cookies = c.clone();
+                        }
                         assertions_total += post_res.assertions.len();
                         assertions_passed +=
                             post_res.assertions.iter().filter(|a| a.passed).count();

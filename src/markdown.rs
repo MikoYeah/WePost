@@ -1830,6 +1830,7 @@ pub fn highlight_code_block(
                 let is_builtin = matches!(
                     word,
                     "pm" | "console"
+                        | "JSON"
                         | "req_body"
                         | "req_url"
                         | "req_method"

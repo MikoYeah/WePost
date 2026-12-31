@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "wepost"
-version = "3.2.1"
+version = "3.2.2"
 edition = "2024"
 authors = ["MikoYeah <zhizhi8899678@gmail.com>"]
 license = "GPL-3.0-only"
@@ -51,6 +51,7 @@ bytes = "1"
 flate2 = "1"
 h2 = "0.4"
 http = "1"
+redis = { version = "0.25", features = ["tokio-comp", "tokio", "cluster-async"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

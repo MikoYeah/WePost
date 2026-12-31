@@ -1,11 +1,19 @@
-use crate::model::{HttpResponseData, KVItem};
+use crate::model::{
+    CookieRecord, EnvConfig, HttpResponseData, KVItem, ProxyConfig, ProxyProfile,
+    RequestProxyOverride, SavedProxyPreset, TreeNode,
+};
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
+use redis::AsyncCommands;
+use redis::cluster::ClusterClient;
 use rhai::{AST, Dynamic, Engine, Scope};
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -17,6 +25,407 @@ const MAX_SCRIPT_HEADERS: usize = 100;
 const MAX_FFI_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AST_CACHE_ENTRIES: usize = 128;
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_CALL_API_DEPTH: usize = 3;
+pub const MAX_CALL_API_COUNT: usize = 8;
+
+/// Interactive prompt request raised by a Pre/Post script (`promptInput(title [, imageBase64 [, placeholder]])`)
+/// so the human user can view an image (e.g. visual CAPTCHA) or enter an OTP / 2FA code directly in the UI.
+#[derive(Debug, Clone)]
+pub struct ScriptPromptRequest {
+    pub title: String,
+    pub placeholder: String,
+    pub image_bytes: Option<Vec<u8>>,
+}
+
+/// Blocking callback invoked on the script's background thread to ask the UI for human input.
+/// Returns `Some(entered_text)` on submit or `None` if the user cancelled.
+pub type ScriptPromptHandler = Arc<dyn Fn(ScriptPromptRequest) -> Option<String> + Send + Sync>;
+
+/// Decode a raw Base64 string or `data:image/...;base64,...` URI into raw image bytes.
+pub fn decode_base64_image_bytes(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FFI_INPUT_BYTES {
+        return None;
+    }
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        rest.split_once(',').map(|(_, b64)| b64).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let bytes = crate::toolbox::base64_decode(payload).ok()?;
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+/// Execution context allowing Pre-request and Post-response scripts to invoke existing
+/// workspace API requests via `callApi("目录/接口名")` / `runRequest(...)`.
+#[derive(Clone)]
+pub struct ScriptApiContext {
+    pub all_nodes: Arc<Vec<TreeNode>>,
+    pub request_proxy_overrides: Arc<HashMap<String, RequestProxyOverride>>,
+    pub saved_proxy_presets: Arc<Vec<SavedProxyPreset>>,
+    pub proxy_profiles: Arc<Vec<ProxyProfile>>,
+    pub default_proxy_mode: String,
+    pub default_proxy_config: ProxyConfig,
+    pub cookies: Arc<Mutex<Vec<CookieRecord>>>,
+    pub timeout_secs: u64,
+    pub verify_ssl: bool,
+    pub auto_trace_header: bool,
+    pub rt_handle: Option<tokio::runtime::Handle>,
+    pub depth: usize,
+    pub call_stack: Vec<String>,
+    pub total_calls: Arc<AtomicUsize>,
+    pub redis_client: Option<Arc<redis::Client>>,
+    pub prompt_handler: Option<ScriptPromptHandler>,
+}
+
+impl ScriptApiContext {
+    pub fn new(all_nodes: Vec<TreeNode>) -> Self {
+        Self {
+            all_nodes: Arc::new(all_nodes),
+            request_proxy_overrides: Arc::new(HashMap::new()),
+            saved_proxy_presets: Arc::new(Vec::new()),
+            proxy_profiles: Arc::new(Vec::new()),
+            default_proxy_mode: "system".to_string(),
+            default_proxy_config: ProxyConfig::default(),
+            cookies: Arc::new(Mutex::new(Vec::new())),
+            timeout_secs: 30,
+            verify_ssl: false,
+            auto_trace_header: false,
+            rt_handle: tokio::runtime::Handle::try_current().ok(),
+            depth: 0,
+            call_stack: Vec::new(),
+            total_calls: Arc::new(AtomicUsize::new(0)),
+            redis_client: None,
+            prompt_handler: None,
+        }
+    }
+
+    pub fn with_caller_id(mut self, caller_id: impl Into<String>) -> Self {
+        let cid = caller_id.into();
+        if !cid.is_empty() && !self.call_stack.contains(&cid) {
+            self.call_stack.push(cid);
+        }
+        self
+    }
+}
+
+fn normalize_redis_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("redis://{trimmed}")
+    }
+}
+
+/// 将裸主机:端口列表补全为完整 Redis URL。
+/// - 若 nodes 已包含 `://`，直接返回原字符串（单机或逗号分隔的集群 URL）
+/// - 若 nodes 为 `host:port,host:port` 格式，自动补全 `redis://:password@` 前缀
+///   密码从 `redisPassword` / `REDIS_PASSWORD` / `redis_password` 环境变量读取
+fn build_redis_url_with_password(nodes: &str, password: &str) -> Result<String, String> {
+    let trimmed = nodes.trim();
+    if trimmed.is_empty() {
+        return Err("Redis 节点地址为空".to_string());
+    }
+
+    // 已包含 redis:// 前缀，直接返回（单机或逗号分隔集群）
+    if trimmed.contains("://") {
+        return Ok(trimmed.to_string());
+    }
+
+    let auth = if !password.trim().is_empty() {
+        format!(":{}@", crate::toolbox::url_encode(password.trim()))
+    } else {
+        String::new()
+    };
+
+    let urls: Vec<String> = trimmed
+        .split(',')
+        .map(|s| {
+            let s = s.trim();
+            if s.is_empty() {
+                String::new()
+            } else {
+                format!("redis://{auth}{s}")
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if urls.is_empty() {
+        return Err("未解析到有效的 Redis 节点地址".to_string());
+    }
+
+    Ok(urls.join(","))
+}
+
+/// 统一的 Redis 客户端句柄：单机或集群
+#[derive(Clone)]
+enum RedisClient {
+    Single(Arc<redis::Client>),
+    Cluster(Arc<ClusterClient>),
+}
+
+impl RedisClient {
+    /// 根据 URL 字符串创建客户端；URL 中包含逗号时视为集群多节点
+    fn open(url: &str) -> Result<Self, String> {
+        let trimmed = url.trim();
+        if trimmed.contains(',') {
+            let addrs: Vec<String> = trimmed
+                .split(',')
+                .map(|s| normalize_redis_url(s.trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if addrs.is_empty() {
+                return Err("Redis 集群地址为空".to_string());
+            }
+            return ClusterClient::new(addrs)
+                .map(|c| Self::Cluster(Arc::new(c)))
+                .map_err(|e| format!("无效 Redis Cluster URL: {e}"));
+        }
+        let norm = normalize_redis_url(trimmed);
+        redis::Client::open(norm.as_str())
+            .map(|c| Self::Single(Arc::new(c)))
+            .map_err(|e| format!("无效 Redis URL: {e}"))
+    }
+}
+
+/// 统一解析 Redis 客户端（显式 URL > 环境变量 redisUrl+redisPassword > 上下文预置客户端 > WEPOST_REDIS_URL）
+fn resolve_redis_client(
+    explicit_url: Option<&str>,
+    ctx_client: Option<&Arc<redis::Client>>,
+    live_env: &Arc<Mutex<HashMap<String, String>>>,
+) -> Result<RedisClient, String> {
+    let (env_nodes, env_password) = if let Ok(env_map) = live_env.lock() {
+        let nodes = env_map
+            .get("redisUrl")
+            .or_else(|| env_map.get("REDIS_URL"))
+            .or_else(|| env_map.get("redis_url"))
+            .cloned()
+            .unwrap_or_default();
+        let password = env_map
+            .get("redisPassword")
+            .or_else(|| env_map.get("REDIS_PASSWORD"))
+            .or_else(|| env_map.get("redis_password"))
+            .cloned()
+            .unwrap_or_default();
+        (nodes, password)
+    } else {
+        (String::new(), String::new())
+    };
+
+    if let Some(u) = explicit_url
+        && !u.trim().is_empty()
+    {
+        let full_url = build_redis_url_with_password(u, &env_password)?;
+        return RedisClient::open(&full_url);
+    }
+    if !env_nodes.trim().is_empty() {
+        let full_url = build_redis_url_with_password(&env_nodes, &env_password)?;
+        return RedisClient::open(&full_url);
+    }
+    if let Some(c) = ctx_client {
+        return Ok(RedisClient::Single(Arc::clone(c)));
+    }
+    if let Ok(u) = std::env::var("WEPOST_REDIS_URL")
+        && !u.trim().is_empty()
+    {
+        return RedisClient::open(&u);
+    }
+    Err(
+        "未配置 Redis 地址（请在当前环境中添加变量 redisUrl = host:port,host:port 或 redis://url，密码可选配 redisPassword，或使用 redisGet(url, key)）"
+            .to_string(),
+    )
+}
+
+/// Decode raw Redis value bytes into a clean Rust `String`, transparently unwrapping
+/// Java `JdkSerializationRedisSerializer` `TC_STRING` (`AC ED 00 05 74 <u16 len>`) payloads when present.
+fn decode_redis_bytes(bytes: Vec<u8>) -> String {
+    if bytes.len() >= 7 && bytes[0..5] == [0xAC, 0xED, 0x00, 0x05, 0x74] {
+        let str_len = u16::from_be_bytes([bytes[5], bytes[6]]) as usize;
+        if 7 + str_len <= bytes.len() {
+            return String::from_utf8_lossy(&bytes[7..7 + str_len]).into_owned();
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+fn run_redis_blocking<T, F, Fut>(
+    rt_handle: Option<&tokio::runtime::Handle>,
+    paused_io_nanos: &Arc<AtomicU64>,
+    make_fut: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let t0 = Instant::now();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
+    let on_current_thread_rt = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+
+    if !on_current_thread_rt && let Some(handle) = rt_handle {
+        handle.spawn(async move {
+            let res = match tokio::time::timeout(Duration::from_secs(5), make_fut()).await {
+                Ok(r) => r,
+                Err(_) => Err("Redis 操作超时 (5s)".to_string()),
+            };
+            let _ = tx.send(res);
+        });
+    } else {
+        std::thread::spawn(move || {
+            let res = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("创建 Redis 运行时失败: {e}"))
+                .and_then(|rt| {
+                    rt.block_on(async move {
+                        match tokio::time::timeout(Duration::from_secs(5), make_fut()).await {
+                            Ok(r) => r,
+                            Err(_) => Err("Redis 操作超时 (5s)".to_string()),
+                        }
+                    })
+                });
+            let _ = tx.send(res);
+        });
+    }
+
+    let out = rx
+        .recv_timeout(Duration::from_secs(6))
+        .map_err(|_| "Redis 操作等待超时 (6s)".to_string())?;
+    paused_io_nanos.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    out
+}
+/// Format a human-readable, collision-resistant `callApi` reference string for a request node
+/// (e.g. `"授权认证/用户登录"` when inside a folder, or `"用户登录"` at root).
+pub fn format_api_call_ref(node: &TreeNode, all_nodes: &[TreeNode]) -> String {
+    if let Some(pid) = node.parent_id.as_deref()
+        && let Some(parent) = all_nodes.iter().find(|n| n.id == pid)
+        && !parent.name.trim().is_empty()
+    {
+        format!("{}/{}", parent.name.trim(), node.name.trim())
+    } else {
+        node.name.trim().to_string()
+    }
+}
+
+/// Resolve a request node in `all_nodes` by exact ID, folder/name path suffix
+/// (e.g. `"示例项目/授权认证/用户登录"` or `"授权认证/用户登录"`), or request name.
+pub fn resolve_workspace_api_node<'a>(
+    all_nodes: &'a [TreeNode],
+    target: &str,
+) -> Option<&'a TreeNode> {
+    let q = target.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let reqs: Vec<&TreeNode> = all_nodes
+        .iter()
+        .filter(|n| n.is_request() && n.is_draft != Some(true))
+        .collect();
+
+    // 1. Exact ID match
+    if let Some(n) = reqs.iter().find(|n| n.id == q) {
+        return Some(*n);
+    }
+
+    // 2. Multi-level folder path suffix match (`FolderA/FolderB/ReqName` or `FolderB/ReqName`)
+    if q.contains('/') {
+        let segs: Vec<String> = q
+            .split('/')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segs.len() >= 2 {
+            let build_chain = |req: &TreeNode| -> Vec<String> {
+                let mut chain = vec![req.name.trim().to_lowercase()];
+                let mut cur = req.parent_id.as_deref();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(pid) = cur {
+                    if !seen.insert(pid) {
+                        break;
+                    }
+                    if let Some(p) = all_nodes.iter().find(|x| x.id == pid) {
+                        chain.push(p.name.trim().to_lowercase());
+                        cur = p.parent_id.as_deref();
+                    } else {
+                        break;
+                    }
+                }
+                chain.reverse();
+                chain
+            };
+            if let Some(n) = reqs.iter().find(|n| {
+                let chain = build_chain(n);
+                chain.len() >= segs.len() && chain[chain.len() - segs.len()..] == segs[..]
+            }) {
+                return Some(*n);
+            }
+        }
+    }
+
+    // 3. Exact name match, then case-insensitive name match
+    if let Some(n) = reqs.iter().find(|n| n.name.trim() == q) {
+        return Some(*n);
+    }
+    let q_low = q.to_lowercase();
+    reqs.into_iter()
+        .find(|n| n.name.trim().to_lowercase() == q_low)
+}
+
+fn json_value_to_rhai_dynamic(val: &Value) -> Dynamic {
+    match val {
+        Value::Null => Dynamic::UNIT,
+        Value::Bool(b) => Dynamic::from(*b),
+        Value::Number(n) => n
+            .as_i64()
+            .map(Dynamic::from)
+            .or_else(|| n.as_f64().map(Dynamic::from))
+            .unwrap_or_else(|| Dynamic::from(n.to_string())),
+        Value::String(s) => Dynamic::from(s.clone()),
+        Value::Array(arr) => {
+            let vec: rhai::Array = arr.iter().map(json_value_to_rhai_dynamic).collect();
+            Dynamic::from_array(vec)
+        }
+        Value::Object(obj) => {
+            let mut map = rhai::Map::new();
+            for (k, v) in obj {
+                map.insert(k.as_str().into(), json_value_to_rhai_dynamic(v));
+            }
+            Dynamic::from_map(map)
+        }
+    }
+}
+
+fn rhai_dynamic_to_json_value(d: &Dynamic) -> Value {
+    if d.is_unit() {
+        Value::Null
+    } else if let Ok(b) = d.as_bool() {
+        Value::Bool(b)
+    } else if let Ok(i) = d.as_int() {
+        Value::Number(i.into())
+    } else if let Ok(f) = d.as_float() {
+        serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    } else if let Ok(s) = d.clone().into_string() {
+        Value::String(s)
+    } else if let Some(arr) = d.read_lock::<rhai::Array>() {
+        Value::Array(arr.iter().map(rhai_dynamic_to_json_value).collect())
+    } else if let Some(map) = d.read_lock::<rhai::Map>() {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in map.iter() {
+            obj.insert(k.to_string(), rhai_dynamic_to_json_value(v));
+        }
+        Value::Object(obj)
+    } else {
+        Value::String(d.to_string())
+    }
+}
 
 static AST_CACHE: OnceLock<Mutex<HashMap<String, AST>>> = OnceLock::new();
 static COMPILER_ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -60,6 +469,7 @@ pub struct ScriptExecutionResult {
     pub req_url_override: Option<String>,
     pub req_method_override: Option<String>,
     pub req_body_override: Option<String>,
+    pub aborted_reason: Option<String>,
     pub assertions: Vec<AssertionResult>,
     pub logs: Vec<String>,
 }
@@ -216,6 +626,8 @@ fn replace_aliases_in_code_segment(segment: &str) -> String {
         .replace("pm.request.headers.add(", "setHeader(")
         .replace("pm.request.headers.upsert(", "setHeader(")
         .replace("pm.jsonPath(", "jsonPath(")
+        .replace("pm.sendRequest(", "callApi(")
+        .replace("JSON.parse(", "parseJson(")
         .replace("console.log(", "log(")
         .replace("Date.now()", "timestamp_ms()")
         .replace("pm.response.code", "resp_status")
@@ -300,12 +712,22 @@ fn normalize_script_for_rhai(script: &str) -> String {
 
 /// Execute a Pre-request or Post-response script using the embedded Rhai engine
 /// with full control flow (`if/else`, `for/while`, variables, functions) and built-in
-/// API helpers (`setEnv`, `getEnv`, `setHeader`, `extract`, `assertStatus`, `assertJson`,
-/// `md5`, `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`, `timestamp`, `timestamp_ms`, `uuid`, `log`).
+/// API helpers (`callApi`, `jsonPathOf`, `parseJson`, `setEnv`, `getEnv`, `setHeader`, `extract`,
+/// `assertStatus`, `assertJson`, `md5`, `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`,
+/// `timestamp`, `timestamp_ms`, `uuid`, `log`).
 pub fn run_script(
     script: &str,
     env: &HashMap<String, String>,
     resp: Option<&HttpResponseData>,
+) -> ScriptExecutionResult {
+    run_script_with_context(script, env, resp, None)
+}
+
+pub fn run_script_with_context(
+    script: &str,
+    env: &HashMap<String, String>,
+    resp: Option<&HttpResponseData>,
+    api_ctx: Option<Arc<ScriptApiContext>>,
 ) -> ScriptExecutionResult {
     let mut result = ScriptExecutionResult::default();
     if script.trim().is_empty() {
@@ -334,14 +756,20 @@ pub fn run_script(
     engine.set_max_call_levels(32);
     engine.set_max_expr_depths(64, 32);
 
-    let deadline = Instant::now() + SCRIPT_TIMEOUT;
-    engine.on_progress(move |_ops| {
-        if Instant::now() >= deadline {
-            Some(Dynamic::from("Script execution timed out (2s limit)"))
-        } else {
-            None
-        }
-    });
+    let start_instant = Instant::now();
+    let paused_io_nanos = Arc::new(AtomicU64::new(0));
+    {
+        let paused_ref = Arc::clone(&paused_io_nanos);
+        engine.on_progress(move |_ops| {
+            let io_wait = Duration::from_nanos(paused_ref.load(Ordering::Relaxed));
+            let cpu_elapsed = start_instant.elapsed().saturating_sub(io_wait);
+            if cpu_elapsed >= SCRIPT_TIMEOUT {
+                Some(Dynamic::from("Script execution timed out (2s limit)"))
+            } else {
+                None
+            }
+        });
+    }
 
     // Environment helpers
     {
@@ -419,6 +847,78 @@ pub fn run_script(
                 .and_then(|root| eval_json_path_owned(root, path))
                 .unwrap_or_default()
         });
+    }
+    engine.register_fn("jsonPathOf", |raw_json: &str, path: &str| -> String {
+        if raw_json.len() > MAX_FFI_INPUT_BYTES {
+            return String::new();
+        }
+        serde_json::from_str::<Value>(raw_json.trim())
+            .ok()
+            .and_then(|root| eval_json_path_owned(&root, path))
+            .unwrap_or_default()
+    });
+    engine.register_fn("jsonPathOf", |resp_map: rhai::Map, path: &str| -> String {
+        if let Some(body_dyn) = resp_map.get("body")
+            && let Ok(raw_json) = body_dyn.clone().into_string()
+        {
+            if raw_json.len() > MAX_FFI_INPUT_BYTES {
+                return String::new();
+            }
+            if let Ok(root) = serde_json::from_str::<Value>(raw_json.trim()) {
+                return eval_json_path_owned(&root, path).unwrap_or_default();
+            }
+        }
+        let val = rhai_dynamic_to_json_value(&Dynamic::from_map(resp_map));
+        eval_json_path_owned(&val, path).unwrap_or_default()
+    });
+    engine.register_fn("parseJson", |raw_json: &str| -> Dynamic {
+        if raw_json.len() > MAX_FFI_INPUT_BYTES {
+            return Dynamic::UNIT;
+        }
+        serde_json::from_str::<Value>(raw_json.trim())
+            .ok()
+            .map(|v| json_value_to_rhai_dynamic(&v))
+            .unwrap_or(Dynamic::UNIT)
+    });
+
+    // Cross-request invocation (`callApi("目录/接口名")` / `runRequest(...)`)
+    {
+        let ctx_opt = api_ctx.clone();
+        let e_ref = Arc::clone(&live_env);
+        let s_ref = Arc::clone(&state);
+        let paused_ref = Arc::clone(&paused_io_nanos);
+        let invoke = Arc::new(move |target: &str, opts: Option<rhai::Map>| -> rhai::Map {
+            let io_t0 = Instant::now();
+            let out = execute_call_api_sync(target, opts, ctx_opt.as_ref(), &e_ref, &s_ref);
+            paused_ref.fetch_add(io_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            out
+        });
+        {
+            let inv = Arc::clone(&invoke);
+            engine.register_fn("callApi", move |target: &str| -> rhai::Map {
+                inv(target, None)
+            });
+        }
+        {
+            let inv = Arc::clone(&invoke);
+            engine.register_fn(
+                "callApi",
+                move |target: &str, opts: rhai::Map| -> rhai::Map { inv(target, Some(opts)) },
+            );
+        }
+        {
+            let inv = Arc::clone(&invoke);
+            engine.register_fn("runRequest", move |target: &str| -> rhai::Map {
+                inv(target, None)
+            });
+        }
+        {
+            let inv = Arc::clone(&invoke);
+            engine.register_fn(
+                "runRequest",
+                move |target: &str, opts: rhai::Map| -> rhai::Map { inv(target, Some(opts)) },
+            );
+        }
     }
     {
         let j_ref = resp_json.clone();
@@ -703,6 +1203,298 @@ pub fn run_script(
     });
     engine.register_fn("uuid", || Uuid::new_v4().to_string());
 
+    // Redis 内置支持：redisGet([url,] key) / redisSet([url,] key, val) / redisDel([url,] key)
+    // 内部统一异步执行（直接复用 run_redis_blocking 的 Tokio 运行时，避免嵌套 block_on panic）
+    async fn redis_client_get(client: RedisClient, key: String) -> Result<Option<Vec<u8>>, String> {
+        match client {
+            RedisClient::Single(c) => {
+                let mut con = c
+                    .get_multiplexed_async_connection()
+                    .await
+                    .map_err(|e| format!("连接失败: {e}"))?;
+                con.get::<_, Option<Vec<u8>>>(&key)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            RedisClient::Cluster(c) => {
+                let mut con = c
+                    .get_async_connection()
+                    .await
+                    .map_err(|e| format!("集群连接失败: {e}"))?;
+                con.get::<_, Option<Vec<u8>>>(&key)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    async fn redis_client_set(client: RedisClient, key: String, val: String) -> Result<(), String> {
+        match client {
+            RedisClient::Single(c) => {
+                let mut con = c
+                    .get_multiplexed_async_connection()
+                    .await
+                    .map_err(|e| format!("连接失败: {e}"))?;
+                con.set::<_, _, ()>(&key, &val)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            RedisClient::Cluster(c) => {
+                let mut con = c
+                    .get_async_connection()
+                    .await
+                    .map_err(|e| format!("集群连接失败: {e}"))?;
+                con.set::<_, _, ()>(&key, &val)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    async fn redis_client_del(client: RedisClient, key: String) -> Result<i64, String> {
+        match client {
+            RedisClient::Single(c) => {
+                let mut con = c
+                    .get_multiplexed_async_connection()
+                    .await
+                    .map_err(|e| format!("连接失败: {e}"))?;
+                con.del::<_, i64>(&key).await.map_err(|e| e.to_string())
+            }
+            RedisClient::Cluster(c) => {
+                let mut con = c
+                    .get_async_connection()
+                    .await
+                    .map_err(|e| format!("集群连接失败: {e}"))?;
+                con.del::<_, i64>(&key).await.map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    {
+        let ctx_client = api_ctx.as_ref().and_then(|c| c.redis_client.clone());
+        let rt_handle = api_ctx.as_ref().and_then(|c| c.rt_handle.clone());
+        let e_ref = Arc::clone(&live_env);
+        let s_ref = Arc::clone(&state);
+        let paused_ref = Arc::clone(&paused_io_nanos);
+
+        let do_get = Arc::new({
+            let ctx_client = ctx_client.clone();
+            let rt_handle = rt_handle.clone();
+            let e_ref = Arc::clone(&e_ref);
+            let s_ref = Arc::clone(&s_ref);
+            let paused_ref = Arc::clone(&paused_ref);
+            move |url_opt: Option<&str>, key: &str| -> String {
+                let client = match resolve_redis_client(url_opt, ctx_client.as_ref(), &e_ref) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("⚠ redis.get[{key}] {e}"));
+                        }
+                        return String::new();
+                    }
+                };
+                let key_owned = key.to_string();
+                let res = run_redis_blocking(rt_handle.as_ref(), &paused_ref, move || {
+                    redis_client_get(client, key_owned)
+                });
+                match res {
+                    Ok(Some(bytes)) => decode_redis_bytes(bytes),
+                    Ok(None) => String::new(),
+                    Err(e) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("⚠ redis.get[{key}] 失败: {e}"));
+                        }
+                        String::new()
+                    }
+                }
+            }
+        });
+        {
+            let g = Arc::clone(&do_get);
+            engine.register_fn("redisGet", move |key: &str| -> String { g(None, key) });
+        }
+        {
+            let g = Arc::clone(&do_get);
+            engine.register_fn("redisGet", move |url: &str, key: &str| -> String {
+                g(Some(url), key)
+            });
+        }
+
+        let do_set = Arc::new({
+            let ctx_client = ctx_client.clone();
+            let rt_handle = rt_handle.clone();
+            let e_ref = Arc::clone(&e_ref);
+            let s_ref = Arc::clone(&s_ref);
+            let paused_ref = Arc::clone(&paused_ref);
+            move |url_opt: Option<&str>, key: &str, val: &str| -> bool {
+                let client = match resolve_redis_client(url_opt, ctx_client.as_ref(), &e_ref) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("⚠ redis.set[{key}] {e}"));
+                        }
+                        return false;
+                    }
+                };
+                let key_owned = key.to_string();
+                let val_owned = val.to_string();
+                let key_for_log = key_owned.clone();
+                let val_for_log = val_owned.clone();
+                let res = run_redis_blocking(rt_handle.as_ref(), &paused_ref, move || {
+                    redis_client_set(client, key_owned, val_owned)
+                });
+                match res {
+                    Ok(()) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            let logged = if crate::vault::is_sensitive_env_key(&key_for_log) {
+                                "••••••"
+                            } else {
+                                &val_for_log
+                            };
+                            push_log(&mut st, format!("redis.set[{key_for_log}] = {logged}"));
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("⚠ redis.set[{key_for_log}] 失败: {e}"));
+                        }
+                        false
+                    }
+                }
+            }
+        });
+        {
+            let s = Arc::clone(&do_set);
+            engine.register_fn("redisSet", move |key: &str, val: &str| -> bool {
+                s(None, key, val)
+            });
+        }
+        {
+            let s = Arc::clone(&do_set);
+            engine.register_fn("redisSet", move |url: &str, key: &str, val: &str| -> bool {
+                s(Some(url), key, val)
+            });
+        }
+
+        let do_del = Arc::new({
+            move |url_opt: Option<&str>, key: &str| -> bool {
+                let client = match resolve_redis_client(url_opt, ctx_client.as_ref(), &e_ref) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("⚠ redis.del[{key}] {e}"));
+                        }
+                        return false;
+                    }
+                };
+                let key_owned = key.to_string();
+                let res = run_redis_blocking(rt_handle.as_ref(), &paused_ref, move || {
+                    redis_client_del(client, key_owned)
+                });
+                match res {
+                    Ok(n) => n > 0,
+                    Err(e) => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("⚠ redis.del[{key}] 失败: {e}"));
+                        }
+                        false
+                    }
+                }
+            }
+        });
+        {
+            let d = Arc::clone(&do_del);
+            engine.register_fn("redisDel", move |key: &str| -> bool { d(None, key) });
+        }
+        {
+            let d = Arc::clone(&do_del);
+            engine.register_fn("redisDel", move |url: &str, key: &str| -> bool {
+                d(Some(url), key)
+            });
+        }
+    }
+
+    // Interactive human-in-the-loop prompt (`promptInput(title [, imageBase64 [, placeholder]])`)
+    // and request abort helper (`abortRequest(reason)`).
+    {
+        let handler_opt = api_ctx.as_ref().and_then(|c| c.prompt_handler.clone());
+        let s_ref = Arc::clone(&state);
+        let paused_ref = Arc::clone(&paused_io_nanos);
+        let do_prompt = Arc::new(
+            move |title: &str, image_b64: Option<&str>, placeholder: Option<&str>| -> String {
+                let Some(handler) = handler_opt.as_ref() else {
+                    if let Ok(mut st) = s_ref.lock() {
+                        push_log(
+                            &mut st,
+                            format!("⚠ promptInput(\"{title}\") 在非交互模式下不可用"),
+                        );
+                    }
+                    return String::new();
+                };
+                let image_bytes = image_b64.and_then(decode_base64_image_bytes);
+                let req = ScriptPromptRequest {
+                    title: if title.trim().is_empty() {
+                        "请输入内容".to_string()
+                    } else {
+                        title.trim().to_string()
+                    },
+                    placeholder: placeholder
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("输入内容后按 Enter 确认，Esc 取消…")
+                        .to_string(),
+                    image_bytes,
+                };
+                let t0 = Instant::now();
+                let answer = handler(req);
+                paused_ref.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                match answer {
+                    Some(val) => val,
+                    None => {
+                        if let Ok(mut st) = s_ref.lock() {
+                            push_log(&mut st, format!("已取消输入: {title}"));
+                        }
+                        String::new()
+                    }
+                }
+            },
+        );
+        for name in ["promptInput", "prompt"] {
+            {
+                let p = Arc::clone(&do_prompt);
+                engine.register_fn(name, move |title: &str| -> String { p(title, None, None) });
+            }
+            {
+                let p = Arc::clone(&do_prompt);
+                engine.register_fn(name, move |title: &str, image_b64: &str| -> String {
+                    p(title, Some(image_b64), None)
+                });
+            }
+            {
+                let p = Arc::clone(&do_prompt);
+                engine.register_fn(
+                    name,
+                    move |title: &str, image_b64: &str, placeholder: &str| -> String {
+                        p(title, Some(image_b64), Some(placeholder))
+                    },
+                );
+            }
+        }
+        let s_abort = Arc::clone(&state);
+        engine.register_fn("abortRequest", move |reason: &str| {
+            if let Ok(mut st) = s_abort.lock() {
+                let r = if reason.trim().is_empty() {
+                    "请求已在前置脚本中取消".to_string()
+                } else {
+                    reason.trim().to_string()
+                };
+                push_log(&mut st, format!("⏹ {r}"));
+                st.aborted_reason = Some(r);
+            }
+        });
+    }
+
     {
         let s_ref = Arc::clone(&state);
         engine.register_fn("log", move |v: Dynamic| {
@@ -892,11 +1684,508 @@ pub fn apply_pre_script_mutations(node: &mut crate::model::TreeNode, res: &Scrip
     }
 }
 
+fn build_call_api_error_map(err: String) -> rhai::Map {
+    let mut m = rhai::Map::new();
+    m.insert("ok".into(), Dynamic::from(false));
+    m.insert("status".into(), Dynamic::from(0_i64));
+    m.insert("status_text".into(), Dynamic::from(String::new()));
+    m.insert("duration_ms".into(), Dynamic::from(0_i64));
+    m.insert("body".into(), Dynamic::from(String::new()));
+    m.insert("headers".into(), Dynamic::from_map(rhai::Map::new()));
+    m.insert("json".into(), Dynamic::UNIT);
+    m.insert("error".into(), Dynamic::from(err));
+    m
+}
+
+async fn execute_sub_node_network(
+    node: TreeNode,
+    all_nodes: Vec<TreeNode>,
+    env: EnvConfig,
+    req_proxy_ov: Option<RequestProxyOverride>,
+    mut proxy_mode: String,
+    mut proxy_config: ProxyConfig,
+    cookies: Vec<CookieRecord>,
+    timeout_secs: u64,
+    verify_ssl: bool,
+) -> Result<HttpResponseData, String> {
+    let is_ssh_mode = req_proxy_ov.as_ref().is_some_and(|ov| ov.mode == "ssh");
+    if let Some(ref ov) = req_proxy_ov
+        && ov.mode == "ssh"
+    {
+        let h = ov.ssh_host.clone();
+        let p = ov.ssh_port.clone();
+        let u = ov.ssh_username.clone();
+        let pw = ov.ssh_password.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::ssh_tunnel::ensure_ssh_socks5_tunnel(&h, &p, &u, &pw)
+        })
+        .await
+        {
+            Ok(Ok((_lp, cfg))) => {
+                proxy_mode = "manual".to_string();
+                proxy_config = cfg;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("SSH 隧道任务异常: {e}")),
+        }
+    }
+
+    let method_up = node.method_str().to_ascii_uppercase();
+    if method_up == "PLUGIN" {
+        crate::plugins::execute_plugin_node(node, all_nodes, env.vars, proxy_mode, proxy_config)
+            .await
+    } else if method_up == "GRPC" {
+        let raw_url = crate::http_engine::resolve_template(node.url_str(), &env.vars);
+        let svc_method = node
+            .params
+            .iter()
+            .find(|p| p.key == "grpc_method" || p.key == "method")
+            .map(|p| crate::http_engine::resolve_template(&p.value, &env.vars))
+            .unwrap_or_default();
+        let proto_path = node
+            .params
+            .iter()
+            .find(|p| p.key == "grpc_proto")
+            .map(|p| crate::http_engine::resolve_template(&p.value, &env.vars))
+            .filter(|s| !s.trim().is_empty());
+        let plaintext = raw_url.starts_with("http://");
+        let hdrs: Vec<(String, String)> = node
+            .headers
+            .iter()
+            .filter(|h| h.enabled && !h.key.trim().is_empty())
+            .map(|h| {
+                (
+                    crate::http_engine::resolve_template(&h.key, &env.vars),
+                    crate::http_engine::resolve_template(&h.value, &env.vars),
+                )
+            })
+            .collect();
+        let body = crate::http_engine::resolve_template(node.body_str(), &env.vars);
+        crate::grpc_engine::execute_grpc_request_with_options(
+            raw_url,
+            svc_method,
+            proto_path,
+            plaintext,
+            hdrs,
+            body,
+            node.auth.clone(),
+            env.vars,
+            verify_ssl,
+        )
+        .await
+    } else {
+        let res = crate::http_engine::execute_request_with_options(
+            node.clone(),
+            Some(env.clone()),
+            proxy_mode,
+            proxy_config,
+            &cookies,
+            timeout_secs,
+            verify_ssl,
+            None,
+        )
+        .await;
+        if let Err(ref err_msg) = res
+            && is_ssh_mode
+            && (err_msg.contains("SOCKS") || err_msg.contains("socks"))
+            && let Some(ref ov) = req_proxy_ov
+        {
+            let h = ov.ssh_host.clone();
+            let p = ov.ssh_port.clone();
+            let u = ov.ssh_username.clone();
+            let pw = ov.ssh_password.clone();
+            return match tokio::task::spawn_blocking(move || {
+                crate::ssh_tunnel::execute_http_via_ssh_curl(
+                    &node,
+                    Some(&env),
+                    &h,
+                    &p,
+                    &u,
+                    &pw,
+                    timeout_secs,
+                    verify_ssl,
+                )
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => Err(format!("SSH 远程转发异常: {e}")),
+            };
+        }
+        res
+    }
+}
+
+fn execute_call_api_sync(
+    target: &str,
+    opts: Option<rhai::Map>,
+    ctx_opt: Option<&Arc<ScriptApiContext>>,
+    live_env: &Arc<Mutex<HashMap<String, String>>>,
+    parent_state: &Arc<Mutex<ScriptExecutionResult>>,
+) -> rhai::Map {
+    let log_err = |msg: String| -> rhai::Map {
+        if let Ok(mut st) = parent_state.lock() {
+            push_log(&mut st, format!("⚠ {msg}"));
+        }
+        build_call_api_error_map(msg)
+    };
+
+    let Some(ctx) = ctx_opt else {
+        return log_err("callApi 不可用: 当前执行上下文未关联工作区接口集合".to_string());
+    };
+    let Some(found) = resolve_workspace_api_node(&ctx.all_nodes, target) else {
+        return log_err(format!("callApi 未找到接口: \"{target}\""));
+    };
+    if ctx.call_stack.contains(&found.id) {
+        let mut names: Vec<String> = ctx
+            .call_stack
+            .iter()
+            .map(|id| {
+                ctx.all_nodes
+                    .iter()
+                    .find(|n| &n.id == id)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect();
+        names.push(found.name.clone());
+        return log_err(format!("callApi 检测到循环调用: {}", names.join(" → ")));
+    }
+    if ctx.depth >= MAX_CALL_API_DEPTH {
+        return log_err(format!(
+            "callApi 超过最大嵌套深度 ({MAX_CALL_API_DEPTH}): \"{}\"",
+            found.name
+        ));
+    }
+    let call_idx = ctx.total_calls.fetch_add(1, Ordering::Relaxed);
+    if call_idx >= MAX_CALL_API_COUNT {
+        return log_err(format!(
+            "callApi 单次脚本调用总数超过上限 ({MAX_CALL_API_COUNT})"
+        ));
+    }
+
+    let method_up = found.method_str().to_ascii_uppercase();
+    if matches!(method_up.as_str(), "WS" | "SSE") {
+        return log_err(format!(
+            "callApi 暂不支持长连接流式接口 ({method_up}): \"{}\"",
+            found.name
+        ));
+    }
+
+    let mut sub_node = found.clone();
+    if let Some((eff_auth, _)) =
+        crate::http_engine::resolve_effective_auth(&sub_node, &ctx.all_nodes)
+    {
+        sub_node.auth = Some(eff_auth);
+    }
+
+    let mut sub_env_vars = live_env.lock().map(|m| m.clone()).unwrap_or_default();
+
+    // Apply optional call-site overrides (`method`, `url`, `body`, `headers`, `params`, `vars`)
+    if let Some(opt_map) = opts {
+        if let Some(m) = opt_map
+            .get("method")
+            .and_then(|v| v.clone().into_string().ok())
+            && !m.trim().is_empty()
+        {
+            sub_node.method = Some(m.trim().to_ascii_uppercase());
+        }
+        if let Some(u) = opt_map
+            .get("url")
+            .and_then(|v| v.clone().into_string().ok())
+            && !u.trim().is_empty()
+        {
+            sub_node.url = Some(u);
+        }
+        if let Some(b_dyn) = opt_map.get("body") {
+            let body_str = if let Ok(s) = b_dyn.clone().into_string() {
+                s
+            } else {
+                serde_json::to_string(&rhai_dynamic_to_json_value(b_dyn)).unwrap_or_default()
+            };
+            sub_node.body = Some(body_str);
+        }
+        if let Some(h_dyn) = opt_map.get("headers")
+            && let Some(h_map) = h_dyn.read_lock::<rhai::Map>()
+        {
+            let pairs: Vec<(String, String)> = h_map
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            apply_added_headers(&mut sub_node.headers, &pairs);
+        }
+        if let Some(p_dyn) = opt_map.get("params")
+            && let Some(p_map) = p_dyn.read_lock::<rhai::Map>()
+        {
+            for (k, v) in p_map.iter() {
+                let ks = k.to_string();
+                let vs = v.to_string();
+                if let Some(ex) = sub_node.params.iter_mut().find(|p| p.key == ks) {
+                    ex.value = vs;
+                    ex.enabled = true;
+                } else {
+                    sub_node.params.push(KVItem {
+                        id: crate::model::new_id(),
+                        key: ks,
+                        value: vs,
+                        enabled: true,
+                        description: None,
+                    });
+                }
+            }
+        }
+        if let Some(v_dyn) = opt_map.get("vars")
+            && let Some(v_map) = v_dyn.read_lock::<rhai::Map>()
+        {
+            for (k, v) in v_map.iter() {
+                sub_env_vars.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+
+    if ctx.auto_trace_header
+        && !sub_node
+            .headers
+            .iter()
+            .any(|h| h.enabled && h.key.eq_ignore_ascii_case("traceparent"))
+    {
+        sub_node.headers.push(KVItem {
+            id: crate::model::new_id(),
+            key: "traceparent".to_string(),
+            value: crate::security::generate_traceparent(),
+            enabled: true,
+            description: Some("W3C Auto TraceId".to_string()),
+        });
+    }
+
+    let mut child_ctx_raw = (**ctx).clone();
+    child_ctx_raw.depth += 1;
+    child_ctx_raw.call_stack.push(sub_node.id.clone());
+    let child_ctx = Arc::new(child_ctx_raw);
+    let sub_label = format!("{} {}", sub_node.method_str().to_uppercase(), sub_node.name);
+
+    // 1. Sub-request Pre-script
+    if let Some(pre) = sub_node.pre_script.clone()
+        && !pre.trim().is_empty()
+    {
+        let pre_res = run_pre_script_with_context(
+            &pre,
+            &sub_env_vars,
+            &sub_node,
+            Some(Arc::clone(&child_ctx)),
+        );
+        for (k, v) in &pre_res.env_updates {
+            match v {
+                Some(val) => {
+                    sub_env_vars.insert(k.clone(), val.clone());
+                    if let Ok(mut le) = live_env.lock() {
+                        le.insert(k.clone(), val.clone());
+                    }
+                }
+                None => {
+                    sub_env_vars.remove(k);
+                    if let Ok(mut le) = live_env.lock() {
+                        le.remove(k);
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = parent_state.lock() {
+            for (k, v) in pre_res.env_updates.clone() {
+                st.env_updates.insert(k, v);
+            }
+            for l in &pre_res.logs {
+                push_log(&mut st, format!("  [{sub_label}] {l}"));
+            }
+        }
+        apply_pre_script_mutations(&mut sub_node, &pre_res);
+    }
+
+    // 2. Resolve sub-request proxy / SSH jumpbox override
+    let req_proxy_ov = ctx
+        .request_proxy_overrides
+        .get(&sub_node.id)
+        .map(|ov| crate::ssh_tunnel::resolve_live_proxy_override(ov, &ctx.saved_proxy_presets));
+    let (proxy_mode, proxy_config) = req_proxy_ov
+        .as_ref()
+        .map(|ov| {
+            ov.resolve(
+                &ctx.default_proxy_mode,
+                &ctx.default_proxy_config,
+                &ctx.proxy_profiles,
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                ctx.default_proxy_mode.clone(),
+                ctx.default_proxy_config.clone(),
+            )
+        });
+
+    let snap_cookies = ctx.cookies.lock().map(|c| c.clone()).unwrap_or_default();
+    let sub_env_cfg = EnvConfig {
+        id: "script_call_env".to_string(),
+        name: "ScriptCall".to_string(),
+        vars: sub_env_vars.clone(),
+    };
+    let all_nodes_vec = (*ctx.all_nodes).clone();
+    let timeout_secs = ctx.timeout_secs.clamp(2, 120);
+    let verify_ssl = ctx.verify_ssl;
+    let node_for_net = sub_node.clone();
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<HttpResponseData, String>>(1);
+    let on_current_thread_rt = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+
+    if !on_current_thread_rt && let Some(ref handle) = ctx.rt_handle {
+        handle.spawn(async move {
+            let r = execute_sub_node_network(
+                node_for_net,
+                all_nodes_vec,
+                sub_env_cfg,
+                req_proxy_ov,
+                proxy_mode,
+                proxy_config,
+                snap_cookies,
+                timeout_secs,
+                verify_ssl,
+            )
+            .await;
+            let _ = tx.send(r);
+        });
+    } else {
+        std::thread::spawn(move || {
+            let r = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("创建脚本请求运行时失败: {e}"))
+                .and_then(|rt| {
+                    rt.block_on(execute_sub_node_network(
+                        node_for_net,
+                        all_nodes_vec,
+                        sub_env_cfg,
+                        req_proxy_ov,
+                        proxy_mode,
+                        proxy_config,
+                        snap_cookies,
+                        timeout_secs,
+                        verify_ssl,
+                    ))
+                });
+            let _ = tx.send(r);
+        });
+    }
+
+    let net_res = match rx.recv_timeout(Duration::from_secs(timeout_secs + 5)) {
+        Ok(r) => r,
+        Err(_) => Err(format!("callApi 请求超时 ({}s)", timeout_secs)),
+    };
+
+    match net_res {
+        Ok(resp) => {
+            // Capture Set-Cookie headers into shared cookie jar
+            let new_cookies =
+                crate::http_engine::extract_set_cookies(&resp.final_url, &resp.headers);
+            if !new_cookies.is_empty()
+                && let Ok(mut jar) = ctx.cookies.lock()
+            {
+                for nc in new_cookies {
+                    if let Some(ex) = jar
+                        .iter_mut()
+                        .find(|c| c.domain == nc.domain && c.name == nc.name)
+                    {
+                        ex.value = nc.value;
+                    } else {
+                        jar.push(nc);
+                    }
+                }
+            }
+
+            // 3. Sub-request Post-script (propagates `extract` / `setEnv` immediately!)
+            if let Some(post) = sub_node.post_script.as_deref()
+                && !post.trim().is_empty()
+            {
+                let post_res =
+                    run_script_with_context(post, &sub_env_vars, Some(&resp), Some(child_ctx));
+                for (k, v) in &post_res.env_updates {
+                    match v {
+                        Some(val) => {
+                            if let Ok(mut le) = live_env.lock() {
+                                le.insert(k.clone(), val.clone());
+                            }
+                        }
+                        None => {
+                            if let Ok(mut le) = live_env.lock() {
+                                le.remove(k);
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut st) = parent_state.lock() {
+                    for (k, v) in post_res.env_updates {
+                        st.env_updates.insert(k, v);
+                    }
+                    for l in &post_res.logs {
+                        push_log(&mut st, format!("  [{sub_label}] {l}"));
+                    }
+                }
+            }
+
+            if let Ok(mut st) = parent_state.lock() {
+                push_log(
+                    &mut st,
+                    format!(
+                        "↪ callApi [{sub_label}] → {} {} ({}ms)",
+                        resp.status, resp.status_text, resp.duration_ms
+                    ),
+                );
+            }
+
+            let mut hdr_map = rhai::Map::new();
+            for (k, v) in &resp.headers {
+                hdr_map.insert(k.as_str().into(), Dynamic::from(v.clone()));
+                let low = k.to_ascii_lowercase();
+                if low != *k {
+                    hdr_map.insert(low.into(), Dynamic::from(v.clone()));
+                }
+            }
+            let parsed_json = serde_json::from_str::<Value>(resp.body.trim())
+                .ok()
+                .map(|v| json_value_to_rhai_dynamic(&v))
+                .unwrap_or(Dynamic::UNIT);
+            let ok = (200..300).contains(&resp.status);
+
+            let mut out = rhai::Map::new();
+            out.insert("ok".into(), Dynamic::from(ok));
+            out.insert("status".into(), Dynamic::from(resp.status as i64));
+            out.insert("status_text".into(), Dynamic::from(resp.status_text));
+            out.insert("duration_ms".into(), Dynamic::from(resp.duration_ms as i64));
+            out.insert("body".into(), Dynamic::from(resp.body));
+            out.insert("headers".into(), Dynamic::from_map(hdr_map));
+            out.insert("json".into(), parsed_json);
+            out.insert("error".into(), Dynamic::from(String::new()));
+            out
+        }
+        Err(err) => log_err(format!("callApi [{sub_label}] 请求失败: {err}")),
+    }
+}
+
 /// Execute a pre-request script with full read access to `req_method`, `req_url`, `req_body`.
 pub fn run_pre_script_with_request(
     script: &str,
     env: &HashMap<String, String>,
     node: &crate::model::TreeNode,
+) -> ScriptExecutionResult {
+    run_pre_script_with_context(script, env, node, None)
+}
+
+/// Execute a pre-request script with full read access to `req_method`, `req_url`, `req_body`
+/// AND optional workspace API invocation context (`callApi`).
+pub fn run_pre_script_with_context(
+    script: &str,
+    env: &HashMap<String, String>,
+    node: &crate::model::TreeNode,
+    api_ctx: Option<Arc<ScriptApiContext>>,
 ) -> ScriptExecutionResult {
     if script.trim().is_empty() {
         return ScriptExecutionResult::default();
@@ -908,7 +2197,7 @@ pub fn run_pre_script_with_request(
         serde_json::to_string(node.body_str()).unwrap_or_else(|_| "\"\"".to_string()),
     );
     let combined = format!("{prefix}{script}");
-    run_script(&combined, env, None)
+    run_script_with_context(&combined, env, None, api_ctx)
 }
 
 #[cfg(test)]
@@ -1097,6 +2386,437 @@ if k_idx >= 0 {
                 format!(r#"{{"username":"demo","password":"{expected_hash}","loginType":"3"}}"#)
                     .as_str()
             )
+        );
+    }
+
+    #[test]
+    fn call_api_invokes_workspace_request_propagates_env_and_prevents_cycles() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let has_pre_hdr = req_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("x-sub-pre: applied"));
+                let has_override_hdr = req_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("x-caller-override: 1"));
+                let resp_body = format!(
+                    r#"{{"code":0,"data":{{"token":"tok_live_99","line":"{}","subPre":{},"override":{}}}}}"#,
+                    first_line, has_pre_hdr, has_override_hdr
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Server-Trace: tr-777\r\nSet-Cookie: sid=s_abc; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http_resp.as_bytes());
+            }
+        });
+
+        let root_folder = crate::model::TreeNode::new_folder("fld-root".into(), "模块A", None);
+        let auth_folder = crate::model::TreeNode::new_folder(
+            "fld-auth".into(),
+            "授权认证",
+            Some("fld-root".into()),
+        );
+
+        let mut login_req = crate::model::TreeNode::new_request(
+            "req-login".into(),
+            "账号登录",
+            Some("fld-auth".into()),
+        );
+        login_req.method = Some("POST".into());
+        login_req.url = Some(format!("http://{addr}/api/login"));
+        login_req.pre_script = Some(r#"setHeader("X-Sub-Pre", "applied");"#.into());
+        login_req.post_script = Some(r#"extract("extractedToken", "$.data.token");"#.into());
+
+        let mut cycle_a = crate::model::TreeNode::new_request("req-ca".into(), "CycleA", None);
+        cycle_a.method = Some("GET".into());
+        cycle_a.url = Some(format!("http://{addr}/ca"));
+        cycle_a.pre_script = Some(
+            r#"
+            let r = callApi("CycleB");
+            setEnv("cycleErr", r.error);
+            "#
+            .into(),
+        );
+
+        let mut cycle_b = crate::model::TreeNode::new_request("req-cb".into(), "CycleB", None);
+        cycle_b.method = Some("GET".into());
+        cycle_b.url = Some(format!("http://{addr}/cb"));
+        cycle_b.pre_script = Some(
+            r#"
+            let r2 = callApi("CycleA");
+            if !r2.ok {
+                setEnv("innerCycleDetected", "yes");
+            }
+            "#
+            .into(),
+        );
+
+        let mut order_req =
+            crate::model::TreeNode::new_request("req-order".into(), "创建订单", None);
+        order_req.method = Some("POST".into());
+        order_req.url = Some(format!("http://{addr}/api/orders"));
+
+        let all_nodes = vec![
+            root_folder,
+            auth_folder,
+            login_req.clone(),
+            cycle_a.clone(),
+            cycle_b,
+            order_req.clone(),
+        ];
+
+        // Verify path resolution & formatting
+        assert_eq!(
+            format_api_call_ref(&login_req, &all_nodes),
+            "授权认证/账号登录"
+        );
+        assert_eq!(
+            resolve_workspace_api_node(&all_nodes, "模块A/授权认证/账号登录")
+                .map(|n| n.id.as_str()),
+            Some("req-login")
+        );
+        assert_eq!(
+            resolve_workspace_api_node(&all_nodes, "授权认证/账号登录").map(|n| n.id.as_str()),
+            Some("req-login")
+        );
+
+        // 1. Pre-script calling `callApi` with & without overrides, reading JSON & propagated env
+        let mut ctx = ScriptApiContext::new(all_nodes.clone()).with_caller_id("req-order");
+        ctx.default_proxy_mode = "direct".to_string();
+        let shared_ctx = Arc::new(ctx);
+
+        let caller_pre = r#"
+            let res = callApi("授权认证/账号登录", #{
+                headers: #{ "X-Caller-Override": "1" },
+                params: #{ "channel": "h5" }
+            });
+            assertTrue("callApi ok", res.ok && res.status == 200);
+            assertTrue("sub pre_script ran", res.json.data.subPre == true);
+            assertTrue("override header & param applied", res.json.data.override == true && res.json.data.line.contains("channel=h5"));
+            assertTrue("response header accessible", res.headers["x-server-trace"] == "tr-777");
+            let tok_by_path = jsonPathOf(res, "$.data.token");
+            let tok_by_env = getEnv("extractedToken");
+            assertTrue("jsonPathOf & sub post_script extract match", tok_by_path == "tok_live_99" && tok_by_env == "tok_live_99");
+            setHeader("Authorization", "Bearer " + tok_by_path);
+        "#;
+
+        let res = run_pre_script_with_context(
+            caller_pre,
+            &HashMap::new(),
+            &order_req,
+            Some(Arc::clone(&shared_ctx)),
+        );
+        assert!(
+            res.logs.iter().all(|l| !l.contains("[Error]")),
+            "unexpected script error: {:?}",
+            res.logs
+        );
+        assert!(
+            res.assertions.iter().all(|a| a.passed),
+            "failed assertions: {:?}",
+            res.assertions
+        );
+        assert_eq!(
+            res.added_headers,
+            vec![("Authorization".into(), "Bearer tok_live_99".into())]
+        );
+        assert_eq!(
+            res.env_updates.get("extractedToken"),
+            Some(&Some("tok_live_99".into()))
+        );
+        // Cookie from sub-request should be captured in shared cookie jar
+        assert!(
+            shared_ctx
+                .cookies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.name == "sid" && c.value == "s_abc")
+        );
+
+        // 2. Mutual recursion A -> B -> A must detect cycle cleanly without hanging
+        let mut cyc_ctx = ScriptApiContext::new(all_nodes).with_caller_id("req-ca");
+        cyc_ctx.default_proxy_mode = "direct".to_string();
+        let cyc_res = run_pre_script_with_context(
+            cycle_a.pre_script.as_deref().unwrap(),
+            &HashMap::new(),
+            &cycle_a,
+            Some(Arc::new(cyc_ctx)),
+        );
+        assert_eq!(
+            cyc_res.env_updates.get("innerCycleDetected"),
+            Some(&Some("yes".into()))
+        );
+
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn conditional_token_fetch_and_template_password_hash_compile_and_execute() {
+        let mut node = crate::model::TreeNode::new_request("req-seat".into(), "SeatLogin", None);
+        node.method = Some("POST".into());
+        node.url = Some("https://example.test/api/seat".into());
+        node.body = Some(
+            r#"{"username":"demo","password":"{{seatPwd}}","validateToken":"{{validateToken}}"}"#
+                .into(),
+        );
+        let mut env = HashMap::new();
+        env.insert("seatPwd".into(), "plain_pw_1".into());
+        env.insert("validateToken".into(), "tok_pre_fetched".into());
+
+        let script = r#"
+let cur_vtoken = getEnv("validateToken");
+if cur_vtoken == "" {
+    let cap_res = callApi("Auth/GetToken");
+    if cap_res.ok {
+        let fresh_tok = jsonPathOf(cap_res, "$.validateToken");
+        if fresh_tok != "" {
+            setEnv("validateToken", fresh_tok);
+        }
+    }
+}
+let key = "\"password\"";
+let k_idx = req_body.index_of(key);
+if k_idx >= 0 {
+    let p1 = k_idx + key.len();
+    let after_key = req_body.sub_string(p1, req_body.len() - p1);
+    let colon = after_key.index_of(":");
+    if colon >= 0 {
+        let p2 = colon + 1;
+        let after_colon = after_key.sub_string(p2, after_key.len() - p2);
+        let q1 = after_colon.index_of("\"");
+        if q1 >= 0 {
+            let p3 = q1 + 1;
+            let val_rest = after_colon.sub_string(p3, after_colon.len() - p3);
+            let q2 = val_rest.index_of("\"");
+            if q2 > 0 {
+                let raw_pwd = val_rest.sub_string(0, q2);
+                if raw_pwd.starts_with("{{") && raw_pwd.ends_with("}}") {
+                    let var_key = raw_pwd.sub_string(2, raw_pwd.len() - 4);
+                    var_key.trim();
+                    raw_pwd = getEnv(var_key);
+                }
+                if raw_pwd != "" && raw_pwd.len() != 64 {
+                    let hashed = sha256(raw_pwd);
+                    let prefix_len = p1 + p2 + p3;
+                    let new_body = req_body.sub_string(0, prefix_len)
+                        + hashed
+                        + val_rest.sub_string(q2, val_rest.len() - q2);
+                    setBody(new_body);
+                }
+            }
+        }
+    }
+}
+"#;
+        let res = run_pre_script_with_request(script, &env, &node);
+        assert!(
+            res.logs.iter().all(|l| !l.contains("[Error]")),
+            "script error: {:?}",
+            res.logs
+        );
+        apply_pre_script_mutations(&mut node, &res);
+        let expected = compute_sha256("plain_pw_1");
+        assert!(node.body_str().contains(&expected));
+        assert!(node.body_str().contains("{{validateToken}}"));
+    }
+
+    #[test]
+    fn redis_helpers_and_java_tc_string_decoding_work() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Java JdkSerializationRedisSerializer TC_STRING unwrap
+        let java_bytes = vec![
+            0xAC, 0xED, 0x00, 0x05, 0x74, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o',
+        ];
+        assert_eq!(decode_redis_bytes(java_bytes.clone()), "hello");
+        assert_eq!(decode_redis_bytes(b"plain_utf8".to_vec()), "plain_utf8");
+
+        // 2. Minimal local RESP2 mock server for `redisSet` / `redisGet` / `redisDel`
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new({
+            let mut m = HashMap::new();
+            m.insert("java:key".to_string(), java_bytes);
+            m
+        }));
+        let store_srv = Arc::clone(&store);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let store_conn = Arc::clone(&store_srv);
+                std::thread::spawn(move || {
+                    let Ok(mut writer) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        let Some(rest) = trimmed.strip_prefix('*') else {
+                            continue;
+                        };
+                        let Ok(argc) = rest.parse::<usize>() else {
+                            break;
+                        };
+                        let mut args: Vec<Vec<u8>> = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            let mut bline = String::new();
+                            if reader.read_line(&mut bline).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let blen: usize = bline
+                                .trim_end_matches(&['\r', '\n'][..])
+                                .strip_prefix('$')
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let mut buf = vec![0u8; blen + 2];
+                            if reader.read_exact(&mut buf).is_err() {
+                                return;
+                            }
+                            buf.truncate(blen);
+                            args.push(buf);
+                        }
+                        let cmd = args
+                            .first()
+                            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+                            .unwrap_or_default();
+                        let resp: Vec<u8> = match cmd.as_str() {
+                            "SET" if args.len() >= 3 => {
+                                let k = String::from_utf8_lossy(&args[1]).into_owned();
+                                store_conn.lock().unwrap().insert(k, args[2].clone());
+                                b"+OK\r\n".to_vec()
+                            }
+                            "GET" if args.len() >= 2 => {
+                                let k = String::from_utf8_lossy(&args[1]);
+                                match store_conn.lock().unwrap().get(k.as_ref()) {
+                                    Some(v) => {
+                                        let mut r = format!("${}\r\n", v.len()).into_bytes();
+                                        r.extend_from_slice(v);
+                                        r.extend_from_slice(b"\r\n");
+                                        r
+                                    }
+                                    None => b"$-1\r\n".to_vec(),
+                                }
+                            }
+                            "DEL" if args.len() >= 2 => {
+                                let k = String::from_utf8_lossy(&args[1]);
+                                let existed =
+                                    store_conn.lock().unwrap().remove(k.as_ref()).is_some();
+                                format!(":{}\r\n", if existed { 1 } else { 0 }).into_bytes()
+                            }
+                            "CLIENT" | "SELECT" | "PING" => b"+OK\r\n".to_vec(),
+                            _ => b"-ERR unknown command\r\n".to_vec(),
+                        };
+                        if writer.write_all(&resp).is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut env = HashMap::new();
+        env.insert("redisUrl".into(), format!("{addr}")); // bare host:port auto-normalized to redis://
+        let script = format!(
+            r#"
+            let ok_set = redisSet("demo:greeting", "world");
+            let v1 = redisGet("demo:greeting");
+            let v_java = redisGet("redis://{addr}", "java:key");
+            let ok_del = redisDel("demo:greeting");
+            let v_after = redisGet("demo:greeting");
+            assertTrue("set/get/java/del", ok_set && v1 == "world" && v_java == "hello" && ok_del && v_after == "");
+            setEnv("fromRedis", v_java);
+            "#
+        );
+        let res = run_script(&script, &env, None);
+        assert!(
+            res.assertions.iter().all(|a| a.passed),
+            "assertions: {:?}, logs: {:?}",
+            res.assertions,
+            res.logs
+        );
+        assert_eq!(
+            res.env_updates.get("fromRedis"),
+            Some(&Some("hello".to_string()))
+        );
+    }
+
+    #[test]
+    fn prompt_input_invokes_handler_decodes_image_and_supports_abort() {
+        let png_header: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let b64 = crate::toolbox::base64_encode(png_header);
+        let data_uri = format!("data:image/png;base64,{b64}");
+        assert_eq!(decode_base64_image_bytes(&b64).as_deref(), Some(png_header));
+        assert_eq!(
+            decode_base64_image_bytes(&data_uri).as_deref(),
+            Some(png_header)
+        );
+
+        let seen_title = Arc::new(Mutex::new(String::new()));
+        let seen_img_len = Arc::new(Mutex::new(0usize));
+        let st_c = Arc::clone(&seen_title);
+        let si_c = Arc::clone(&seen_img_len);
+
+        let mut ctx = ScriptApiContext::new(Vec::new());
+        ctx.prompt_handler = Some(Arc::new(move |req| {
+            *st_c.lock().unwrap() = req.title;
+            *si_c.lock().unwrap() = req.image_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+            Some("4829".to_string())
+        }));
+
+        let script = format!(
+            r#"
+            let code = promptInput("请输入图形验证码", "{data_uri}");
+            assertTrue("got user input", code == "4829");
+            setEnv("userCode", code);
+            "#
+        );
+        let res = run_script_with_context(&script, &HashMap::new(), None, Some(Arc::new(ctx)));
+        assert!(res.assertions.iter().all(|a| a.passed));
+        assert_eq!(*seen_title.lock().unwrap(), "请输入图形验证码");
+        assert_eq!(*seen_img_len.lock().unwrap(), png_header.len());
+        assert_eq!(
+            res.env_updates.get("userCode"),
+            Some(&Some("4829".to_string()))
+        );
+        assert!(res.aborted_reason.is_none());
+
+        // Cancel flow -> abortRequest
+        let mut cancel_ctx = ScriptApiContext::new(Vec::new());
+        cancel_ctx.prompt_handler = Some(Arc::new(|_req| None));
+        let cancel_script = r#"
+            let code = promptInput("请输入图形验证码");
+            if code == "" {
+                abortRequest("用户取消了验证码输入");
+            }
+        "#;
+        let cancel_res = run_script_with_context(
+            cancel_script,
+            &HashMap::new(),
+            None,
+            Some(Arc::new(cancel_ctx)),
+        );
+        assert_eq!(
+            cancel_res.aborted_reason.as_deref(),
+            Some("用户取消了验证码输入")
         );
     }
 }

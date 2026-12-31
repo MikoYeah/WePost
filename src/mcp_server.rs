@@ -1519,13 +1519,41 @@ async fn execute_mcp_tool(
                     let mut script_logs: Vec<String> = Vec::new();
                     let mut assertions: Vec<(String, bool, String)> = Vec::new();
                     let mut live_vars = env.as_ref().map(|e| e.vars.clone()).unwrap_or_default();
+                    let shared_cookies =
+                        std::sync::Arc::new(std::sync::Mutex::new(data.cookies.clone()));
+                    let build_mcp_api_ctx = |caller_id: &str| {
+                        let mut ctx = crate::script_engine::ScriptApiContext::new(ws.nodes.clone())
+                            .with_caller_id(caller_id);
+                        ctx.request_proxy_overrides =
+                            std::sync::Arc::new(data.request_proxy_overrides.clone());
+                        ctx.saved_proxy_presets =
+                            std::sync::Arc::new(data.saved_proxy_presets.clone());
+                        ctx.proxy_profiles = std::sync::Arc::new(data.proxy_profiles.clone());
+                        ctx.default_proxy_mode = data.proxy_mode.clone();
+                        ctx.default_proxy_config = data.proxy_config.clone();
+                        ctx.cookies = std::sync::Arc::clone(&shared_cookies);
+                        ctx.timeout_secs = data.timeout_secs;
+                        ctx.verify_ssl = data.verify_ssl;
+                        ctx.auto_trace_header = data.auto_trace_header;
+                        std::sync::Arc::new(ctx)
+                    };
 
-                    if let Some(pre) = node.pre_script.as_deref()
+                    if let Some(pre) = node.pre_script.clone()
                         && !pre.trim().is_empty()
                     {
-                        let pre_res = crate::script_engine::run_pre_script_with_request(
-                            pre, &live_vars, &node,
-                        );
+                        let vars_snap = live_vars.clone();
+                        let node_snap = node.clone();
+                        let api_ctx = build_mcp_api_ctx(&node.id);
+                        let pre_res = tokio::task::spawn_blocking(move || {
+                            crate::script_engine::run_pre_script_with_context(
+                                &pre,
+                                &vars_snap,
+                                &node_snap,
+                                Some(api_ctx),
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
                         script_logs.extend(pre_res.logs.clone());
                         for a in &pre_res.assertions {
                             assertions.push((a.name.clone(), a.passed, a.message.clone()));
@@ -1543,9 +1571,19 @@ async fn execute_mcp_tool(
                         crate::script_engine::apply_pre_script_mutations(&mut node, &pre_res);
                         if let Some(e) = env.as_mut() {
                             e.vars = live_vars.clone();
+                        } else if !live_vars.is_empty() {
+                            env = Some(crate::model::EnvConfig {
+                                id: "mcp_temp_env".to_string(),
+                                name: "MCP".to_string(),
+                                vars: live_vars.clone(),
+                            });
                         }
                     }
 
+                    let live_cookies = shared_cookies
+                        .lock()
+                        .map(|c| c.clone())
+                        .unwrap_or_else(|_| data.cookies.clone());
                     let req_name = node.name.clone();
                     let req_method = node.method_str().to_string();
                     let req_url = node.url_str().to_string();
@@ -1564,7 +1602,7 @@ async fn execute_mcp_tool(
                             env.clone(),
                             data.proxy_mode.clone(),
                             data.proxy_config.clone(),
-                            &data.cookies,
+                            &live_cookies,
                             data.timeout_secs,
                             data.verify_ssl,
                             None,
@@ -1577,11 +1615,22 @@ async fn execute_mcp_tool(
                         .unwrap_or(0);
                     match res {
                         Ok(r) => {
-                            if let Some(post) = node.post_script.as_deref()
+                            if let Some(post) = node.post_script.clone()
                                 && !post.trim().is_empty()
                             {
-                                let post_res =
-                                    crate::script_engine::run_script(post, &live_vars, Some(&r));
+                                let vars_snap = live_vars.clone();
+                                let resp_snap = r.clone();
+                                let api_ctx = build_mcp_api_ctx(&node.id);
+                                let post_res = tokio::task::spawn_blocking(move || {
+                                    crate::script_engine::run_script_with_context(
+                                        &post,
+                                        &vars_snap,
+                                        Some(&resp_snap),
+                                        Some(api_ctx),
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default();
                                 script_logs.extend(post_res.logs);
                                 for a in post_res.assertions {
                                     assertions.push((a.name, a.passed, a.message));

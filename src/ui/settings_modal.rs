@@ -2289,6 +2289,8 @@ impl WePostApp {
                         .child(
                             div()
                                 .id("settings-mermaid-flow-anim-row")
+                                .px(px(14.0))
+                                .py(px(12.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2350,14 +2352,17 @@ impl WePostApp {
                                 ];
                                 card.child(
                                     div()
+                                        .px(px(14.0))
+                                        .pb(px(12.0))
+                                        .pt(px(2.0))
                                         .flex()
                                         .items_center()
                                         .justify_between()
                                         .gap(px(12.0))
                                         .child(
                                             div()
-                                                .text_size(px(12.0))
-                                                .text_color(theme.text_secondary)
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_muted)
                                                 .child(tr(lang, "流水速度", "Flow Speed")),
                                         )
                                         .child(
@@ -2421,7 +2426,7 @@ impl WePostApp {
                             },
                         ),
                 )
-                // Card 2: Theme Presets
+                // Card 2: Theme Presets (Crisp 2-Column Symmetrical Grid)
                 .child(
                     div()
                         .p(px(14.0))
@@ -2434,170 +2439,216 @@ impl WePostApp {
                         .gap(px(10.0))
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(tr(lang, "界面风格与配色预设", "UI Style & Theme Preset")),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(tr(lang, "界面风格与配色预设", "UI Style & Theme Preset")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child(format!("{} 套精选主题", THEME_PRESETS.len())),
+                                ),
                         )
                         .child(
                             div()
+                                .w_full()
                                 .flex()
-                                .flex_wrap()
+                                .flex_col()
                                 .gap(px(8.0))
-                                .children(THEME_PRESETS.iter().map(|(id, _, _)| {
-                                    let (loc_title, loc_desc) = theme_preset_label(lang, id);
-                                    let is_default_ag = *id == "antigravity";
-                                    let sel = self.data.theme_preset == *id
-                                        || ((self.data.theme_preset.is_empty()
-                                            || self.data.theme_preset == "studio")
-                                            && *id == "antigravity");
-                                    let preview = theme_for(theme.is_dark, id);
-                                    let preset_id = (*id).to_string();
-                                    div()
-                                        .id(SharedString::from(format!("preset-{id}")))
-                                        .w(px(278.0))
-                                        .p(px(10.0))
-                                        .rounded(px(theme.radius_md))
-                                        .bg(if sel {
-                                            theme.accent_soft
-                                        } else {
-                                            theme.bg_canvas
-                                        })
-                                        .border_1()
-                                        .border_color(if sel {
-                                            theme.accent
-                                        } else {
-                                            theme.border_hairline
-                                        })
-                                        .when(!sel, |d| d.hover(|s| s.bg(theme.bg_hover)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .cursor_pointer()
-                                        .child(
+                                .children(THEME_PRESETS.chunks(2).enumerate().map(|(row_i, pair)| {
+                                    let mut row_cards: Vec<gpui::AnyElement> =
+                                        Vec::with_capacity(2);
+                                    for &(id, _, _) in pair {
+                                        let (loc_title, loc_desc) = theme_preset_label(lang, id);
+                                        let is_default_ag = id == "antigravity";
+                                        let sel = self.data.theme_preset == id
+                                            || ((self.data.theme_preset.is_empty()
+                                                || self.data.theme_preset == "studio")
+                                                && id == "antigravity");
+                                        let preview = theme_for(theme.is_dark, id);
+                                        let preset_id = id.to_string();
+                                        row_cards.push(
                                             div()
+                                                .id(SharedString::from(format!("preset-{id}")))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .p(px(10.0))
+                                                .rounded(px(theme.radius_md))
+                                                .bg(if sel {
+                                                    theme.accent_soft
+                                                } else {
+                                                    theme.bg_canvas
+                                                })
+                                                .border_1()
+                                                .border_color(if sel {
+                                                    theme.accent
+                                                } else {
+                                                    theme.border_hairline
+                                                })
+                                                .when(!sel, |d| d.hover(|s| s.bg(theme.bg_hover)))
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(10.0))
-                                                .min_w_0()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .cursor_pointer()
                                                 .child(
                                                     div()
-                                                        .w(px(38.0))
-                                                        .h(px(26.0))
-                                                        .rounded(px(preview.radius_sm))
-                                                        .bg(preview.bg_sidebar)
-                                                        .border_1()
-                                                        .border_color(preview.border_subtle)
-                                                        .overflow_hidden()
                                                         .flex()
-                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap(px(9.0))
+                                                        .min_w_0()
+                                                        .flex_1()
                                                         .child(
                                                             div()
-                                                                .w(px(11.0))
-                                                                .h_full()
+                                                                .w(px(36.0))
+                                                                .h(px(26.0))
+                                                                .rounded(px(preview.radius_sm))
                                                                 .bg(preview.bg_sidebar)
-                                                                .border_r_1()
-                                                                .border_color(preview.border_hairline),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .h_full()
-                                                                .bg(preview.bg_surface)
-                                                                .p(px(3.5))
+                                                                .border_1()
+                                                                .border_color(preview.border_subtle)
+                                                                .overflow_hidden()
                                                                 .flex()
-                                                                .flex_col()
-                                                                .justify_between()
+                                                                .flex_shrink_0()
                                                                 .child(
                                                                     div()
-                                                                        .h(px(4.0))
-                                                                        .w(px(16.0))
-                                                                        .rounded_full()
-                                                                        .bg(preview.accent),
+                                                                        .w(px(10.0))
+                                                                        .h_full()
+                                                                        .bg(preview.bg_sidebar)
+                                                                        .border_r_1()
+                                                                        .border_color(
+                                                                            preview.border_hairline,
+                                                                        ),
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .h(px(3.0))
-                                                                        .w(px(12.0))
-                                                                        .rounded_full()
-                                                                        .bg(preview.border_subtle),
+                                                                        .flex_1()
+                                                                        .h_full()
+                                                                        .bg(preview.bg_surface)
+                                                                        .p(px(3.5))
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            div()
+                                                                                .h(px(4.0))
+                                                                                .w(px(14.0))
+                                                                                .rounded_full()
+                                                                                .bg(preview.accent),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .h(px(3.0))
+                                                                                .w(px(10.0))
+                                                                                .rounded_full()
+                                                                                .bg(
+                                                                                    preview
+                                                                                        .border_subtle,
+                                                                                ),
+                                                                        ),
                                                                 ),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(1.5))
-                                                        .min_w_0()
+                                                        )
                                                         .child(
                                                             div()
                                                                 .flex()
-                                                                .items_center()
-                                                                .gap(px(5.0))
+                                                                .flex_col()
+                                                                .gap(px(2.0))
+                                                                .min_w_0()
+                                                                .flex_1()
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(12.0))
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(4.0))
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .min_w_0()
+                                                                                .text_size(px(11.5))
+                                                                                .font_weight(
+                                                                                    FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.text_primary,
+                                                                                )
+                                                                                .whitespace_nowrap()
+                                                                                .truncate()
+                                                                                .child(loc_title),
                                                                         )
+                                                                        .when(is_default_ag, |d| {
+                                                                            d.child(
+                                                                                div()
+                                                                                    .px(px(4.0))
+                                                                                    .py(px(0.5))
+                                                                                    .rounded(px(3.5))
+                                                                                    .bg(theme.accent_soft)
+                                                                                    .text_size(px(8.5))
+                                                                                    .font_weight(
+                                                                                        FontWeight::SEMIBOLD,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        theme.accent,
+                                                                                    )
+                                                                                    .flex_shrink_0()
+                                                                                    .child(tr(
+                                                                                        lang,
+                                                                                        "推荐",
+                                                                                        "Default",
+                                                                                    )),
+                                                                            )
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
                                                                         .text_color(
-                                                                            theme.text_primary,
+                                                                            theme.text_muted,
                                                                         )
                                                                         .whitespace_nowrap()
                                                                         .truncate()
-                                                                        .child(loc_title),
-                                                                )
-                                                                .when(is_default_ag, |d| {
-                                                                    d.child(
-                                                                        div()
-                                                                            .px(px(4.5))
-                                                                            .py(px(1.0))
-                                                                            .rounded(px(4.0))
-                                                                            .bg(theme.accent_soft)
-                                                                            .text_size(px(9.0))
-                                                                            .font_weight(
-                                                                                FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(
-                                                                                theme.accent,
-                                                                            )
-                                                                            .flex_shrink_0()
-                                                                            .child(tr(
-                                                                                lang,
-                                                                                "默认推荐",
-                                                                                "Default",
-                                                                            )),
-                                                                    )
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.5))
-                                                                .text_color(theme.text_muted)
-                                                                .whitespace_nowrap()
-                                                                .truncate()
-                                                                .child(loc_desc),
+                                                                        .child(loc_desc),
+                                                                ),
                                                         ),
-                                                ),
-                                        )
-                                        .when(sel, |d| {
-                                            d.child(icon_svg(
-                                                "icons/check.svg",
-                                                px(13.5),
-                                                theme.accent,
-                                            ))
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.data.theme_preset = preset_id.clone();
-                                                this.persist();
-                                                cx.notify();
-                                            }),
-                                        )
+                                                )
+                                                .when(sel, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .child(icon_svg(
+                                                                "icons/check.svg",
+                                                                px(13.0),
+                                                                theme.accent,
+                                                            )),
+                                                    )
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.theme_preset = preset_id.clone();
+                                                        this.persist();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    if pair.len() == 1 {
+                                        row_cards.push(div().flex_1().min_w_0().into_any_element());
+                                    }
+                                    div()
+                                        .id(SharedString::from(format!("preset-row-{row_i}")))
+                                        .w_full()
+                                        .flex()
+                                        .items_stretch()
+                                        .gap(px(8.0))
+                                        .children(row_cards)
                                 })),
                         ),
                 )
@@ -2855,6 +2906,7 @@ impl WePostApp {
             SettingsTab::Network => {
                 let pcfg = &self.data.proxy_config;
                 let is_manual = self.data.proxy_mode == "manual";
+                let cur_timeout = self.data.timeout_secs;
                 let pass_display = if self.proxy_pass_visible {
                     pcfg.password.clone()
                 } else {
@@ -2864,8 +2916,239 @@ impl WePostApp {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    // Card 1: Request Timeout, TLS & Trace
                     .child(
                         div()
+                            .rounded(px(theme.radius_md + 1.0))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(12.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.text_primary)
+                                                            .child("请求超时时间"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child("适用于 HTTP 请求与 SSH 跳板机转发（AI 流式 / 生图自动至少保留 180s）"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.accent_soft)
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent)
+                                                    .child(format!("{cur_timeout}s")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .p(px(2.5))
+                                            .rounded(px(8.0))
+                                            .bg(theme.bg_subtle)
+                                            .border_1()
+                                            .border_color(theme.border_hairline)
+                                            .children(
+                                                [15u64, 30, 60, 120, 300, 600]
+                                                    .into_iter()
+                                                    .map(|sec| {
+                                                        let sel = cur_timeout == sec;
+                                                        let label = if sec >= 60 {
+                                                            format!("{}s ({}m)", sec, sec / 60)
+                                                        } else {
+                                                            format!("{sec}s")
+                                                        };
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "net-timeout-{sec}"
+                                                            )))
+                                                            .flex_1()
+                                                            .h(px(24.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(if sel {
+                                                                theme.bg_surface
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .when(sel, |d| {
+                                                                d.shadow(shadow_sm(theme))
+                                                            })
+                                                            .hover(|s| {
+                                                                if !sel {
+                                                                    s.bg(theme.bg_hover)
+                                                                } else {
+                                                                    s
+                                                                }
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(10.5))
+                                                            .font_weight(if sel {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if sel {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.text_secondary
+                                                            })
+                                                            .whitespace_nowrap()
+                                                            .child(label)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.data.timeout_secs = sec;
+                                                                    this.persist();
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-toggle-verify-ssl")
+                                    .px(px(14.0))
+                                    .py(px(12.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("TLS / SSL 证书安全校验"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("开启后严格校验 HTTPS 证书；内网自签名证书联调时可关闭"),
+                                            ),
+                                    )
+                                    .child(render_spring_switch(
+                                        "sw-verify-ssl",
+                                        self.data.verify_ssl,
+                                        theme.accent,
+                                        theme.border_subtle,
+                                        theme.accent_fg,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.data.verify_ssl = !this.data.verify_ssl;
+                                            this.persist();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-toggle-auto-trace")
+                                    .px(px(14.0))
+                                    .py(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("自动注入 W3C TraceId"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("发送请求时自动附带 traceparent 请求头，便于排查微服务链路日志"),
+                                            ),
+                                    )
+                                    .child(render_spring_switch(
+                                        "sw-auto-trace",
+                                        self.data.auto_trace_header,
+                                        theme.accent,
+                                        theme.border_subtle,
+                                        theme.accent_fg,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.data.auto_trace_header =
+                                                !this.data.auto_trace_header;
+                                            this.persist();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    // Card 2: Proxy Mode
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(theme.radius_md + 1.0))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border_hairline)
                             .flex()
                             .items_center()
                             .justify_between()

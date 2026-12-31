@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.1"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.2"; fi
           mkdir -p dist/stage/WePost.app/Contents/MacOS dist/stage/WePost.app/Contents/Resources
           cp "target/${{ matrix.target }}/release/WePost" dist/stage/WePost.app/Contents/MacOS/WePost
           chmod 755 dist/stage/WePost.app/Contents/MacOS/WePost
@@ -148,7 +148,7 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $version = "${{ github.ref_name }}".TrimStart("v")
-          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "3.2.0" }
+          if (-not $version -or $version -eq "gpui" -or $version -eq "main") { $version = "3.2.2" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
           $pfxPath = $null
@@ -268,7 +268,7 @@ jobs:
       - name: Package Linux .deb installer (with shlibdeps)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.1"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then VERSION="3.2.2"; fi
           PKG="dist/wepost_${VERSION}_amd64"
           mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" \
             "$PKG/usr/share/doc/wepost" \

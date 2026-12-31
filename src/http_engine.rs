@@ -1950,7 +1950,18 @@ pub async fn execute_request_with_options(
         Method::from_bytes(raw_method.as_bytes()).map_err(|e| format!("无效 HTTP 方法: {e}"))?
     };
 
-    let clamped_timeout = timeout_secs.clamp(5, 300);
+    let raw_body_str = node.body_str();
+    let is_long_ai_req = raw_body_str.contains("\"stream\":true")
+        || raw_body_str.contains("\"stream\": true")
+        || url_with_params.contains("/v1/messages")
+        || url_with_params.contains("/chat/completions")
+        || url_with_params.contains("/images/")
+        || url_with_params.contains("GenerateContent");
+    let clamped_timeout = if is_long_ai_req {
+        timeout_secs.max(180).clamp(5, 600)
+    } else {
+        timeout_secs.clamp(5, 600)
+    };
     let (proxy_used_label, proxy_url_opt) = proxy_label_and_url(&proxy_mode, &proxy_config)?;
 
     // Check CLIENT_POOL without coupling timeout so keep-alive connections are reused across timeouts.
@@ -2013,6 +2024,7 @@ pub async fn execute_request_with_options(
     let mut has_ct = false;
     let mut has_auth_hdr = false;
     let mut has_cookie_hdr = false;
+    let mut has_accept_encoding = false;
     for h in &node.headers {
         if !h.enabled || h.key.trim().is_empty() {
             continue;
@@ -2032,8 +2044,19 @@ pub async fn execute_request_with_options(
         if k.eq_ignore_ascii_case("cookie") {
             has_cookie_hdr = true;
         }
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            has_accept_encoding = true;
+        }
         sent_headers.push((k.clone(), v.clone()));
         req_builder = req_builder.header(k, v);
+    }
+    // Prevent reverse proxies from gzip-buffering SSE token streams when streaming is requested
+    if !has_accept_encoding
+        && (raw_body_str.contains("\"stream\":true")
+            || raw_body_str.contains("\"stream\": true")
+            || url_with_params.contains("streamGenerateContent"))
+    {
+        req_builder = req_builder.header("Accept-Encoding", "identity");
     }
 
     // Apply Auth header (Bearer / Basic / API Key / OAuth2), avoiding duplicate Authorization headers
@@ -2334,10 +2357,21 @@ pub async fn execute_request_with_options(
     let requested_model =
         crate::ai_stream::extract_requested_model(request_body_preview.as_deref());
     let ct_lower = content_type.to_lowercase();
+    let request_wants_stream = request_body_preview.as_deref().is_some_and(|b| {
+        serde_json::from_str::<serde_json::Value>(b)
+            .ok()
+            .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+            == Some(true)
+            || b.contains("\"stream\":true")
+            || b.contains("\"stream\": true")
+    }) || final_url.contains("streamGenerateContent");
     let is_streaming_ct = ct_lower.contains("event-stream")
         || ct_lower.contains("x-ndjson")
         || ct_lower.contains("ndjson")
-        || ct_lower.contains("jsonl");
+        || ct_lower.contains("jsonl")
+        || (request_wants_stream
+            && (200..300).contains(&status)
+            && !HttpResponseData::is_binary_content_type(&content_type));
     let mut ai_metrics: Option<crate::model::AiStreamMetrics> = None;
     let (body, raw_size_bytes, raw_bytes) = if let Some(tx) = stream_tx.filter(|_| is_streaming_ct)
     {
@@ -2482,7 +2516,13 @@ pub async fn execute_request_with_options(
     let duration_ms = total_start.elapsed().as_millis() as u64;
     let size_bytes = raw_size_bytes;
     if ai_metrics.is_none() {
-        if is_streaming_ct || body.trim_start().starts_with("data:") {
+        let trimmed_body = body.trim_start();
+        let looks_like_sse = trimmed_body.starts_with("data:")
+            || trimmed_body.starts_with("event:")
+            || (is_streaming_ct
+                && !trimmed_body.starts_with('{')
+                && !trimmed_body.starts_with('['));
+        if looks_like_sse {
             let mut acc = crate::ai_stream::AiStreamAccumulator::with_requested_model(
                 ttfb_ms,
                 requested_model.clone(),
@@ -2499,6 +2539,47 @@ pub async fn execute_request_with_options(
                 duration_ms,
                 requested_model.clone(),
             );
+        }
+    }
+    if let Some(ref mut ai) = ai_metrics {
+        if ai.generated_images.is_empty() && ai.content_text.contains("data:image/") {
+            for (lbl, mime, bytes) in
+                crate::ai_stream::extract_markdown_data_uri_images(&ai.content_text)
+            {
+                ai.generated_images.push(crate::model::AiGeneratedImage {
+                    label: lbl,
+                    mime_type: mime,
+                    bytes: Some(std::sync::Arc::new(bytes)),
+                    url: None,
+                    revised_prompt: None,
+                });
+            }
+        }
+        // Fetch up to 4 remote URL-only generated images (e.g. OpenAI Images URL mode) via the same client/proxy
+        let mut fetched = 0usize;
+        for img in &mut ai.generated_images {
+            if img.bytes.is_some() || fetched >= 4 {
+                continue;
+            }
+            if let Some(ref u) = img.url
+                && (u.starts_with("http://") || u.starts_with("https://"))
+            {
+                fetched += 1;
+                if let Ok(Ok(resp)) =
+                    tokio::time::timeout(Duration::from_secs(10), client.get(u.as_str()).send())
+                        .await
+                    && resp.status().is_success()
+                    && let Ok(bytes_raw) = resp.bytes().await
+                    && !bytes_raw.is_empty()
+                    && bytes_raw.len() <= 12 * 1024 * 1024
+                {
+                    let vec_b = bytes_raw.to_vec();
+                    if let Some(mime) = crate::ai_stream::detect_image_mime_from_bytes(&vec_b) {
+                        img.mime_type = mime.to_string();
+                    }
+                    img.bytes = Some(std::sync::Arc::new(vec_b));
+                }
+            }
         }
     }
     let formatted_body = if raw_bytes.is_some() || body.len() > MAX_PRETTY_BYTES {
@@ -4406,5 +4487,70 @@ mod tests {
         assert!(!out2.contains("\"c\""));
         assert!(out2.contains("\"d\""));
         assert_eq!(hidden2, 2);
+    }
+
+    #[test]
+    fn anthropic_sse_streams_and_populates_ai_metrics_even_without_event_stream_ct() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let sse = concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Step 1\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello AI\"}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut node = TreeNode::new_request("ai-1".into(), "AI", None);
+        node.method = Some("POST".into());
+        node.url = Some(format!("http://{addr}/v1/messages"));
+        node.body_type = Some("json".into());
+        node.body = Some(r#"{"model":"claude-test","stream":true,"messages":[]}"#.into());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = rt
+            .block_on(execute_request_with_options(
+                node,
+                None,
+                "direct".into(),
+                ProxyConfig::default(),
+                &[],
+                10,
+                false,
+                Some(tx),
+            ))
+            .expect("request should succeed");
+
+        let ai = res
+            .ai_metrics
+            .expect("Anthropic SSE starting with event: must produce ai_metrics");
+        assert_eq!(ai.provider, "Anthropic");
+        assert_eq!(ai.model.as_deref(), Some("claude-test"));
+        assert_eq!(ai.reasoning_text, "Step 1");
+        assert_eq!(ai.content_text, "Hello AI");
+        let _ = server.join();
     }
 }

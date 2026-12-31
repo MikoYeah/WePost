@@ -1128,6 +1128,15 @@ pub struct AiSseEventItem {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct AiGeneratedImage {
+    pub label: String,
+    pub mime_type: String,
+    pub bytes: Option<std::sync::Arc<Vec<u8>>>,
+    pub url: Option<String>,
+    pub revised_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AiStreamMetrics {
     pub provider: String,
     /// Model requested by the user in the JSON request body (if any).
@@ -1158,6 +1167,7 @@ pub struct AiStreamMetrics {
     pub reasoning_text: String,
     pub content_text: String,
     pub tool_calls: Vec<(String, String)>,
+    pub generated_images: Vec<AiGeneratedImage>,
     pub events: Vec<AiSseEventItem>,
 }
 
