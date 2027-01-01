@@ -973,6 +973,41 @@ pub fn extract_markdown_headings(md: &str) -> Vec<(u8, String, usize)> {
     out
 }
 
+/// Strip raw inline Markdown syntax (backticks, bold/italic/strikethrough markers,
+/// WikiLink brackets, and `[label](url)` links) so TOC outline titles render cleanly.
+pub fn strip_markdown_inline_for_toc(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    while let Some(start) = s.find("[[") {
+        let rest = &s[start + 2..];
+        let Some(end_rel) = rest.find("]]") else {
+            break;
+        };
+        let inner = &rest[..end_rel];
+        let disp = inner
+            .split_once('|')
+            .map(|(_, alias)| alias.trim())
+            .unwrap_or_else(|| inner.trim())
+            .to_string();
+        s.replace_range(start..start + 2 + end_rel + 2, &disp);
+    }
+    while let Some(lbr) = s.find('[') {
+        let rest = &s[lbr + 1..];
+        let Some(rbr) = rest.find("](") else {
+            break;
+        };
+        let after_paren = &rest[rbr + 2..];
+        let Some(rparen) = after_paren.find(')') else {
+            break;
+        };
+        let label = rest[..rbr].to_string();
+        s.replace_range(lbr..lbr + 1 + rbr + 2 + rparen + 1, &label);
+    }
+    s.replace(['`', '*', '~'], "")
+        .replace("__", "")
+        .trim()
+        .to_string()
+}
+
 /// Detects a Markdown table starting at `start_idx` (header row + separator row + 0..N body rows).
 /// Returns `(end_line_idx_inclusive, headers, normalized_body_rows)`.
 pub fn detect_live_table_block(
@@ -2891,5 +2926,19 @@ mod tests {
         let json = r#"{"status": "ok", "count": 12, "active": true}"#;
         let jspans = highlight_code_block(json, "json", &theme);
         assert!(jspans.len() >= 6);
+    }
+
+    #[test]
+    fn strip_markdown_inline_for_toc_cleans_backticks_and_links() {
+        assert_eq!(
+            strip_markdown_inline_for_toc("与 OBT 登录 (`/admin/login/obt`)"),
+            "与 OBT 登录 (/admin/login/obt)"
+        );
+        assert_eq!(
+            strip_markdown_inline_for_toc(
+                "**核心** [[授权认证/登录|登录接口]] 和 [文档](https://a.b)"
+            ),
+            "核心 登录接口 和 文档"
+        );
     }
 }

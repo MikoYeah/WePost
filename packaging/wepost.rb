@@ -1,10 +1,9 @@
 cask "wepost" do
   arch arm: "arm64", intel: "x64"
 
-  version "3.2.2"
-  # Updated automatically by .github/workflows/release.yml from SHA256SUMS.txt
-  sha256 arm:   "REPLACE_WITH_ARM64_DMG_SHA256_AT_RELEASE",
-         intel: "REPLACE_WITH_X64_DMG_SHA256_AT_RELEASE"
+  version "3.2.3"
+  sha256 arm:   "7434d932bbb4ea861381fa2032e2cb81f6d47bb26c9be0900c6c3e65a8b54196",
+         intel: "b02f1691ce65b146422f70688e56364d8e0ee028c68538b0f2f4291f44dc154a"
 
   url "https://github.com/MikoYeah/WePost/releases/download/v#{version}/WePost-#{version}-macos-#{arch}.dmg"
   name "WePost"

@@ -84,6 +84,7 @@ pub enum PopupMenu {
     BodyMode,
     SidebarAdd,
     PluginPicker,
+    FolderPlugins,
     RespFilter,
     RespMore,
 }

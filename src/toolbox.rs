@@ -371,6 +371,72 @@ pub fn hmac_sha512_hex(key: &str, msg: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Encrypt bytes using GM/T 0002-2012 SM4-ECB with PKCS#7 padding.
+pub fn sm4_encrypt_ecb_pkcs7(plaintext: &[u8], key: &[u8; 16]) -> Vec<u8> {
+    use sm4::Sm4;
+    use sm4::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+
+    let cipher = Sm4::new(GenericArray::from_slice(key));
+    let pad_len = 16 - (plaintext.len() % 16);
+    let mut buf = Vec::with_capacity(plaintext.len() + pad_len);
+    buf.extend_from_slice(plaintext);
+    buf.resize(plaintext.len() + pad_len, pad_len as u8);
+
+    for chunk in buf.chunks_exact_mut(16) {
+        cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+    }
+    buf
+}
+
+/// Encrypt a UTF-8 string using SM4-ECB-PKCS7 with a 32-char hex key, returning lowercase hex.
+pub fn sm4_encrypt_ecb_hex(plaintext: &str, key_hex: &str) -> String {
+    let trimmed = key_hex.trim();
+    let Ok(key_bytes) = hex::decode(trimmed) else {
+        return String::new();
+    };
+    let Ok(key_arr): Result<[u8; 16], _> = key_bytes.try_into() else {
+        return String::new();
+    };
+    hex::encode(sm4_encrypt_ecb_pkcs7(plaintext.as_bytes(), &key_arr))
+}
+
+/// Encrypt plaintext in OTT + EvpKDF + SM4-ECB OpenSSL format with a caller-supplied 8-byte salt.
+pub fn oa_sm4_encrypt_with_salt(
+    plaintext: &str,
+    ott_id: &str,
+    ott_token: &str,
+    salt: [u8; 8],
+) -> String {
+    use md5::{Digest, Md5};
+
+    if ott_id.trim().is_empty() || ott_token.is_empty() {
+        return String::new();
+    }
+    let key_hex = hash_md5_hex(ott_token);
+    let mut hasher = Md5::new();
+    hasher.update(key_hex.as_bytes());
+    hasher.update(salt);
+    let derived: [u8; 16] = hasher.finalize().into();
+
+    let pwd_md5 = hash_md5_hex(plaintext);
+    let ciphertext = sm4_encrypt_ecb_pkcs7(pwd_md5.as_bytes(), &derived);
+
+    let mut openssl_blob = Vec::with_capacity(16 + ciphertext.len());
+    openssl_blob.extend_from_slice(b"Salted__");
+    openssl_blob.extend_from_slice(&salt);
+    openssl_blob.extend_from_slice(&ciphertext);
+
+    format!("{}*{}", base64_encode(&openssl_blob), ott_id.trim())
+}
+
+/// Encrypt plaintext in OTT + EvpKDF + SM4-ECB OpenSSL format with a random 8-byte salt.
+pub fn oa_sm4_encrypt(plaintext: &str, ott_id: &str, ott_token: &str) -> String {
+    let raw = uuid::Uuid::new_v4();
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&raw.as_bytes()[..8]);
+    oa_sm4_encrypt_with_salt(plaintext, ott_id, ott_token, salt)
+}
+
 /// Decode a JWT and also return a human-readable `exp` expiry status line if present.
 pub fn decode_jwt_with_status(raw: &str) -> Result<(String, String, Option<String>), String> {
     let (h, p) = decode_jwt(raw)?;

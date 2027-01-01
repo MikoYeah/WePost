@@ -17,6 +17,7 @@ use crate::markdown::{
     MarkdownBlock, build_inline_styled_parts, build_styled_text, clamp_char_boundary,
     parse_markdown_blocks, render_markdown, render_markdown_source_line, word_byte_bounds_at,
 };
+use crate::model::TreeDropMode;
 #[allow(unused_imports)]
 use crate::motion::{
     SPRING_GENTLE, animate_modal_card, animate_popover, animate_reveal, animate_toast,
@@ -144,6 +145,9 @@ impl WePostApp {
         let sb_width = self.data.sidebar_width.clamp(180.0, 480.0);
         let hist_count = self.data.history.len();
         let r_sm = px(theme.radius_sm);
+        let is_dragging_tree = cx.has_active_drag();
+        let sb_drop_accent = theme.accent;
+        let sb_drop_soft = theme.accent_soft;
 
         div()
             .w(px(sb_width))
@@ -161,6 +165,7 @@ impl WePostApp {
             })
             .child(
                 div()
+                    .id("sb-header-root-drop")
                     .h(px(40.0))
                     .px(px(10.0))
                     .flex_shrink_0()
@@ -170,6 +175,12 @@ impl WePostApp {
                     .when(!theme.is_soft_style, |d| {
                         d.border_b_1().border_color(theme.border_hairline)
                     })
+                    .drag_over::<DragTreeNode>(move |s, _, _, _| {
+                        s.bg(sb_drop_soft).border_b_2().border_color(sb_drop_accent)
+                    })
+                    .on_drop(cx.listener(|this, dragged: &DragTreeNode, _, cx| {
+                        this.move_tree_node_to_root(&dragged.id, true, cx);
+                    }))
                     .child(
                         div()
                             .flex()
@@ -719,6 +730,9 @@ impl WePostApp {
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
+                            .on_drop(cx.listener(|this, dragged: &DragTreeNode, _, cx| {
+                                this.move_tree_node_to_root(&dragged.id, false, cx);
+                            }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -838,7 +852,9 @@ impl WePostApp {
                                     let drag_node_id = node.id.clone();
                                     let drag_node_label = node.name.clone();
                                     let drop_target_id = node.id.clone();
+                                    let drop_before_id = node.id.clone();
                                     let accent_drop = theme.accent;
+                                    let into_drop_bg = theme.accent_soft;
                                     let row = div()
                                         .id(SharedString::from(format!("tree-{}", node.id)))
                                         .group("tree-row")
@@ -870,18 +886,44 @@ impl WePostApp {
                                                 },
                                             )
                                         })
-                                        .drag_over::<DragTreeNode>(move |s, _, _, _| {
-                                            s.border_t_2().border_color(accent_drop)
+                                        .when(is_req, |d| {
+                                            let target_req_id = drop_target_id.clone();
+                                            d.drag_over::<DragTreeNode>(move |s, _, _, _| {
+                                                s.border_t_2().border_color(accent_drop)
+                                            })
+                                            .on_drop(
+                                                cx.listener(
+                                                    move |this, dragged: &DragTreeNode, _, cx| {
+                                                        this.move_tree_node_with_mode(
+                                                            &dragged.id,
+                                                            Some(&target_req_id),
+                                                            TreeDropMode::Before,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
                                         })
-                                        .on_drop(cx.listener(
-                                            move |this, dragged: &DragTreeNode, _, cx| {
-                                                this.move_tree_node(
-                                                    &dragged.id,
-                                                    &drop_target_id,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
+                                        .when(!is_req, |d| {
+                                            let target_dir_id = drop_target_id.clone();
+                                            d.drag_over::<DragTreeNode>(move |s, _, _, _| {
+                                                s.bg(into_drop_bg)
+                                                    .border_1()
+                                                    .border_color(accent_drop)
+                                            })
+                                            .on_drop(
+                                                cx.listener(
+                                                    move |this, dragged: &DragTreeNode, _, cx| {
+                                                        this.move_tree_node_with_mode(
+                                                            &dragged.id,
+                                                            Some(&target_dir_id),
+                                                            TreeDropMode::Into,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                        })
                                         .bg(if is_active {
                                             if theme.is_soft_style {
                                                 theme.bg_active
@@ -931,8 +973,18 @@ impl WePostApp {
                                                 if is_req {
                                                     this.select_request(node_id.clone(), cx);
                                                 } else {
+                                                    let changed = this.active_folder_id.as_deref()
+                                                        != Some(node_id.as_str());
                                                     this.active_folder_id = Some(node_id.clone());
                                                     this.active_field = ActiveField::None;
+                                                    if this.popup_menu == PopupMenu::FolderPlugins {
+                                                        this.popup_menu = PopupMenu::None;
+                                                    }
+                                                    if changed {
+                                                        this.docs_mode = DocsMode::Preview;
+                                                        this.folder_docs_scroll
+                                                            .set_offset(point(px(0.0), px(0.0)));
+                                                    }
                                                     cx.notify();
                                                 }
                                             }),
@@ -1265,35 +1317,115 @@ impl WePostApp {
                                                     ),
                                             )
                                         })
+                                        .when(!is_renaming_here, |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(if is_collection || is_active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_collection || is_active {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(node.name),
+                                            )
+                                        })
                                         .when(
-                                            !is_renaming_here,
+                                            is_dragging_tree,
                                             |r| {
                                                 r.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(
-                                                            if is_collection || is_active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            },
-                                                        )
-                                                        .text_color(if is_collection || is_active {
-                                                            theme.text_primary
-                                                        } else {
-                                                            theme.text_secondary
-                                                        })
-                                                        .whitespace_nowrap()
-                                                        .truncate()
-                                                        .child(node.name),
-                                                )
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "tree-before-{drop_before_id}"
+                                                    )))
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .h(px(8.0))
+                                                    .block_mouse_except_scroll()
+                                                    .drag_over::<DragTreeNode>(move |s, _, _, _| {
+                                                        s.border_t_2().border_color(accent_drop)
+                                                    })
+                                                    .on_drop(cx.listener(
+                                                        move |this,
+                                                              dragged: &DragTreeNode,
+                                                              _,
+                                                              cx| {
+                                                            this.move_tree_node_with_mode(
+                                                                &dragged.id,
+                                                                Some(&drop_before_id),
+                                                                TreeDropMode::Before,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
                                             },
                                         )
                                     }
                                 }),
-                            ),
+                            )
+                            .child({
+                                let root_accent = theme.accent;
+                                let root_soft = theme.accent_soft;
+                                let lang = &self.data.language;
+                                div()
+                                    .id("sidebar-root-drop-zone")
+                                    .flex_1()
+                                    .min_h(px(56.0))
+                                    .w_full()
+                                    .pt(px(8.0))
+                                    .pb(px(12.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_start()
+                                    .drag_over::<DragTreeNode>(move |s, _, _, _| {
+                                        s.rounded(r_sm)
+                                            .bg(root_soft)
+                                            .border_1()
+                                            .border_color(root_accent)
+                                    })
+                                    .on_drop(cx.listener(|this, dragged: &DragTreeNode, _, cx| {
+                                        this.move_tree_node_to_root(&dragged.id, false, cx);
+                                    }))
+                                    .when(is_dragging_tree, |d| {
+                                        d.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(30.0))
+                                                .px(px(10.0))
+                                                .rounded(r_sm)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.0))
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(icon_svg(
+                                                    "icons/arrow-up.svg",
+                                                    px(11.0),
+                                                    theme.text_muted,
+                                                ))
+                                                .child(tr(
+                                                    lang,
+                                                    "拖到此处移至顶层",
+                                                    "Drop here to move to top level",
+                                                )),
+                                        )
+                                    })
+                            }),
                     )
                     .child(self.render_v_scrollbar("sidebar", &self.sidebar_scroll, theme, cx))
                     .into_any_element()

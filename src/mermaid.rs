@@ -1,13 +1,10 @@
 use crate::theme::{AppTheme, FONT_MONO, shadow_sm};
-use gpui::{
-    Animation, AnimationExt, AnyElement, ElementId, FontWeight, Hsla, PathBuilder, div, point,
-    prelude::*, px,
-};
+use gpui::{AnyElement, ElementId, FontWeight, Hsla, PathBuilder, div, point, prelude::*, px};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeShape {
@@ -924,15 +921,6 @@ fn render_flowchart(
         })
         .collect();
 
-    let mut hasher = DefaultHasher::new();
-    graph.nodes.len().hash(&mut hasher);
-    graph.edges.len().hash(&mut hasher);
-    for nd in graph.nodes.iter().take(6) {
-        nd.id.hash(&mut hasher);
-        nd.label.hash(&mut hasher);
-    }
-    let diagram_hash = hasher.finish();
-
     #[derive(Clone)]
     struct PulseEdge {
         pts: Vec<(f32, f32)>,
@@ -1099,32 +1087,46 @@ fn render_flowchart(
         .h(px(scaled_h))
         .mx_auto()
         .flex_shrink_0()
-        .child(div().absolute().inset_0().child(vector_canvas));
+        .child(div().absolute().inset_0().child(vector_canvas.size_full()));
 
-    // Reading-mode flowing direction pulses along edges (cascades top-to-bottom along arrows)
+    // Reading-mode flowing direction pulses along edges.
+    // Uses a single monotonic wall-clock epoch + direct `window.request_animation_frame()`
+    // instead of a max_fps-throttled `AnimationElement` timer so trackpad scrolling never
+    // reschedules/stalls the flow pulse.
     if let Some(pulse_edges) = pulse_edges_opt {
+        static MERMAID_FLOW_EPOCH: OnceLock<Instant> = OnceLock::new();
+        let epoch = *MERMAID_FLOW_EPOCH.get_or_init(Instant::now);
         let pulse_scale = s;
         let speed = flow_speed.clamp(0.3, 3.0);
-        let dur_ms = (2600.0 / speed).round().clamp(600.0, 9000.0) as u64;
+        let dur_ms = (2600.0 / speed).round().clamp(600.0, 9000.0) as f64;
         stage = stage.child(
-            div().absolute().inset_0().with_animation(
-                ElementId::Name(format!("mermaid-flow-pulse-{diagram_hash:x}-{dur_ms}").into()),
-                Animation::new(Duration::from_millis(dur_ms))
-                    .repeat_synced()
-                    .with_max_fps(30.0),
-                move |el, t| {
-                    let edges_ref = Arc::clone(&pulse_edges);
-                    el.child(gpui::canvas(
-                        |bounds, _, _| bounds,
-                        move |_bounds, origin_bounds, window, _| {
-                            let ox: f32 = origin_bounds.origin.x.into();
-                            let oy: f32 = origin_bounds.origin.y.into();
-                            let trail_len = 24.0 * pulse_scale;
+            div().absolute().inset_0().child(
+                gpui::canvas(
+                    |bounds, _, _| bounds,
+                    move |_bounds, origin_bounds, window, cx| {
+                        let mask = window.content_mask().bounds;
+                        let ox: f32 = origin_bounds.origin.x.into();
+                        let oy: f32 = origin_bounds.origin.y.into();
+                        let mask_l: f32 = mask.origin.x.into();
+                        let mask_t: f32 = mask.origin.y.into();
+                        let mask_r: f32 = mask_l + f32::from(mask.size.width);
+                        let mask_b: f32 = mask_t + f32::from(mask.size.height);
+                        if ox + scaled_w < mask_l
+                            || ox > mask_r
+                            || oy + scaled_h < mask_t
+                            || oy > mask_b
+                        {
+                            return;
+                        }
+                        if !cx.reduce_motion() && !crate::motion::is_reduce_motion() {
+                            window.request_animation_frame();
+                        }
+                        let elapsed_ms = epoch.elapsed().as_secs_f64() * 1000.0;
+                        let t = ((elapsed_ms / dur_ms).fract()) as f32;
+                        let trail_len = 24.0 * pulse_scale;
 
-                            let sample_at = |pts: &[(f32, f32)],
-                                             seg_lens: &[f32],
-                                             mut dist: f32|
-                             -> (f32, f32) {
+                        let sample_at =
+                            |pts: &[(f32, f32)], seg_lens: &[f32], mut dist: f32| -> (f32, f32) {
                                 for (i, &sl) in seg_lens.iter().enumerate() {
                                     if dist <= sl || i + 1 == seg_lens.len() {
                                         let f = (dist / sl).clamp(0.0, 1.0);
@@ -1137,65 +1139,65 @@ fn render_flowchart(
                                 *pts.last().unwrap_or(&(0.0, 0.0))
                             };
 
-                            for edge in edges_ref.iter() {
-                                let count = if edge.total_len > 150.0 * pulse_scale {
-                                    2
+                        for edge in pulse_edges.iter() {
+                            let count = if edge.total_len > 150.0 * pulse_scale {
+                                2
+                            } else {
+                                1
+                            };
+                            for k in 0..count {
+                                let p = (t + edge.phase + (k as f32) * 0.5).rem_euclid(1.0);
+                                let fade = if p < 0.12 {
+                                    p / 0.12
+                                } else if p > 0.86 {
+                                    (1.0 - p) / 0.14
                                 } else {
-                                    1
+                                    1.0
                                 };
-                                for k in 0..count {
-                                    let p = (t + edge.phase + (k as f32) * 0.5).rem_euclid(1.0);
-                                    let fade = if p < 0.12 {
-                                        p / 0.12
-                                    } else if p > 0.86 {
-                                        (1.0 - p) / 0.14
-                                    } else {
-                                        1.0
-                                    };
-                                    if fade <= 0.02 {
-                                        continue;
-                                    }
-                                    let head_d = p * edge.total_len;
-                                    let tail_d = (head_d - trail_len).max(0.0);
-                                    if head_d - tail_d > 2.0 {
-                                        let mut pb = PathBuilder::stroke(px(2.4 * pulse_scale));
-                                        let steps = 6usize;
-                                        for si in 0..=steps {
-                                            let d = tail_d
-                                                + (head_d - tail_d) * (si as f32 / steps as f32);
-                                            let pt = sample_at(&edge.pts, &edge.seg_lens, d);
-                                            let gp = point(px(ox + pt.0), px(oy + pt.1));
-                                            if si == 0 {
-                                                pb.move_to(gp);
-                                            } else {
-                                                pb.line_to(gp);
-                                            }
-                                        }
-                                        if let Ok(path) = pb.build() {
-                                            let mut c = edge.color;
-                                            c.a = 0.58 * fade;
-                                            window.paint_path(path, c);
+                                if fade <= 0.02 {
+                                    continue;
+                                }
+                                let head_d = p * edge.total_len;
+                                let tail_d = (head_d - trail_len).max(0.0);
+                                if head_d - tail_d > 2.0 {
+                                    let mut pb = PathBuilder::stroke(px(2.4 * pulse_scale));
+                                    let steps = 6usize;
+                                    for si in 0..=steps {
+                                        let d =
+                                            tail_d + (head_d - tail_d) * (si as f32 / steps as f32);
+                                        let pt = sample_at(&edge.pts, &edge.seg_lens, d);
+                                        let gp = point(px(ox + pt.0), px(oy + pt.1));
+                                        if si == 0 {
+                                            pb.move_to(gp);
+                                        } else {
+                                            pb.line_to(gp);
                                         }
                                     }
-                                    // Crisp luminous droplet at pulse head
-                                    let (hx, hy) = sample_at(&edge.pts, &edge.seg_lens, head_d);
-                                    let r = (3.0 * pulse_scale).max(2.2);
-                                    let mut dot = PathBuilder::fill();
-                                    dot.move_to(point(px(ox + hx), px(oy + hy - r)));
-                                    dot.line_to(point(px(ox + hx + r), px(oy + hy)));
-                                    dot.line_to(point(px(ox + hx), px(oy + hy + r)));
-                                    dot.line_to(point(px(ox + hx - r), px(oy + hy)));
-                                    dot.close();
-                                    if let Ok(path) = dot.build() {
+                                    if let Ok(path) = pb.build() {
                                         let mut c = edge.color;
-                                        c.a = 0.92 * fade;
+                                        c.a = 0.58 * fade;
                                         window.paint_path(path, c);
                                     }
                                 }
+                                // Crisp luminous droplet at pulse head
+                                let (hx, hy) = sample_at(&edge.pts, &edge.seg_lens, head_d);
+                                let r = (3.0 * pulse_scale).max(2.2);
+                                let mut dot = PathBuilder::fill();
+                                dot.move_to(point(px(ox + hx), px(oy + hy - r)));
+                                dot.line_to(point(px(ox + hx + r), px(oy + hy)));
+                                dot.line_to(point(px(ox + hx), px(oy + hy + r)));
+                                dot.line_to(point(px(ox + hx - r), px(oy + hy)));
+                                dot.close();
+                                if let Ok(path) = dot.build() {
+                                    let mut c = edge.color;
+                                    c.a = 0.92 * fade;
+                                    window.paint_path(path, c);
+                                }
                             }
-                        },
-                    ))
-                },
+                        }
+                    },
+                )
+                .size_full(),
             ),
         );
     }
@@ -1370,6 +1372,15 @@ fn render_flowchart(
         );
     }
 
+    let mut hasher = DefaultHasher::new();
+    graph.nodes.len().hash(&mut hasher);
+    graph.edges.len().hash(&mut hasher);
+    for nd in graph.nodes.iter().take(6) {
+        nd.id.hash(&mut hasher);
+        nd.label.hash(&mut hasher);
+    }
+    let diagram_hash = hasher.finish();
+
     div()
         .id(ElementId::Name(
             format!("mermaid-flow-scroll-{diagram_hash:x}").into(),
@@ -1379,6 +1390,7 @@ fn render_flowchart(
         .py(px(10.0))
         .px(px(6.0))
         .overflow_x_scroll()
+        .restrict_scroll_to_axis()
         .child(stage)
         .into_any_element()
 }

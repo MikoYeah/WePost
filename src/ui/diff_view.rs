@@ -190,6 +190,8 @@ impl WePostApp {
                 .child(
                     div()
                         .flex_1()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .items_center()
@@ -199,6 +201,9 @@ impl WePostApp {
                         .child(icon_svg("icons/layers.svg", px(26.0), theme.text_muted))
                         .child(
                             div()
+                                .w_full()
+                                .max_w(px(360.0))
+                                .text_center()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
@@ -206,6 +211,9 @@ impl WePostApp {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .max_w(px(360.0))
+                                .text_center()
                                 .text_size(px(11.5))
                                 .text_color(theme.text_muted)
                                 .child("点击上方「将当前响应设为基准」，或先保存响应示例，再重新发送请求即可自动做语义 JSON / 文本差异对比。"),

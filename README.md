@@ -45,7 +45,7 @@ WePost 的答案建立在三条严格的工程纪律之上：
 
 ## 🖼️ 界面预览
 
-![WePost v3.2.2 Desktop Showcase](assets/showcase/hero-dark.png)
+![WePost v3.2.3 Desktop Showcase](assets/showcase/hero-dark.png)
 
 <table>
   <tr>
@@ -70,7 +70,7 @@ WePost 的答案建立在三条严格的工程纪律之上：
 
 ## ✨ 为什么选择 WePost？（客观对比与选型）
 
-| 维度 | **WePost v3.2.2** | **Yaak** | **Bruno** | **Hoppscotch** | **Postman / Apifox** |
+| 维度 | **WePost v3.2.3** | **Yaak** | **Bruno** | **Hoppscotch** | **Postman / Apifox** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **底层架构** | **Pure Rust + GPUI 0.3（GPU 直绘，零 WebView）** | Tauri + WebView | Electron | Web / PWA / Tauri | Electron（重型） |
 | **冷启动 / 内存** | **~0.2s / 45–95 MB** | 优 / ~120–200 MB | 中 / ~200 MB+ | 视浏览器而定 | 慢 / 400 MB–1.8 GB |
@@ -101,7 +101,7 @@ WePost 的答案建立在三条严格的工程纪律之上：
 
 ---
 
-## 🚀 v3.2.2 核心特性
+## 🚀 v3.2.3 核心特性
 
 ### 1. Typora 级接口文档与原生 Mermaid 流程图
 - **所见即所得 Markdown 编辑器**：支持 `阅读 / 编辑 / 源码` 无缝切换、全文档统一 `⌘Z / ⌘⇧Z` 撤销重做、CJK IME 组合输入光标跟随与安全代码块围栏编辑。
@@ -181,10 +181,10 @@ wepost-cli mcp-probe http://127.0.0.1:4524 --token "$MCP_TOKEN"
 
 前往 [GitHub Releases](https://github.com/MikoYeah/WePost/releases) 下载对应平台安装包（含 `SHA256SUMS.txt` 与 SLSA 构建溯源证明）：
 
-- **macOS (Apple Silicon)**：`WePost-3.2.2-macos-arm64.dmg`
-- **macOS (Intel)**：`WePost-3.2.2-macos-x64.dmg`
-- **Windows (x64 免管理员安装版)**：`WePost-3.2.2-windows-x64-setup.exe`
-- **Linux (Debian/Ubuntu 22.04+)**：`WePost-3.2.2-linux-amd64.deb`
+- **macOS (Apple Silicon)**：`WePost-3.2.3-macos-arm64.dmg`
+- **macOS (Intel)**：`WePost-3.2.3-macos-x64.dmg`
+- **Windows (x64 免管理员安装版)**：`WePost-3.2.3-windows-x64-setup.exe`
+- **Linux (Debian/Ubuntu 22.04+)**：`WePost-3.2.3-linux-amd64.deb`
 - **CLI & 插件**：`wepost-cli-*`、`wepost-plugin-java-rpc.jar`
 
 > **Homebrew (macOS)**：见 [packaging/wepost.rb](packaging/wepost.rb)。  

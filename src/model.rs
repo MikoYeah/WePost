@@ -1407,3 +1407,176 @@ pub enum ResponseState {
     Success(Box<HttpResponseData>),
     Error(String),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeDropMode {
+    /// Insert as a sibling immediately before `target_id` (inheriting `target.parent_id`, including `None` for root).
+    Before,
+    /// Nest inside folder/collection `target_id`.
+    Into,
+    /// Move to root (`parent_id = None`) at the beginning of the workspace list.
+    RootStart,
+    /// Move to root (`parent_id = None`) at the end of the workspace list.
+    RootEnd,
+}
+
+/// Applies a sidebar tree node move/reorder in-place.
+///
+/// Returns `Some(dest_parent)` when a move occurred, or `None` if the move was a no-op or would create a cycle.
+/// Non-request nodes automatically sync `node_type` between `"collection"` (top level) and `"folder"` (nested).
+pub fn apply_tree_node_move(
+    nodes: &mut Vec<TreeNode>,
+    dragged_id: &str,
+    target_id: Option<&str>,
+    mode: TreeDropMode,
+) -> Option<Option<String>> {
+    let effective_mode = match mode {
+        TreeDropMode::Into => {
+            let tid = target_id?;
+            if dragged_id == tid {
+                return None;
+            }
+            let target_node = nodes.iter().find(|n| n.id == tid)?;
+            if target_node.is_request() {
+                TreeDropMode::Before
+            } else {
+                TreeDropMode::Into
+            }
+        }
+        other => other,
+    };
+
+    let dest_parent: Option<String> = match effective_mode {
+        TreeDropMode::RootStart | TreeDropMode::RootEnd => None,
+        TreeDropMode::Before => {
+            let tid = target_id?;
+            if dragged_id == tid {
+                return None;
+            }
+            nodes.iter().find(|n| n.id == tid)?.parent_id.clone()
+        }
+        TreeDropMode::Into => {
+            let tid = target_id?;
+            if dragged_id == tid {
+                return None;
+            }
+            Some(tid.to_string())
+        }
+    };
+
+    // Prevent moving a folder/collection into itself or one of its own descendants.
+    let mut cursor = dest_parent.clone();
+    let mut guard = 0usize;
+    while let Some(pid) = cursor {
+        if pid == dragged_id {
+            return None;
+        }
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+        cursor = nodes
+            .iter()
+            .find(|n| n.id == pid)
+            .and_then(|n| n.parent_id.clone());
+    }
+
+    let from_idx = nodes.iter().position(|n| n.id == dragged_id)?;
+    let mut moved = nodes.remove(from_idx);
+    moved.parent_id = dest_parent.clone();
+    if !moved.is_request() {
+        moved.node_type = if dest_parent.is_none() {
+            "collection".to_string()
+        } else {
+            "folder".to_string()
+        };
+    }
+
+    match effective_mode {
+        TreeDropMode::RootStart => nodes.insert(0, moved),
+        TreeDropMode::RootEnd | TreeDropMode::Into => nodes.push(moved),
+        TreeDropMode::Before => {
+            if let Some(tid) = target_id
+                && let Some(to_idx) = nodes.iter().position(|n| n.id == tid)
+            {
+                nodes.insert(to_idx, moved);
+            } else {
+                nodes.push(moved);
+            }
+        }
+    }
+
+    Some(dest_parent)
+}
+
+#[cfg(test)]
+mod tree_move_tests {
+    use super::*;
+
+    fn mk_col(id: &str) -> TreeNode {
+        TreeNode::new_collection(id.to_string(), id)
+    }
+
+    fn mk_folder(id: &str, parent: &str) -> TreeNode {
+        TreeNode::new_folder(id.to_string(), id, Some(parent.to_string()))
+    }
+
+    fn mk_req(id: &str, parent: Option<&str>) -> TreeNode {
+        TreeNode::new_request(id.to_string(), id, parent.map(str::to_string))
+    }
+
+    #[test]
+    fn nested_folder_moves_to_root_and_promotes_to_collection() {
+        let mut nodes = vec![mk_col("c1"), mk_folder("f1", "c1"), mk_folder("f2", "f1")];
+        let res = apply_tree_node_move(&mut nodes, "f2", None, TreeDropMode::RootEnd);
+        assert_eq!(res, Some(None));
+        let f2 = nodes.iter().find(|n| n.id == "f2").unwrap();
+        assert_eq!(f2.parent_id, None);
+        assert_eq!(f2.node_type, "collection");
+        assert_eq!(nodes.last().unwrap().id, "f2");
+    }
+
+    #[test]
+    fn folder_dropped_before_top_level_collection_becomes_top_level_sibling() {
+        let mut nodes = vec![mk_col("c1"), mk_col("c2"), mk_folder("f1", "c2")];
+        let res = apply_tree_node_move(&mut nodes, "f1", Some("c2"), TreeDropMode::Before);
+        assert_eq!(res, Some(None));
+        let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "f1", "c2"]);
+        let f1 = nodes.iter().find(|n| n.id == "f1").unwrap();
+        assert_eq!(f1.parent_id, None);
+        assert_eq!(f1.node_type, "collection");
+    }
+
+    #[test]
+    fn folder_dropped_before_sibling_folder_reorders_without_nesting() {
+        let mut nodes = vec![mk_col("c1"), mk_folder("f_a", "c1"), mk_folder("f_b", "c1")];
+        let res = apply_tree_node_move(&mut nodes, "f_b", Some("f_a"), TreeDropMode::Before);
+        assert_eq!(res, Some(Some("c1".to_string())));
+        let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "f_b", "f_a"]);
+        assert_eq!(nodes[1].parent_id.as_deref(), Some("c1"));
+        assert_eq!(nodes[1].node_type, "folder");
+    }
+
+    #[test]
+    fn collection_dropped_into_folder_demotes_to_folder_and_blocks_cycles() {
+        let mut nodes = vec![
+            mk_col("c1"),
+            mk_col("c2"),
+            mk_folder("sub", "c1"),
+            mk_req("r1", Some("sub")),
+        ];
+        // Cycle: cannot drop c1 into its own child sub
+        assert_eq!(
+            apply_tree_node_move(&mut nodes, "c1", Some("sub"), TreeDropMode::Into),
+            None
+        );
+        // Valid: drop c2 into c1
+        let res = apply_tree_node_move(&mut nodes, "c2", Some("c1"), TreeDropMode::Into);
+        assert_eq!(res, Some(Some("c1".to_string())));
+        let c2 = nodes.iter().find(|n| n.id == "c2").unwrap();
+        assert_eq!(c2.parent_id.as_deref(), Some("c1"));
+        assert_eq!(c2.node_type, "folder");
+    }
+}

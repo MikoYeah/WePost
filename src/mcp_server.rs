@@ -920,7 +920,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "set_request_scripts",
-            "description": "Write or update Rhai pre-request and/or post-response scripts for a request and immediately reflect them in WePost UI. Built-in Rhai helpers: getEnv(k), setEnv(k, v), md5(s), sha256(s), hmacSha256(key, msg), base64Encode(s), base64Decode(s), uuid(), timestamp(), log(msg), assertStatus(code), assertJsonPath(path, expected), extractJsonPath(path, envKey), jsonPath(path).",
+            "description": "Write or update Rhai pre-request and/or post-response scripts for a request and immediately reflect them in WePost UI. Built-in Rhai helpers: getEnv(k), setEnv(k, v), md5(s), sha256(s), hmacSha256(key, msg), rsaEncryptNoPadding(plain, modHex, expHex [, reverseBytes]), rsaEncryptJs(plain, modHex, expHex), sm4EncryptEcb(plain, keyHex), oaSm4Encrypt(plain, ottId, ottToken), base64Encode(s), base64Decode(s), uuid(), timestamp(), log(msg), assertStatus(code), assertJsonPath(path, expected), extractJsonPath(path, envKey), jsonPath(path).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

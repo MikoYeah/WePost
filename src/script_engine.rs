@@ -616,6 +616,210 @@ pub fn compute_hmac_sha256(secret: &str, message: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Pure-Rust arbitrary-precision RSA/ECB/NoPadding public-key encryption (`M^E mod N`),
+/// outputting zero-padded lowercase hex matching the modulus byte length (e.g. 256 chars for 1024-bit).
+///
+/// When `reverse_bytes` is `true`, encodes `plaintext` bytes in little-endian order (equivalent to
+/// reversing the byte sequence), matching legacy frontend `security.js` (`RSAUtils.encryptedString`)
+/// paired with Java `RSA/ECB/NoPadding` + `StringUtils.reverse()` (`RSAUtils.decryptStringByJs`).
+pub fn compute_rsa_no_padding_hex(
+    plaintext: &str,
+    modulus_hex: &str,
+    exponent_hex: &str,
+    reverse_bytes: bool,
+) -> String {
+    fn decode_hex_trimmed(raw: &str) -> Option<Vec<u8>> {
+        let s: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let s = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(&s);
+        if s.is_empty() || s.len() > 2048 {
+            return None;
+        }
+        let even = if s.len() % 2 == 1 {
+            format!("0{s}")
+        } else {
+            s.to_string()
+        };
+        let bytes = hex::decode(&even).ok()?;
+        let first_nz = bytes.iter().position(|&b| b != 0)?;
+        Some(bytes[first_nz..].to_vec())
+    }
+
+    fn from_be_bytes(bytes: &[u8]) -> Vec<u32> {
+        let mut limbs = Vec::with_capacity(bytes.len().div_ceil(4));
+        let mut i = bytes.len();
+        while i > 0 {
+            let start = i.saturating_sub(4);
+            let mut v = 0u32;
+            for &b in &bytes[start..i] {
+                v = (v << 8) | (b as u32);
+            }
+            limbs.push(v);
+            i = start;
+        }
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        limbs
+    }
+
+    fn to_be_bytes(limbs: &[u32], width: usize) -> Vec<u8> {
+        let mut out = vec![0u8; width];
+        for (idx, &limb) in limbs.iter().enumerate() {
+            let base = idx * 4;
+            for b in 0..4 {
+                if base + b < width {
+                    out[width - 1 - (base + b)] = ((limb >> (b * 8)) & 0xff) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    fn bit_len(a: &[u32]) -> usize {
+        match a.last() {
+            None => 0,
+            Some(&top) => (a.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
+        }
+    }
+
+    fn cmp_big(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+        a.len().cmp(&b.len()).then_with(|| {
+            for (&x, &y) in a.iter().rev().zip(b.iter().rev()) {
+                if x != y {
+                    return x.cmp(&y);
+                }
+            }
+            std::cmp::Ordering::Equal
+        })
+    }
+
+    fn shl_bits(a: &[u32], shift: usize) -> Vec<u32> {
+        if a.is_empty() || shift == 0 {
+            return a.to_vec();
+        }
+        let word_shift = shift / 32;
+        let bit_shift = shift % 32;
+        let mut out = vec![0u32; a.len() + word_shift + usize::from(bit_shift > 0)];
+        if bit_shift == 0 {
+            out[word_shift..word_shift + a.len()].copy_from_slice(a);
+        } else {
+            let mut carry = 0u32;
+            for (i, &w) in a.iter().enumerate() {
+                out[i + word_shift] = (w << bit_shift) | carry;
+                carry = w >> (32 - bit_shift);
+            }
+            out[a.len() + word_shift] = carry;
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    fn sub_in_place(a: &mut Vec<u32>, b: &[u32]) {
+        let mut borrow = 0i64;
+        for i in 0..a.len() {
+            let bv = b.get(i).copied().unwrap_or(0) as i64;
+            let diff = (a[i] as i64) - bv - borrow;
+            if diff < 0 {
+                a[i] = (diff + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                a[i] = diff as u32;
+                borrow = 0;
+            }
+        }
+        while a.last() == Some(&0) {
+            a.pop();
+        }
+    }
+
+    fn rem_big(mut a: Vec<u32>, m: &[u32]) -> Vec<u32> {
+        let mb = bit_len(m);
+        if mb == 0 {
+            return Vec::new();
+        }
+        while cmp_big(&a, m) != std::cmp::Ordering::Less {
+            let ab = bit_len(&a);
+            let mut shift = ab.saturating_sub(mb);
+            let mut shifted = shl_bits(m, shift);
+            if cmp_big(&shifted, &a) == std::cmp::Ordering::Greater {
+                if shift == 0 {
+                    break;
+                }
+                shift -= 1;
+                shifted = shl_bits(m, shift);
+            }
+            sub_in_place(&mut a, &shifted);
+        }
+        a
+    }
+
+    fn mul_mod(a: &[u32], b: &[u32], m: &[u32]) -> Vec<u32> {
+        if a.is_empty() || b.is_empty() {
+            return Vec::new();
+        }
+        let mut prod = vec![0u32; a.len() + b.len()];
+        for (i, &ai) in a.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &bj) in b.iter().enumerate() {
+                let v = (prod[i + j] as u64) + (ai as u64) * (bj as u64) + carry;
+                prod[i + j] = v as u32;
+                carry = v >> 32;
+            }
+            prod[i + b.len()] = carry as u32;
+        }
+        while prod.last() == Some(&0) {
+            prod.pop();
+        }
+        rem_big(prod, m)
+    }
+
+    let Some(mod_bytes) = decode_hex_trimmed(modulus_hex) else {
+        return String::new();
+    };
+    let Some(exp_bytes) = decode_hex_trimmed(exponent_hex) else {
+        return String::new();
+    };
+    // Cap at 4096-bit modulus and 512-bit public exponent to prevent script CPU DoS
+    if mod_bytes.len() > 512 || exp_bytes.len() > 64 {
+        return String::new();
+    }
+    if mod_bytes.len() == 1 && mod_bytes[0] < 2 {
+        return String::new();
+    }
+    if plaintext.len() > mod_bytes.len() {
+        return String::new();
+    }
+
+    let modulus = from_be_bytes(&mod_bytes);
+    let msg_bytes: Vec<u8> = if reverse_bytes {
+        plaintext.as_bytes().iter().rev().copied().collect()
+    } else {
+        plaintext.as_bytes().to_vec()
+    };
+    let msg = from_be_bytes(&msg_bytes);
+    if cmp_big(&msg, &modulus) != std::cmp::Ordering::Less {
+        return String::new();
+    }
+
+    let mut result = vec![1u32];
+    let mut base = msg;
+    for &byte in exp_bytes.iter().rev() {
+        for bit in 0..8 {
+            if ((byte >> bit) & 1) == 1 {
+                result = mul_mod(&result, &base, &modulus);
+            }
+            base = mul_mod(&base, &base, &modulus);
+        }
+    }
+
+    hex::encode(to_be_bytes(&result, mod_bytes.len()))
+}
+
 fn replace_aliases_in_code_segment(segment: &str) -> String {
     segment
         .replace("pm.environment.set(", "setEnv(")
@@ -713,8 +917,8 @@ fn normalize_script_for_rhai(script: &str) -> String {
 /// Execute a Pre-request or Post-response script using the embedded Rhai engine
 /// with full control flow (`if/else`, `for/while`, variables, functions) and built-in
 /// API helpers (`callApi`, `jsonPathOf`, `parseJson`, `setEnv`, `getEnv`, `setHeader`, `extract`,
-/// `assertStatus`, `assertJson`, `md5`, `sha256`, `hmacSha256`, `base64Encode`, `base64Decode`,
-/// `timestamp`, `timestamp_ms`, `uuid`, `log`).
+/// `assertStatus`, `assertJson`, `md5`, `sha256`, `hmacSha256`, `rsaEncryptNoPadding`, `rsaEncryptJs`,
+/// `sm4EncryptEcb`, `oaSm4Encrypt`, `base64Encode`, `base64Decode`, `timestamp`, `timestamp_ms`, `uuid`, `log`).
 pub fn run_script(
     script: &str,
     env: &HashMap<String, String>,
@@ -1091,6 +1295,41 @@ pub fn run_script_with_context(
             crate::toolbox::hmac_sha512_hex(secret, msg)
         }
     });
+    engine.register_fn(
+        "rsaEncryptNoPadding",
+        |plain: &str, modulus_hex: &str, exponent_hex: &str| {
+            compute_rsa_no_padding_hex(plain, modulus_hex, exponent_hex, false)
+        },
+    );
+    engine.register_fn(
+        "rsaEncryptNoPadding",
+        |plain: &str, modulus_hex: &str, exponent_hex: &str, reverse_bytes: bool| {
+            compute_rsa_no_padding_hex(plain, modulus_hex, exponent_hex, reverse_bytes)
+        },
+    );
+    engine.register_fn(
+        "rsaEncryptJs",
+        |plain: &str, modulus_hex: &str, exponent_hex: &str| {
+            compute_rsa_no_padding_hex(plain, modulus_hex, exponent_hex, true)
+        },
+    );
+    engine.register_fn("sm4EncryptEcb", |plain: &str, key_hex: &str| {
+        if plain.len() > MAX_FFI_INPUT_BYTES || key_hex.len() > 128 {
+            String::new()
+        } else {
+            crate::toolbox::sm4_encrypt_ecb_hex(plain, key_hex)
+        }
+    });
+    engine.register_fn(
+        "oaSm4Encrypt",
+        |plain: &str, ott_id: &str, ott_token: &str| {
+            if plain.len() > MAX_FFI_INPUT_BYTES || ott_id.len() > 256 || ott_token.len() > 1024 {
+                String::new()
+            } else {
+                crate::toolbox::oa_sm4_encrypt(plain, ott_id, ott_token)
+            }
+        },
+    );
     engine.register_fn("urlEncode", |s: &str| {
         if s.len() > MAX_FFI_INPUT_BYTES {
             String::new()
@@ -1690,7 +1929,11 @@ fn build_call_api_error_map(err: String) -> rhai::Map {
     m.insert("status".into(), Dynamic::from(0_i64));
     m.insert("status_text".into(), Dynamic::from(String::new()));
     m.insert("duration_ms".into(), Dynamic::from(0_i64));
+    m.insert("content_type".into(), Dynamic::from(String::new()));
+    m.insert("contentType".into(), Dynamic::from(String::new()));
     m.insert("body".into(), Dynamic::from(String::new()));
+    m.insert("body_base64".into(), Dynamic::from(String::new()));
+    m.insert("bodyBase64".into(), Dynamic::from(String::new()));
     m.insert("headers".into(), Dynamic::from_map(rhai::Map::new()));
     m.insert("json".into(), Dynamic::UNIT);
     m.insert("error".into(), Dynamic::from(err));
@@ -2155,12 +2398,31 @@ fn execute_call_api_sync(
                 .unwrap_or(Dynamic::UNIT);
             let ok = (200..300).contains(&resp.status);
 
+            let body_base64 = if let Some(ref raw) = resp.raw_bytes {
+                if raw.len() <= MAX_FFI_INPUT_BYTES {
+                    crate::toolbox::base64_encode(raw)
+                } else {
+                    String::new()
+                }
+            } else if resp.body.len() <= MAX_FFI_INPUT_BYTES {
+                crate::toolbox::base64_encode(resp.body.as_bytes())
+            } else {
+                String::new()
+            };
+
             let mut out = rhai::Map::new();
             out.insert("ok".into(), Dynamic::from(ok));
             out.insert("status".into(), Dynamic::from(resp.status as i64));
             out.insert("status_text".into(), Dynamic::from(resp.status_text));
             out.insert("duration_ms".into(), Dynamic::from(resp.duration_ms as i64));
+            out.insert(
+                "content_type".into(),
+                Dynamic::from(resp.content_type.clone()),
+            );
+            out.insert("contentType".into(), Dynamic::from(resp.content_type));
             out.insert("body".into(), Dynamic::from(resp.body));
+            out.insert("body_base64".into(), Dynamic::from(body_base64.clone()));
+            out.insert("bodyBase64".into(), Dynamic::from(body_base64));
             out.insert("headers".into(), Dynamic::from_map(hdr_map));
             out.insert("json".into(), parsed_json);
             out.insert("error".into(), Dynamic::from(String::new()));
@@ -2508,6 +2770,8 @@ if k_idx >= 0 {
             assertTrue("sub pre_script ran", res.json.data.subPre == true);
             assertTrue("override header & param applied", res.json.data.override == true && res.json.data.line.contains("channel=h5"));
             assertTrue("response header accessible", res.headers["x-server-trace"] == "tr-777");
+            assertTrue("bodyBase64 populated", res.bodyBase64.len() > 0 && res.body_base64 == res.bodyBase64);
+            assertTrue("contentType populated", res.contentType.contains("json") && res.content_type == res.contentType);
             let tok_by_path = jsonPathOf(res, "$.data.token");
             let tok_by_env = getEnv("extractedToken");
             assertTrue("jsonPathOf & sub post_script extract match", tok_by_path == "tok_live_99" && tok_by_env == "tok_live_99");
@@ -2817,6 +3081,112 @@ if k_idx >= 0 {
         assert_eq!(
             cancel_res.aborted_reason.as_deref(),
             Some("用户取消了验证码输入")
+        );
+    }
+
+    #[test]
+    fn rsa_encrypt_no_padding_and_js_match_security_js() {
+        // Synthetic 1024-bit odd test modulus (deterministic textbook M^e mod N check)
+        let mod_hex = "0040000000000000000000000000000000000000000000000000000000000000008888888888888880888888888888888088888888888888808888888888888884121fa00ad77d742247acc9140513b7447d39f21d32a9fa66b2c71b2660403d8a42601bfe9059e3080cd2f2f562c39fe5d745c9ec352d5cc3a1b8a0e3079719a7";
+        let exp_hex = "010001";
+
+        let expected_sample = "01434ceee9627dea2cb54cb7fcc1a5665906d295ec7f03732a2cf53fcc18a844ac8c0b2701912a0a25384ec5f32f8be5ac4d73ed8bea83d2141338b3032c7d24e9b2091b34626f4ab4f0688465034f3b6268fb3ddcdb168ad299687270da656f3c8349a1db6ec9eaa7f7b0a0fca7804238e1272adb1607f69c79b6b8e86e9fff";
+        let expected_test = "2f97ce972345d232d58e790913e301dd913da5f18cd788c244a55107bb24c286ae160cd258e449738b3d66efbb42dd420cd23016699ff7138c2ea92e72c10489e49e75315b552fbfa03f0fd9bd2ee9280741d6e5f443d12930c12b862c27429deba945e8df1cf0df48b8d0927c383e77bedd1a4dae9c743d572acdc96c8a038c";
+
+        assert_eq!(
+            compute_rsa_no_padding_hex("SamplePass!42", mod_hex, exp_hex, true),
+            expected_sample
+        );
+        assert_eq!(
+            compute_rsa_no_padding_hex("TestPwd@123", mod_hex, exp_hex, true),
+            expected_test
+        );
+        // Big-endian mode on reversed string equals JS little-endian mode on original string
+        assert_eq!(
+            compute_rsa_no_padding_hex("321@dwPtseT", mod_hex, exp_hex, false),
+            expected_test
+        );
+        // Invalid inputs safely return empty string
+        assert_eq!(compute_rsa_no_padding_hex("abc", "", exp_hex, true), "");
+        assert_eq!(compute_rsa_no_padding_hex("abc", "zzzz", exp_hex, true), "");
+        assert_eq!(compute_rsa_no_padding_hex("abc", "01", exp_hex, true), "");
+
+        // End-to-end inside Rhai engine (runs in 1 op, well under 100k limit)
+        let script = format!(
+            r#"
+            let c1 = rsaEncryptJs("SamplePass!42", "{mod_hex}", "{exp_hex}");
+            let c2 = rsaEncryptNoPadding("TestPwd@123", "{mod_hex}", "{exp_hex}", true);
+            let c3 = rsaEncryptNoPadding("321@dwPtseT", "{mod_hex}", "{exp_hex}");
+            assertTrue("c1 matches", c1 == "{expected_sample}");
+            assertTrue("c2 matches", c2 == "{expected_test}");
+            assertTrue("c3 matches", c3 == "{expected_test}");
+            "#
+        );
+        let res = run_script(&script, &HashMap::new(), None);
+        assert_eq!(res.assertions.len(), 3, "logs: {:?}", res.logs);
+        assert!(
+            res.assertions.iter().all(|a| a.passed),
+            "assertions: {:?}, logs: {:?}",
+            res.assertions,
+            res.logs
+        );
+    }
+
+    #[test]
+    fn sm4_ecb_and_oa_sm4_encrypt_match_standard_vectors() {
+        // GM/T 0002-2012 official single-block test vector:
+        // key = 0123456789abcdeffedcba9876543210, plain = 0123456789abcdeffedcba9876543210
+        // first encrypted block = 681edf34d206965e86b3e94f536e4246
+        let key: [u8; 16] = hex::decode("0123456789abcdeffedcba9876543210")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let plain: [u8; 16] = key;
+        let out = crate::toolbox::sm4_encrypt_ecb_pkcs7(&plain, &key);
+        assert_eq!(out.len(), 32);
+        assert_eq!(hex::encode(&out[..16]), "681edf34d206965e86b3e94f536e4246");
+
+        // Deterministic OTT + EvpKDF + SM4-ECB OpenSSL Salted__ envelope verification
+        let fixed_salt = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let enc =
+            crate::toolbox::oa_sm4_encrypt_with_salt("Test1234", "10001", "demoToken", fixed_salt);
+        let enc2 =
+            crate::toolbox::oa_sm4_encrypt_with_salt("Test1234", "10001", "demoToken", fixed_salt);
+        assert_eq!(enc, enc2);
+        let (b64_part, id_part) = enc.rsplit_once('*').expect("contains *ottId");
+        assert_eq!(id_part, "10001");
+        let decoded = crate::toolbox::base64_decode(b64_part).expect("valid base64");
+        assert_eq!(&decoded[..8], b"Salted__");
+        assert_eq!(&decoded[8..16], &fixed_salt);
+        assert_eq!(decoded.len(), 64); // 8 prefix + 8 salt + 48 SM4-ECB-PKCS7(32-byte md5 hex)
+        // Cross-check derived ciphertext directly from EvpKDF(md5(token) || salt) + SM4-ECB-PKCS7(md5(plain))
+        use md5::{Digest, Md5};
+        let mut h = Md5::new();
+        h.update(crate::toolbox::hash_md5_hex("demoToken").as_bytes());
+        h.update(fixed_salt);
+        let derived: [u8; 16] = h.finalize().into();
+        let expected_ct = crate::toolbox::sm4_encrypt_ecb_pkcs7(
+            crate::toolbox::hash_md5_hex("Test1234").as_bytes(),
+            &derived,
+        );
+        assert_eq!(&decoded[16..], expected_ct.as_slice());
+
+        // End-to-end inside Rhai script engine
+        let script = r#"
+            let h = sm4EncryptEcb("hello", "0123456789abcdeffedcba9876543210");
+            let o = oaSm4Encrypt("Test1234", "10001", "demoToken");
+            let bad = sm4EncryptEcb("hello", "invalid");
+            assertTrue("sm4 hex len 32", h.len() == 32);
+            assertTrue("oa ends with *10001", o.ends_with("*10001") && o.len() > 80);
+            assertTrue("bad key returns empty", bad == "");
+        "#;
+        let res = run_script(script, &HashMap::new(), None);
+        assert_eq!(res.assertions.len(), 3, "logs: {:?}", res.logs);
+        assert!(
+            res.assertions.iter().all(|a| a.passed),
+            "assertions: {:?}, logs: {:?}",
+            res.assertions,
+            res.logs
         );
     }
 }
