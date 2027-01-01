@@ -39,7 +39,7 @@ uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
 rhai = { version = "1", features = ["sync"] }
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 md-5 = "0.10"
 sm4 = "0.5"
 hex = "0.4"
